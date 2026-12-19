@@ -7,8 +7,11 @@
 
 ![VieNeu-TTS-Rust — Động cơ Giọng đọc AI Tiếng Việt 48 kHz & Nhân bản Giọng Thuần Rust](./docs/images/hero-4k.png)
 
-**VieNeu-TTS v3 Turbo thuần Rust — Không Python, không PyTorch.**
-Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chuẩn OpenAI** (`vieneu serve`) cho tổng hợp tiếng nói tiếng Việt **48 kHz** với **25 giọng 3 miền Bắc · Trung · Nam** & **Zero-Shot Voice Cloning**, chạy trực tiếp trên **ONNX Runtime (CUDA GPU & CPU)** kèm trình tải model trực tiếp từ **HuggingFace**.
+**VieNeu-TTS thuần Rust `v0.2.0` — Kiến trúc Đa Backend (`Candle` Thuần Rust mặc định + `ONNX Runtime` động), Không Python, không PyTorch.**
+Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chuẩn OpenAI** (`vieneu serve`) cho tổng hợp tiếng nói tiếng Việt **48 kHz (`v3-Turbo`)** & **24 kHz siêu nhẹ (`v3-Nano`)** với **25 giọng 3 miền Bắc · Trung · Nam** & **Zero-Shot Voice Cloning**:
+- **Mặc định 100% Thuần Rust (`Candle`)**: Chạy trực tiếp trọng số `.safetensors` (`BF16`/`FP32`), tệp lượng tử đơn lẻ **`.gguf` `Q8_0` chỉ 179 MB** (đóng gói sẵn cả model + MOSS codec), và **mọi checkpoint fine-tune tuỳ chỉnh trên HuggingFace** (`--hf-repo <owner/repo>`) mà **không cần tải hay cài ONNX Runtime** cho TTS & Streaming.
+- **Tăng tốc phần cứng chuẩn PyTorch**: Native **CUDA `BF16`** (khắc phục hoàn toàn sai lệch `INT8/FP32` của bản ONNX), **Apple Metal GPU + Accelerate AMX** tích hợp sẵn trên macOS Apple Silicon (`arm64`), và **CPU SIMD** đa nền tảng.
+- **Giữ song song `ONNX Runtime` động (`load-dynamic`)**: Phục vụ **Zero-Shot Voice Cloning** (`speaker_encoder.onnx` + `denoiser.onnx`), mô hình siêu nhẹ **`VieNeu-TTS-v3-Nano` (48M tham số, 24 kHz cho VPS 1–2 vCPU)**, và chế độ tương thích ngược `--backend onnx`.
 
 ---
 
@@ -53,13 +56,22 @@ Cả 4 mẫu dưới đây đều được tổng hợp trên cùng máy (**RTX 
 
 ---
 
-## 2. Các Checkpoint Model Hỗ Trợ (`Base` Mặc Định & `Enhanced` Gated Repo)
+## 2. Các Model & Backend Hỗ Trợ (`v0.2.0` Multi-Backend)
 
-| Phiên bản (`--model`) | Kho HuggingFace | Trạng thái truy cập | Khuyến nghị sử dụng |
-| :--- | :--- | :---: | :--- |
-| **`base` (Mặc định)** | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) | **Công khai (Open)** — không cần token | Dùng ngay cho mọi người mới cài đặt (`./vieneu download` không cần cấu hình thêm). |
-| **`enhanced`** | [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) | **Gated Repo** — cần Accept + `HF_TOKEN` | Bản tinh chỉnh nâng cao (cải thiện độ tự nhiên & sắc thái clone giọng); chọn bằng `--model enhanced` hoặc `VIENEU_MODEL=enhanced`. |
-| **Codec 48 kHz (tự tải kèm)** | [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX) | **Công khai (Open)** | Codec mã hoá/giải mã âm thanh 48 kHz (full & streaming) dùng chung cho cả `base` và `enhanced`. |
+| Model (`--model`) | Định dạng & Backend | Kho HuggingFace | Tần số & Giọng | Dung lượng tải | Khuyến nghị sử dụng |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **`base` *(Mặc định)*** | **Pure-Rust `Candle`** (`.safetensors` + MOSS `.safetensors`) — hoặc `--backend onnx` | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) | **48 kHz** · 25 giọng | **~343 MB** *(0 cần ORT)* | Mặc định cho chất lượng gốc chuẩn PyTorch (`BF16` CUDA / `FP16` Metal / `FP32` CPU). |
+| **`q8` *(GGUF 1 file)*** | **Pure-Rust `Candle`** (`audiocpp` `.gguf` `Q8_0` tích hợp sẵn MOSS codec + tokenizer) | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (`gguf/vieneu-v3-turbo-q8_0.gguf`) | **48 kHz** · 25 giọng | **~186 MB** *(1 file duy nhất, 0 cần ORT)* | Tải nhanh nhất, tiết kiệm RAM tối đa (chỉ ~250–350 MB RAM) mà vẫn giữ âm thanh 48 kHz. |
+| **`nano` *(Siêu nhẹ VPS)*** | **Dynamic `ORT`** (Flow-matching 48M tham số, Euler ODE) | [`pnnbao-ump/VieNeu-TTS-v3-Nano`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) | **24 kHz** · 11 giọng | **~285 MB** + ORT CPU | Tối ưu riêng cho VPS giá rẻ 1–2 vCPU / máy cấu hình yếu không có GPU; hỗ trợ `--steps 8 --sway -1` để tăng tốc 2×. |
+| **`enhanced` *(Gated)*** | **Pure-Rust `Candle`** (`.safetensors`) — hoặc `--backend onnx` | [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) | **48 kHz** · 25 giọng | **~585 MB** *(cần Accept + `HF_TOKEN`)* | Bản tinh chỉnh nâng cao (cải thiện độ tự nhiên & sắc thái giọng). |
+| **`--hf-repo <owner/repo>`** | **Tự nhận diện** (`.safetensors` / `.gguf` / `onnx_update/` / `onnx_int8/` / Nano) | Bất kỳ repo fine-tune VieNeu nào trên HuggingFace | 48 kHz / 24 kHz | Tự động | Chạy thẳng mọi checkpoint cộng đồng fine-tune mà không cần viết lại code hay convert sang ONNX! |
+| **Codec 48 kHz *(tự tải kèm)*** | **Pure-Rust `Candle`** (`.safetensors`) / ONNX | [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano) | **48 kHz** (full, stream, encode) | ~88 MB | Tự động dùng chung cho `base`, `enhanced` và các model fine-tune `.safetensors` (bản `q8` đã nhúng sẵn bên trong `.gguf`). |
+
+> **Chọn Backend thủ công (`--backend` hoặc `VIENEU_BACKEND`):**
+> - `--backend auto` *(mặc định)*: Ưu tiên chạy **Pure-Rust `Candle`** (`.safetensors` hoặc `.gguf`), tự động chuyển sang `ORT` nếu thư mục checkpoint chỉ có `onnx_update/` hoặc khi dùng `--model nano`.
+> - `--backend candle`: Ép chạy 100% thuần Rust trên Candle (không đụng tới `onnxruntime`).
+> - `--backend onnx`: Ép chạy đồ thị ONNX Runtime (`onnx_update/` / `onnx_int8/`).
+> - Khi dùng `vieneu download` ở chế độ mặc định (`Candle`), công cụ **không tải `onnxruntime`**. Nếu bạn cần thêm tính năng **Nhân bản giọng mẫu mới (`vieneu clone`)**, hãy thêm cờ `--with-clone` (`./vieneu download --model base --with-clone`) — các gói phát hành GitHub Releases & Docker image đã đóng gói sẵn `runtime/` ONNX Runtime nên dùng `clone` được ngay sau khi tải `speaker_encoder.onnx`!
 
 > [!IMPORTANT]
 > **Hướng dẫn tải bản `enhanced` (Gated Repository trên HuggingFace):**
@@ -85,14 +97,14 @@ Cả 4 mẫu dưới đây đều được tổng hợp trên cùng máy (**RTX 
 
 Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest) đã đóng gói sẵn binary `vieneu`, thư viện `ONNX Runtime` CPU và danh mục **25 giọng Việt 3 miền** (`assets/voices_v3_turbo.json`) — bạn chỉ cần giải nén và gõ `download` để tải model gốc miễn phí từ HuggingFace (không cần Python, không cần `HF_TOKEN`).
 
-| Nền tảng | Kiến trúc | Tệp phát hành (GitHub Releases) | ONNX Runtime đóng gói sẵn |
-| :--- | :---: | :--- | :---: |
-| **macOS Apple Silicon (M1–M4)** | `arm64` | `vieneu-macos-arm64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.31.1` trên macOS 14.4+) |
-| **macOS Intel** | `x86_64` | `vieneu-macos-x86_64.tar.gz` | `v1.19.2` (macOS 11+; `download` tự nâng lên `v1.23.2` trên macOS 14.4+) |
-| **Linux (Ubuntu 18.04–26.04 / Debian / RHEL)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | `v1.31.1` (`GLIBC 2.27+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`, hỗ trợ `--ort cuda`) |
-| **Linux ARM64 (Oracle Ampere / Graviton / Hetzner CAX)** | `arm64` | `vieneu-linux-arm64.tar.gz` | `v1.31.1` (`GLIBC 2.28+`; `download` tự hạ `v1.19.2` nếu `glibc < 2.28`) |
-| **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda\|cuda12\|cuda13`) |
-| **Docker Image (GHCR)** | `amd64` & `arm64` | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | `v1.31.1` + `ffmpeg` đóng gói sẵn (kéo về chạy ngay không cần build) |
+| Nền tảng | Kiến trúc | Tệp phát hành (GitHub Releases) | Tăng tốc Candle & ONNX Runtime đóng gói sẵn |
+| :--- | :---: | :--- | :--- |
+| **macOS Apple Silicon (M1–M4)** | `arm64` | `vieneu-macos-arm64.tar.gz` | **Candle Metal GPU + Accelerate AMX** + ORT `v1.19.2` (tự nâng `v1.31.1` trên macOS 14.4+) |
+| **macOS Intel** | `x86_64` | `vieneu-macos-x86_64.tar.gz` | **Candle Accelerate** + ORT `v1.19.2` (tự nâng `v1.23.2` trên macOS 14.4+) |
+| **Linux (Ubuntu 18.04–26.04 / Debian / RHEL)** | `x86_64` | `vieneu-linux-x86_64.tar.gz` | **Candle Pure-Rust** (`GLIBC 2.27+`) + ORT `v1.31.1` (tự hạ `v1.19.2` nếu `glibc < 2.28`) |
+| **Linux ARM64 (Oracle Ampere / Graviton / Hetzner CAX)** | `arm64` | `vieneu-linux-arm64.tar.gz` | **Candle Pure-Rust** (`GLIBC 2.28+`) + ORT `v1.31.1` (tự hạ `v1.19.2` nếu `glibc < 2.28`) |
+| **Windows 10 / 11** | `x86_64` | `vieneu-windows-x86_64.zip` | **Candle Pure-Rust** + ORT `v1.31.1` (CPU, nâng cấp CUDA qua `--ort cuda\|cuda12\|cuda13`) |
+| **Docker Image (GHCR)** | `amd64` & `arm64` | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | `:cuda12` biên dịch sẵn **Candle CUDA `BF16`** + ORT CUDA 12 + `ffmpeg` |
 
 ### 🍎 macOS (Apple Silicon M1–M4 & Intel `x86_64`)
 
@@ -184,8 +196,8 @@ Docker image được build và phát hành tự động lên **GitHub Container
 
 | Image GHCR | Kiến trúc | Mô tả |
 | :--- | :---: | :--- |
-| `ghcr.io/vuisme/vieneu-tts-rust:latest` (hoặc `:0.1.3`, `:cpu`) | `linux/amd64`, `linux/arm64` | Bản CPU (Ubuntu 24.04 + ORT `v1.31.1` + `ffmpeg`) cho mọi VPS x86_64 & ARM64 |
-| `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (hoặc `:0.1.3-cuda12`, `:gpu`) | `linux/amd64` | Bản GPU NVIDIA (CUDA 12.6 + cuDNN 9 + ORT CUDA 12 + `ffmpeg`) |
+| `ghcr.io/vuisme/vieneu-tts-rust:latest` (hoặc `:0.2.0`, `:cpu`) | `linux/amd64`, `linux/arm64` | Bản CPU (Ubuntu 24.04 + Pure-Rust Candle + ORT `v1.31.1` + `ffmpeg`) cho mọi VPS x86_64 & ARM64 |
+| `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (hoặc `:0.2.0-cuda12`, `:gpu`) | `linux/amd64` | Bản GPU NVIDIA (CUDA 12.6 + cuDNN 9 + **Candle CUDA `BF16`** + ORT CUDA 12 + `ffmpeg`) |
 
 #### Cách 1: Chạy ngay bằng Docker Compose (2 lệnh — không cần clone repo hay cài Rust!)
 
@@ -232,7 +244,8 @@ docker run -d --gpus all --name vieneu-tts-gpu --restart unless-stopped \
 | Biến môi trường | Mặc định | Ý nghĩa |
 | :--- | :---: | :--- |
 | `VIENEU_PORT` | `8080` | Cổng HTTP ánh xạ ra máy chủ (`<VIENEU_PORT>:8080`) |
-| `VIENEU_MODEL` | `base` | Checkpoint sử dụng (`base` mở không cần token; `enhanced` cần `HF_TOKEN`) |
+| `VIENEU_BACKEND` | `auto` | Runtime backend (`auto` = ưu tiên Pure-Rust Candle; `candle`; `onnx`) |
+| `VIENEU_MODEL` | `base` | Model sử dụng: `base` (Candle 48 kHz), `q8` (GGUF 179 MB 48 kHz), `nano` (24 kHz VPS nhẹ), `enhanced` (cần `HF_TOKEN`) |
 | `VIENEU_IDLE_TIMEOUT` | `20` | Số giây nhàn rỗi trước khi tự giải phóng model khỏi RAM/VRAM (`0` để giữ nóng liên tục) |
 | `VIENEU_API_KEY` | *(trống)* | Khoá bảo mật `Authorization: Bearer <key>` cho mọi API trừ `/health` |
 | `HF_TOKEN` | *(trống)* | HuggingFace Read Token (chỉ cần khi đặt `VIENEU_MODEL=enhanced`) |
@@ -265,20 +278,30 @@ Yêu cầu: Rust `1.92+` (Edition 2024).
 ```bash
 git clone https://github.com/vuisme/VieNeu-TTS-Rust.git
 cd VieNeu-TTS-Rust
+
+# Build mặc định (100% Pure Rust, không cần CUDA/Xcode):
 cargo build --release --bin vieneu
+# Tuỳ chọn bật GPU native cho Candle:
+#   macOS Apple Silicon: cargo build --release --features metal,accelerate --bin vieneu
+#   Linux/Windows CUDA : cargo build --release --features cuda --bin vieneu
 
-# Tải model gốc mặc định + ONNX Runtime + MOSS codec + sea_g2p.bin
-./target/release/vieneu download --ort auto
+# Tải model gốc mặc định (Pure-Rust Candle .safetensors — không cần ONNX Runtime):
+./target/release/vieneu download --model base
+# Hoặc tải bản GGUF Q8_0 gọn nhẹ 1 file duy nhất (179 MB):
+./target/release/vieneu download --model q8
+# Hoặc tải bản siêu nhẹ VieNeu-TTS-v3-Nano (24 kHz cho VPS 1-2 vCPU):
+./target/release/vieneu download --model nano
 
-# Kiểm tra hệ thống (GPU CUDA, model, số giọng)
+# Kiểm tra hệ thống (Candle accelerators, ONNX Runtime, trạng thái model)
 ./target/release/vieneu info
 ```
 
 > **Tuỳ chọn tải nâng cao:**
+> - Tải kèm tài nguyên nhân bản giọng (`speaker_encoder.onnx` + `denoiser.onnx` + ORT): thêm `--with-clone`
 > - Tải qua mirror HuggingFace: `HF_ENDPOINT=https://hf-mirror.com ./vieneu download` (hoặc `--hf-endpoint ...`)
-> - Tải cả 2 bản `base` và `enhanced` (cần đã Accept `enhanced` + có `HF_TOKEN`): `./vieneu download --model all --hf-token hf_xxx`
-> - Tải checkpoint VieNeu ONNX bất kỳ trên HuggingFace: `./vieneu download --hf-repo <owner/repo> --hf-rev main`
-> - Tự động tải model gốc ở lần chạy đầu tiên nếu thư mục `models/` còn trống: thêm `--auto-download` vào `speak`, `stream`, `clone` hoặc `serve`.
+> - Tải bản ONNX cũ thay vì Candle: `./vieneu download --model base --backend onnx`
+> - Tải bất kỳ checkpoint fine-tune VieNeu nào trên HuggingFace (`.safetensors` / `.gguf` / ONNX / Nano): `./vieneu download --hf-repo <owner/repo> --hf-rev main`
+> - Tự động tải model ở lần chạy đầu tiên nếu thư mục `models/` còn trống: thêm `--auto-download` vào `speak`, `stream`, `clone` hoặc `serve`.
 
 ---
 
@@ -531,15 +554,15 @@ with client.audio.speech.with_streaming_response.create(
 ## 7. Tóm tắt Lệnh CLI & Cấu trúc Workspace
 
 ```bash
-./vieneu info                                         # Kiểm tra GPU CUDA, ORT & trạng thái model
-./vieneu download [--model base|enhanced|all] [--ort auto|cpu|cuda|cuda12|cuda13] [--hf-token hf_xxx]
-./vieneu voices [--region Bắc|Trung|Nam] [--gender nam|nu] [--style tu_nhien|tin_tuc|doc_truyen] [--json] [--delete <id>]
-./vieneu g2p "Giá SP500 là 4.200,5 điểm. [cười]"      # Kiểm tra chuẩn hoá + IPA + BPE tokens
-./vieneu speak  -v hai_dang -t "Xin chào!" -o out.wav # Tổng hợp batch (48 kHz mono WAV)
-./vieneu stream -v hai_dang -t "Xin chào!" -o s.wav   # Streaming độ trễ thấp (hoặc --raw-stdout)
+./vieneu info                                         # Kiểm tra tăng tốc Candle (CPU/CUDA/Metal/Accelerate), ORT & model
+./vieneu download [--model base|q8|nano|enhanced|all] [--backend auto|candle|onnx] [--with-clone] [--hf-repo owner/repo] [--hf-token hf_xxx]
+./vieneu voices [--model base|nano] [--region Bắc|Trung|Nam] [--gender nam|nu] [--style tu_nhien|tin_tuc|doc_truyen] [--json] [--delete <id>]
+./vieneu g2p "Giá SP500 là 4.200,5 điểm. [cười]"      # Kiểm tra chuẩn hoá + IPA + tokens
+./vieneu speak  [--backend auto|candle|onnx] [--model base|q8|nano|enhanced] -v hai_dang -t "Xin chào!" -o out.wav
+./vieneu stream [--backend auto|candle|onnx] [--model base|q8|nano] -v hai_dang -t "Xin chào!" -o s.wav
 ./vieneu clone  --ref sample.wav --id my_voice -t "Thử giọng." -o clone.wav
-./vieneu serve  --host 127.0.0.1 --port 8080 [--idle-timeout 20|0|<giây>] # OpenAI-compatible HTTP API (mặc định tự giải phóng RAM sau 20s)
-./vieneu worker [--idle-timeout 20|0|<giây>]          # Daemon JSON-lines qua stdin/stdout (mặc định tự giải phóng RAM sau 20s)
+./vieneu serve  [--backend auto|candle|onnx] [--model base|q8|nano|enhanced] --host 127.0.0.1 --port 8080 [--idle-timeout 20|0|<giây>]
+./vieneu worker [--backend auto|candle|onnx] [--model base|q8|nano] [--idle-timeout 20|0|<giây>]
 ```
 
 ```text
@@ -571,8 +594,8 @@ VieNeu-TTS-Rust/
 
 - Dự án phát hành theo giấy phép **Apache License 2.0** (xem [LICENSE](LICENSE)).
 - Trọng số mô hình & thành phần nguồn mở thượng nguồn:
-  - [`pnnbao97/VieNeu-TTS`](https://github.com/pnnbao97/VieNeu-TTS) & [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (Apache-2.0 — Model gốc mặc định)
+  - [`pnnbao97/VieNeu-TTS`](https://github.com/pnnbao97/VieNeu-TTS), [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) & [`pnnbao-ump/VieNeu-TTS-v3-Nano`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) (Apache-2.0)
   - [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) (Gated Repo — Cần Accept & `HF_TOKEN`)
   - [`pnnbao97/sea-g2p`](https://github.com/pnnbao97/sea-g2p) (Apache-2.0)
-  - [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX)
-  - [`microsoft/onnxruntime`](https://github.com/microsoft/onnxruntime)
+  - [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano) & [`MOSS-Audio-Tokenizer-Nano-ONNX`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX)
+  - [`huggingface/candle`](https://github.com/huggingface/candle) & [`microsoft/onnxruntime`](https://github.com/microsoft/onnxruntime)

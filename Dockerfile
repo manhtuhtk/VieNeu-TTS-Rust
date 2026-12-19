@@ -1,29 +1,34 @@
 # syntax=docker/dockerfile:1
 
+ARG BUILDER_IMAGE=ubuntu:24.04
 ARG RUNTIME_IMAGE=ubuntu:24.04
 ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
+ARG CUDA_COMPUTE_CAP=80
 
 # -----------------------------------------------------------------------------
 # Stage 1: Build pure-Rust `vieneu` natively on $BUILDPLATFORM (zero QEMU
-#          overhead for Rust/LLVM LTO cross-compilation via cargo-zigbuild)
+#          overhead for Rust/LLVM LTO cross-compilation via cargo-zigbuild;
+#          enables native Candle CUDA BF16 when built with CUDA devel builder)
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS builder
+FROM --platform=$BUILDPLATFORM ${BUILDER_IMAGE} AS builder
 
 ARG BUILDARCH
 ARG TARGETARCH
 ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
+ARG CUDA_COMPUTE_CAP=80
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/root/.cargo \
     RUSTUP_HOME=/root/.rustup \
-    PATH="/root/.cargo/bin:${PATH}"
+    PATH="/usr/local/cuda/bin:/root/.cargo/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       gcc \
+      g++ \
       libc6-dev \
     && rm -rf /var/lib/apt/lists/* \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -41,7 +46,14 @@ RUN set -eu; \
     case "$RAW_TARGET" in amd64|x86_64) TARGET_A="amd64" ;; arm64|aarch64) TARGET_A="arm64" ;; *) echo "Unsupported target: $RAW_TARGET" >&2; exit 1 ;; esac; \
     mkdir -p /stage; \
     if [ "$BUILD_A" = "$TARGET_A" ]; then \
-      cargo build --release --bin vieneu; \
+      if [ "${ORT_FLAVOR}" != "cpu" ] && [ "${ORT_FLAVOR}" != "auto" ] && [ -x /usr/local/cuda/bin/nvcc ]; then \
+        export CUDA_HOME=/usr/local/cuda; \
+        export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP}"; \
+        export LIBRARY_PATH="/usr/local/cuda/lib64:/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-}"; \
+        cargo build --release --features cuda --bin vieneu; \
+      else \
+        cargo build --release --bin vieneu; \
+      fi; \
       cp /build/target/release/vieneu /stage/vieneu; \
     else \
       case "$TARGET_A" in \

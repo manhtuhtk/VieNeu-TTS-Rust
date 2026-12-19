@@ -43,11 +43,18 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
+    audiocpp_gguf::AudiocppGguf,
+    candle_moss::{MossAudioCodec, MossStreamSession},
+    candle_v3_turbo::{AcousticKvCache, CandleV3Turbo, SemanticKvCache},
     demucs::separate_short_mono_vocals_sync,
+    nano_ort::{
+        NANO_CLONE_FILES, NANO_CORE_FILES, NANO_MODEL_REPO, NANO_SAMPLE_RATE, OnnxV3NanoEngine,
+        VOICES_NANO_FALLBACK_URL,
+    },
     ort_runtime::{
         KaldiWindow, WinJobObject, build_ort_session_device, cpu_threads,
         detect_music_prob_16k_sync, get_ort_env, has_cuda_onnx_provider, kaldi_fbank,
-        resolve_ffmpeg,
+        resolve_ffmpeg, resolve_onnxruntime_lib,
     },
 };
 
@@ -60,7 +67,9 @@ pub const VOICE_MODEL_ENHANCED: &str = "blaze-voice-ai/vienue-v3-turbo-enhanced"
 pub const VOICE_ENHANCED_REVISION: &str = "bb7d6f8e33b464bda42330b57673d82d31d23ede";
 pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 pub const CODEC_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX";
+pub const CODEC_CANDLE_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano";
 pub const CODEC_REVISION: &str = "ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
+pub const GGUF_Q8_REL_PATH: &str = "gguf/vieneu-v3-turbo-q8_0.gguf";
 pub const CODEC_SAMPLES_PER_FRAME: usize = 3840;
 pub const ENCODER_PAD_CODE: i64 = 455;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 20;
@@ -86,13 +95,50 @@ const CHUNK_TAIL_SLACK: usize = 15;
 // 1. Standalone Asset & Model Variant Resolution
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendPreference {
+    /// Default: prefer Pure-Rust `Candle` (`.safetensors` / `.gguf`) if available,
+    /// fall back to dynamic `ORT` (`onnx_update/` / `onnx_int8/`); `v3-Nano` always uses `ORT`.
+    #[default]
+    Auto,
+    /// Force Pure-Rust `Candle` (`.safetensors` or packed `audiocpp` `.gguf`, zero ORT needed).
+    Candle,
+    /// Force dynamic ONNX Runtime (`onnx_update/`, `onnx_int8/`, or `v3-Nano`).
+    Onnx,
+}
+
+impl BackendPreference {
+    pub fn from_label(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "candle" | "rust" | "pure-rust" | "safetensors" | "gguf" => Ok(Self::Candle),
+            "onnx" | "ort" => Ok(Self::Onnx),
+            other => Err(format!(
+                "Backend không hợp lệ `{other}` (chọn: `auto` [mặc định ưu tiên Candle thuần Rust], `candle`, hoặc `onnx`)."
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Candle => "candle",
+            Self::Onnx => "onnx",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// `pnnbao-ump/VieNeu-TTS-v3-Turbo` (open default — no HF token required)
+    /// `pnnbao-ump/VieNeu-TTS-v3-Turbo` (open default — Candle safetensors or ONNX)
     Base,
     /// `blaze-voice-ai/vienue-v3-turbo-enhanced` (gated repo — requires HF Accept + HF_TOKEN)
     Enhanced,
-    /// Custom local directory containing `onnx_update/`
+    /// Single-file quantized `audiocpp` GGUF (`vieneu-v3-turbo-q8_0.gguf`, 179 MB, Pure-Rust Candle)
+    TurboQ8Gguf,
+    /// `pnnbao-ump/VieNeu-TTS-v3-Nano` (48M-param 24 kHz flow-matching CPU model via ORT)
+    Nano,
+    /// Custom local directory (safetensors / GGUF / onnx_update / onnx_int8 / Nano) or `.gguf` file
     Custom(PathBuf),
 }
 
@@ -102,18 +148,69 @@ impl Default for ModelVariant {
     }
 }
 
+fn is_valid_custom_checkpoint_path(p: &Path) -> bool {
+    if p.is_file() {
+        return p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    }
+    if !p.is_dir() {
+        return false;
+    }
+    p.join("update").join("model.safetensors").is_file()
+        || p.join("model.safetensors").is_file()
+        || p.join("onnx_update").is_dir()
+        || p.join("onnx_int8").is_dir()
+        || p.join("vector_estimator.onnx").is_file()
+        || find_gguf_in_dir(p).is_some()
+}
+
+fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
+    for candidate in [dir.to_path_buf(), dir.join("gguf")] {
+        if let Ok(entries) = std::fs::read_dir(&candidate) {
+            let mut ggufs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                })
+                .collect();
+            ggufs.sort();
+            // Prefer q8_0 when multiple ggufs exist
+            if let Some(q8) = ggufs.iter().find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("q8"))
+            }) {
+                return Some(q8.clone());
+            }
+            if let Some(first) = ggufs.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
 impl ModelVariant {
     pub fn from_label(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "base" | "b" | "original" | "default" | "v3-turbo" => Ok(Self::Base),
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "base" | "b" | "original" | "default" | "v3-turbo" | "turbo" => Ok(Self::Base),
             "enhanced" | "e" | "v3-enhanced" => Ok(Self::Enhanced),
-            other => {
-                let p = PathBuf::from(other);
-                if p.join("onnx_update").is_dir() {
+            "q8" | "gguf" | "q8_0" | "turbo-q8" | "v3-turbo-q8" => Ok(Self::TurboQ8Gguf),
+            "nano" | "v3-nano" | "v3nano" => Ok(Self::Nano),
+            _ => {
+                let p = PathBuf::from(trimmed);
+                if is_valid_custom_checkpoint_path(&p) {
                     Ok(Self::Custom(p))
                 } else {
                     Err(format!(
-                        "Model không hợp lệ `{raw}` (hỗ trợ: `base` [mặc định], `enhanced` [cần Accept + HF_TOKEN], hoặc đường dẫn chứa `onnx_update/`)."
+                        "Model không hợp lệ `{raw}` (hỗ trợ: `base` [mặc định], `q8` [GGUF 179 MB], `nano` [24 kHz siêu nhẹ], `enhanced` [cần Accept + HF_TOKEN], hoặc đường dẫn chứa `.safetensors` / `.gguf` / `onnx_update/`)."
                     ))
                 }
             }
@@ -122,9 +219,21 @@ impl ModelVariant {
 
     pub fn model_repo_id(&self) -> String {
         match self {
-            Self::Base => VOICE_MODEL.to_string(),
+            Self::Base | Self::TurboQ8Gguf => VOICE_MODEL.to_string(),
             Self::Enhanced => VOICE_MODEL_ENHANCED.to_string(),
+            Self::Nano => NANO_MODEL_REPO.to_string(),
             Self::Custom(p) => p.to_string_lossy().to_string(),
+        }
+    }
+
+    pub fn is_nano_path(&self, home: &Path) -> bool {
+        match self {
+            Self::Nano => true,
+            Self::Custom(p) => p.join("vector_estimator.onnx").is_file(),
+            _ => {
+                let _ = home;
+                false
+            }
         }
     }
 
@@ -132,6 +241,8 @@ impl ModelVariant {
         match self {
             Self::Base => default_base_checkpoint_dir(home),
             Self::Enhanced => default_enhanced_checkpoint_dir(home),
+            Self::TurboQ8Gguf => default_q8_gguf_path(home),
+            Self::Nano => default_nano_checkpoint_dir(home),
             Self::Custom(p) => p.clone(),
         }
     }
@@ -256,6 +367,7 @@ pub fn load_preset_voice_infos_from_file(path: &Path) -> Result<Vec<PresetVoiceI
             .get("codes")
             .and_then(Value::as_array)
             .map(|a| a.len())
+            .or_else(|| v.get("style").and_then(Value::as_array).map(|a| a.len()))
             .unwrap_or(0);
         infos.push(PresetVoiceInfo {
             id: vietnamese_to_slug(name),
@@ -282,6 +394,28 @@ pub fn load_preset_voice_catalog(home: &Path) -> Result<Vec<PresetVoiceInfo>, St
     let path = resolve_preset_voices_json(home)
         .ok_or_else(|| "Không tìm thấy tệp voices_v3_turbo.json.".to_string())?;
     load_preset_voice_infos_from_file(&path)
+}
+
+pub fn load_preset_voice_catalog_for_variant(
+    home: &Path,
+    variant: &ModelVariant,
+) -> Result<Vec<PresetVoiceInfo>, String> {
+    if variant.is_nano_path(home) {
+        let path = resolve_nano_voices_json(home).ok_or_else(|| {
+            "Không tìm thấy tệp voices_v3_nano.json (hãy chạy `vieneu download --model nano`)."
+                .to_string()
+        })?;
+        return load_preset_voice_infos_from_file(&path);
+    }
+    load_preset_voice_catalog(home)
+}
+
+pub fn variant_sample_rate(home: &Path, variant: &ModelVariant) -> u32 {
+    if variant.is_nano_path(home) {
+        NANO_SAMPLE_RATE
+    } else {
+        VOICE_SAMPLE_RATE
+    }
 }
 
 fn candidate_sea_g2p_dicts(home: &Path) -> Vec<PathBuf> {
@@ -317,6 +451,27 @@ fn candidate_preset_voices_files(home: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn candidate_nano_voices_files(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_path) = std::env::var("VIENEU_NANO_VOICES_JSON") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            out.push(PathBuf::from(trimmed));
+        }
+    }
+    out.push(default_nano_checkpoint_dir(home).join("voices_v3_nano.json"));
+    out.push(home.join("models").join("voices_v3_nano.json"));
+    out.push(home.join("assets").join("voices_v3_nano.json"));
+    out.push(home.join("voices_v3_nano.json"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("assets").join("voices_v3_nano.json"));
+            out.push(dir.join("models").join("voices_v3_nano.json"));
+        }
+    }
+    out
+}
+
 pub fn resolve_sea_g2p_dict(home: &Path) -> Option<PathBuf> {
     candidate_sea_g2p_dicts(home)
         .into_iter()
@@ -325,6 +480,12 @@ pub fn resolve_sea_g2p_dict(home: &Path) -> Option<PathBuf> {
 
 pub fn resolve_preset_voices_json(home: &Path) -> Option<PathBuf> {
     candidate_preset_voices_files(home)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+pub fn resolve_nano_voices_json(home: &Path) -> Option<PathBuf> {
+    candidate_nano_voices_files(home)
         .into_iter()
         .find(|p| p.is_file())
 }
@@ -341,6 +502,16 @@ pub fn default_base_checkpoint_dir(home: &Path) -> PathBuf {
     home.join("models").join("vieneu-tts-v3-turbo")
 }
 
+pub fn default_q8_gguf_path(home: &Path) -> PathBuf {
+    default_base_checkpoint_dir(home)
+        .join("gguf")
+        .join("vieneu-v3-turbo-q8_0.gguf")
+}
+
+pub fn default_nano_checkpoint_dir(home: &Path) -> PathBuf {
+    home.join("models").join("vieneu-tts-v3-nano")
+}
+
 pub fn default_codec_dir(home: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("VIENEU_CODEC_DIR") {
         let trimmed = env_dir.trim();
@@ -349,6 +520,81 @@ pub fn default_codec_dir(home: &Path) -> PathBuf {
         }
     }
     home.join("models").join("moss-audio-tokenizer-nano")
+}
+
+fn has_candle_moss_in_dir(dir: &Path) -> bool {
+    dir.join("config.json").is_file()
+        && (dir.join("model-00001-of-00001.safetensors").is_file()
+            || dir.join("model.safetensors").is_file())
+}
+
+fn resolve_candle_moss_dir(checkpoint_dir: &Path, codec_dir: &Path) -> Option<PathBuf> {
+    if has_candle_moss_in_dir(codec_dir) {
+        return Some(codec_dir.to_path_buf());
+    }
+    let bundled = checkpoint_dir.join("moss_audio_tokenizer_nano");
+    if has_candle_moss_in_dir(&bundled) {
+        return Some(bundled);
+    }
+    None
+}
+
+fn resolve_onnx_turbo_subdir(checkpoint_dir: &Path) -> Option<PathBuf> {
+    for sub in ["onnx_update", "onnx_int8", "onnx"] {
+        let d = checkpoint_dir.join(sub);
+        if d.join("vieneu_prefill.onnx").is_file() && d.join("vieneu_v3_heads.npz").is_file() {
+            return Some(d);
+        }
+    }
+    if checkpoint_dir.join("vieneu_prefill.onnx").is_file()
+        && checkpoint_dir.join("vieneu_v3_heads.npz").is_file()
+    {
+        return Some(checkpoint_dir.to_path_buf());
+    }
+    None
+}
+
+/// Returns true if all required local model assets exist for running `(variant, backend)`
+/// without needing `--auto-download`.
+pub fn is_variant_ready(home: &Path, variant: &ModelVariant, backend: BackendPreference) -> bool {
+    if resolve_sea_g2p_dict(home).is_none() {
+        return false;
+    }
+    let ckpt = variant.resolve_checkpoint_dir(home);
+    if variant.is_nano_path(home) {
+        return ckpt.join("vector_estimator.onnx").is_file()
+            && ckpt.join("codec_decoder.onnx").is_file()
+            && ckpt.join("text_encoder.onnx").is_file()
+            && ckpt.join("duration_predictor.onnx").is_file()
+            && ckpt.join("constants.npz").is_file()
+            && resolve_nano_voices_json(home).is_some()
+            && resolve_onnxruntime_lib(home).is_some();
+    }
+    if resolve_preset_voices_json(home).is_none() {
+        return false;
+    }
+    if matches!(variant, ModelVariant::TurboQ8Gguf)
+        || (ckpt.is_file()
+            && ckpt
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+    {
+        return ckpt.is_file();
+    }
+    let codec_dir = default_codec_dir(home);
+    let candle_ready = (ckpt.join("update").join("model.safetensors").is_file()
+        || ckpt.join("model.safetensors").is_file())
+        && resolve_candle_moss_dir(&ckpt, &codec_dir).is_some();
+    let gguf_ready = find_gguf_in_dir(&ckpt).is_some();
+    let onnx_ready = resolve_onnx_turbo_subdir(&ckpt).is_some()
+        && codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
+        && resolve_onnxruntime_lib(home).is_some();
+    match backend {
+        BackendPreference::Candle => candle_ready || gguf_ready,
+        BackendPreference::Onnx => onnx_ready,
+        BackendPreference::Auto => candle_ready || gguf_ready || onnx_ready,
+    }
 }
 
 // ============================================================================
@@ -1510,11 +1756,27 @@ pub struct VieNeuTokenizer {
 }
 
 impl VieNeuTokenizer {
+    pub fn empty() -> Self {
+        let split_re = FancyRegex::new(r"\s+").unwrap();
+        Self {
+            vocab: HashMap::new(),
+            added_tokens: Vec::new(),
+            merges: HashMap::new(),
+            byte_to_unicode: build_gpt2_byte_to_unicode(),
+            split_re,
+            unk_id: 0,
+        }
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Không đọc được tokenizer.json: {e}"))?;
-        let val: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("tokenizer.json không hợp lệ: {e}"))?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let val: Value =
+            serde_json::from_str(raw).map_err(|e| format!("tokenizer.json không hợp lệ: {e}"))?;
 
         let mut vocab = HashMap::new();
         if let Some(obj) = val
@@ -2279,6 +2541,7 @@ pub fn decide_adaptive_denoise(emb_raw: &[f32], emb_denoised: &[f32]) -> (Adapti
 pub struct PresetVoice {
     pub speaker_emb: Vec<f32>,
     pub codes: Option<Vec<Vec<i64>>>,
+    pub nano_style: Option<Vec<Vec<f32>>>,
 }
 
 /// Reusable serialized zero-shot cloned voice profile (`.json`).
@@ -2292,6 +2555,8 @@ pub struct VoiceProfile {
     pub created_at: String,
     pub speaker_emb: Vec<f32>,
     pub codes: Option<Vec<Vec<i64>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nano_style: Option<Vec<Vec<f32>>>,
 }
 
 impl VoiceProfile {
@@ -2333,6 +2598,11 @@ pub struct SynthParams {
     pub denoise: bool,
     pub babble_retries: usize,
     pub frame_cap: bool,
+    // v3-Nano flow-matching ODE knobs
+    pub nano_steps: usize,
+    pub nano_cfg: f32,
+    pub nano_sway: f32,
+    pub nano_speed: f32,
 }
 
 impl Default for SynthParams {
@@ -2349,6 +2619,10 @@ impl Default for SynthParams {
             denoise: true,
             babble_retries: BABBLE_MAX_RETRIES,
             frame_cap: true,
+            nano_steps: 16,
+            nano_cfg: 3.0,
+            nano_sway: 0.0,
+            nano_speed: 1.0,
         }
     }
 }
@@ -2474,11 +2748,35 @@ struct VieNeuConfig {
 }
 
 impl VieNeuConfig {
+    fn empty() -> Self {
+        Self {
+            n_vq: 16,
+            hidden: 768,
+            num_layers: 12,
+            local_layers: 1,
+            local_heads: 8,
+            local_head_dim: 96,
+            audio_pad: 1024,
+            tps: 3,
+            tpe: 4,
+            sgs: 5,
+            eos_speech: 6,
+            ref_slot: 7,
+            default_style_id: 16,
+            use_speaker_embedding: true,
+            speaker_encoder_filename: "speaker_encoder.onnx".to_string(),
+        }
+    }
+
     fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Không đọc được onnx_update/config.json: {e}"))?;
-        let c: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("onnx_update/config.json lỗi JSON: {e}"))?;
+            .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    fn from_json_str(raw: &str) -> Result<Self, String> {
+        let c: Value =
+            serde_json::from_str(raw).map_err(|e| format!("config.json lỗi JSON: {e}"))?;
         let get_u = |k: &str, d: usize| c.get(k).and_then(Value::as_u64).map(|v| v as usize).unwrap_or(d);
         let get_i = |k: &str, d: i64| c.get(k).and_then(Value::as_i64).unwrap_or(d);
         let hidden = get_u("hidden_size", 768);
@@ -2512,12 +2810,32 @@ impl VieNeuConfig {
 
 pub type NativeVieNeuEngine = VieNeuEngine;
 
+enum EngineCore {
+    CandleTurbo {
+        model: Box<CandleV3Turbo>,
+        codec: Box<MossAudioCodec>,
+    },
+    OnnxTurbo {
+        sess_pre: Session,
+        sess_dec: Session,
+        sess_ac: Session,
+        sess_codec_dec: Session,
+        sess_codec_step: Option<Session>,
+        codec_stream_spec: Option<StreamingDecodeSpec>,
+        sess_codec_enc: Option<Session>,
+    },
+    OnnxNano {
+        nano: Box<OnnxV3NanoEngine>,
+    },
+}
+
 pub struct VieNeuEngine {
     root: PathBuf,
     checkpoint_dir: PathBuf,
     codec_dir: PathBuf,
     threads: usize,
     want_cuda: bool,
+    sample_rate: u32,
     pub backend_label: String,
     cfg: VieNeuConfig,
     heads: VieNeuHeads,
@@ -2527,13 +2845,7 @@ pub struct VieNeuEngine {
     preset_infos: HashMap<String, PresetVoiceInfo>,
     aliases: HashMap<String, String>,
     default_voice: Option<String>,
-    sess_pre: Session,
-    sess_dec: Session,
-    sess_ac: Session,
-    sess_codec_dec: Session,
-    sess_codec_step: Option<Session>,
-    codec_stream_spec: Option<StreamingDecodeSpec>,
-    sess_codec_enc: Option<Session>,
+    core: EngineCore,
     denoiser: Option<OnnxDenoiser>,
     speaker_encoder: Option<OnnxSpeakerEncoder>,
     ref_cache_order: VecDeque<String>,
@@ -2548,9 +2860,25 @@ impl VieNeuEngine {
         threads: usize,
         want_cuda: bool,
     ) -> Result<Self, String> {
-        let checkpoint_dir = variant.resolve_checkpoint_dir(home);
+        Self::load_variant_with_backend(
+            home,
+            variant,
+            BackendPreference::Auto,
+            threads,
+            want_cuda,
+        )
+    }
+
+    pub fn load_variant_with_backend(
+        home: &Path,
+        variant: &ModelVariant,
+        backend: BackendPreference,
+        threads: usize,
+        want_cuda: bool,
+    ) -> Result<Self, String> {
+        let checkpoint_path = variant.resolve_checkpoint_dir(home);
         let codec_dir = default_codec_dir(home);
-        Self::load(home, &checkpoint_dir, &codec_dir, threads, want_cuda)
+        Self::load_with_backend(home, &checkpoint_path, &codec_dir, backend, threads, want_cuda)
     }
 
     pub fn load(
@@ -2560,30 +2888,106 @@ impl VieNeuEngine {
         threads: usize,
         want_cuda: bool,
     ) -> Result<Self, String> {
-        let onnx_dir = checkpoint_dir.join("onnx_update");
-        if !onnx_dir.is_dir() {
-            let lower = checkpoint_dir.to_string_lossy().to_ascii_lowercase();
-            if lower.contains("enhanced") {
+        Self::load_with_backend(
+            root,
+            checkpoint_dir,
+            codec_dir,
+            BackendPreference::Auto,
+            threads,
+            want_cuda,
+        )
+    }
+
+    pub fn load_with_backend(
+        root: &Path,
+        checkpoint_path: &Path,
+        codec_dir: &Path,
+        backend: BackendPreference,
+        threads: usize,
+        want_cuda: bool,
+    ) -> Result<Self, String> {
+        let dict_path = resolve_sea_g2p_dict(root).ok_or_else(|| {
+            "Thiếu tệp từ điển sea_g2p.bin trong models/ (chạy `vieneu download`).".to_string()
+        })?;
+        let g2p = SeaG2pPipeline::open(&dict_path)?;
+        let effective_threads = if threads > 0 {
+            threads.min(16)
+        } else {
+            cpu_threads()
+        };
+
+        // ── Case 1: VieNeu-TTS-v3-Nano (24 kHz ONNX Flow-Matching) ──────────
+        if checkpoint_path.join("vector_estimator.onnx").is_file()
+            || checkpoint_path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("v3-nano")
+        {
+            if !checkpoint_path.join("vector_estimator.onnx").is_file() {
                 return Err(format!(
-                    "Chưa tải model Enhanced tại {}. Model này là Gated Repo trên HuggingFace — vui lòng: (1) Đăng nhập & bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} , (2) Tạo Read Token tại https://huggingface.co/settings/tokens , (3) Chạy: vieneu download --model enhanced --hf-token hf_xxx (hoặc bỏ --model enhanced để dùng model gốc mặc định).",
-                    checkpoint_dir.display()
+                    "Chưa tải model VieNeu-TTS-v3-Nano tại {}. Hãy chạy: vieneu download --model nano",
+                    checkpoint_path.display()
                 ));
             }
-            return Err(format!(
-                "Thiếu thư mục onnx_update tại {} (hãy chạy `vieneu download` để tải model từ HuggingFace).",
-                onnx_dir.display()
-            ));
+            let voices_path = resolve_nano_voices_json(root).ok_or_else(|| {
+                "Thiếu tệp voices_v3_nano.json (hãy chạy `vieneu download --model nano`)."
+                    .to_string()
+            })?;
+            let mut presets = HashMap::new();
+            let mut preset_infos = HashMap::new();
+            let mut aliases = HashMap::new();
+            let mut default_voice = None;
+            Self::load_voices_file(
+                &voices_path,
+                &mut presets,
+                &mut preset_infos,
+                &mut aliases,
+                &mut default_voice,
+            )?;
+            let nano = OnnxV3NanoEngine::load(root, checkpoint_path, effective_threads)?;
+            let sr = nano.sample_rate;
+            return Ok(Self {
+                root: root.to_path_buf(),
+                checkpoint_dir: checkpoint_path.to_path_buf(),
+                codec_dir: codec_dir.to_path_buf(),
+                threads: effective_threads,
+                want_cuda: false,
+                sample_rate: sr,
+                backend_label: "ONNX / CPU / v3-Nano 24kHz".to_string(),
+                cfg: VieNeuConfig::empty(),
+                heads: VieNeuHeads {
+                    text_emb: Vec::new(),
+                    audio_emb: Vec::new(),
+                    text_vocab: 0,
+                    audio_vocab: 0,
+                    hidden: 0,
+                    xvec_w: None,
+                    xvec_b: None,
+                    xvec_ln_w: None,
+                    xvec_ln_b: None,
+                    xvec_ln_eps: 1e-5,
+                    spk_dim: 192,
+                },
+                tokenizer: VieNeuTokenizer::empty(),
+                g2p,
+                presets,
+                preset_infos,
+                aliases,
+                default_voice,
+                core: EngineCore::OnnxNano {
+                    nano: Box::new(nano),
+                },
+                denoiser: None,
+                speaker_encoder: None,
+                ref_cache_order: VecDeque::new(),
+                ref_cache: HashMap::new(),
+                last_raw_ref_emb: None,
+            });
         }
-        let dict_path = resolve_sea_g2p_dict(root)
-            .ok_or_else(|| "Thiếu tệp từ điển sea_g2p.bin trong models/ (chạy `vieneu download`).".to_string())?;
+
+        // Load Turbo 25 preset voices
         let voices_path = resolve_preset_voices_json(root)
             .ok_or_else(|| "Thiếu tệp voices_v3_turbo.json trong models/ hoặc assets/.".to_string())?;
-
-        let cfg = VieNeuConfig::from_file(&onnx_dir.join("config.json"))?;
-        let heads = load_vieneu_heads_npz(&onnx_dir.join("vieneu_v3_heads.npz"))?;
-        let tokenizer = VieNeuTokenizer::from_file(&onnx_dir.join("tokenizer.json"))?;
-        let g2p = SeaG2pPipeline::open(&dict_path)?;
-
         let mut presets = HashMap::new();
         let mut preset_infos = HashMap::new();
         let mut aliases = HashMap::new();
@@ -2595,7 +2999,15 @@ impl VieNeuEngine {
             &mut aliases,
             &mut default_voice,
         )?;
-        let repo_voices = checkpoint_dir.join("voices_v3_turbo.json");
+        let ckpt_dir_for_extras = if checkpoint_path.is_file() {
+            checkpoint_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| checkpoint_path.to_path_buf())
+        } else {
+            checkpoint_path.to_path_buf()
+        };
+        let repo_voices = ckpt_dir_for_extras.join("voices_v3_turbo.json");
         if repo_voices.is_file() {
             let _ = Self::load_voices_file(
                 &repo_voices,
@@ -2606,11 +3018,157 @@ impl VieNeuEngine {
             );
         }
 
-        let effective_threads = if threads > 0 {
-            threads.min(16)
+        // ── Case 2: Packed `audiocpp` GGUF single-file (Pure-Rust Candle) ───
+        let explicit_gguf_file = checkpoint_path.is_file()
+            && checkpoint_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        let is_q8_missing = checkpoint_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && !checkpoint_path.is_file();
+        if is_q8_missing {
+            return Err(format!(
+                "Chưa tải tệp GGUF tại {}. Hãy chạy: vieneu download --model q8",
+                checkpoint_path.display()
+            ));
+        }
+
+        let has_safetensors = checkpoint_path.join("update").join("model.safetensors").is_file()
+            || checkpoint_path.join("model.safetensors").is_file();
+        let candle_moss_dir = resolve_candle_moss_dir(&ckpt_dir_for_extras, codec_dir);
+        let dir_gguf = if !explicit_gguf_file && !has_safetensors && checkpoint_path.is_dir() {
+            find_gguf_in_dir(checkpoint_path)
         } else {
-            cpu_threads()
+            None
         };
+        let onnx_sub = if checkpoint_path.is_dir() {
+            resolve_onnx_turbo_subdir(checkpoint_path)
+        } else {
+            None
+        };
+        let onnx_codec_ok = codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file();
+
+        let use_candle = match backend {
+            BackendPreference::Candle => true,
+            BackendPreference::Onnx => false,
+            BackendPreference::Auto => {
+                explicit_gguf_file
+                    || (has_safetensors && candle_moss_dir.is_some())
+                    || dir_gguf.is_some()
+                    || !(onnx_sub.is_some() && onnx_codec_ok)
+            }
+        };
+
+        if use_candle {
+            let (model, codec, cfg_raw, tok_raw) = if explicit_gguf_file || dir_gguf.is_some() {
+                let gguf_path = if explicit_gguf_file {
+                    checkpoint_path.to_path_buf()
+                } else {
+                    dir_gguf.unwrap()
+                };
+                let gguf = AudiocppGguf::from_file(&gguf_path)?;
+                let (model, cfg_raw, tok_raw) = CandleV3Turbo::load_from_gguf(&gguf, want_cuda)?;
+                let codec = MossAudioCodec::load_from_gguf(&gguf, &model.device)?;
+                (model, codec, cfg_raw, tok_raw)
+            } else {
+                if !has_safetensors {
+                    let lower = checkpoint_path.to_string_lossy().to_ascii_lowercase();
+                    if lower.contains("enhanced") {
+                        return Err(format!(
+                            "Chưa tải model Enhanced (.safetensors) tại {}. Model này là Gated Repo — hãy bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} rồi chạy: vieneu download --model enhanced --hf-token hf_xxx",
+                            checkpoint_path.display()
+                        ));
+                    }
+                    return Err(format!(
+                        "Chưa tải model Pure-Rust Candle (.safetensors) tại {}. Hãy chạy: vieneu download (hoặc dùng `--backend onnx` nếu bạn chỉ có bản ONNX cũ).",
+                        checkpoint_path.display()
+                    ));
+                }
+                let moss_dir = candle_moss_dir.ok_or_else(|| {
+                    format!(
+                        "Thiếu codec MOSS Safetensors tại {} (cần `config.json` và `model-00001-of-00001.safetensors`). Hãy chạy: vieneu download",
+                        codec_dir.display()
+                    )
+                })?;
+                let (model, cfg_raw, tok_raw) =
+                    CandleV3Turbo::load_from_safetensors_dir(checkpoint_path, want_cuda)?;
+                let codec = MossAudioCodec::load_from_dir(&moss_dir, &model.device)?;
+                (model, codec, cfg_raw, tok_raw)
+            };
+
+            let cfg = VieNeuConfig::from_json_str(&cfg_raw)?;
+            let tokenizer = VieNeuTokenizer::from_json_str(&tok_raw)?;
+            let heads = VieNeuHeads {
+                text_emb: model.text_emb_f32.clone(),
+                audio_emb: model.audio_emb_f32.clone(),
+                text_vocab: model.text_vocab,
+                audio_vocab: model.audio_vocab,
+                hidden: model.cfg.hidden_size,
+                xvec_w: model.xvec_w.clone(),
+                xvec_b: model.xvec_b.clone(),
+                xvec_ln_w: model.xvec_ln_w.clone(),
+                xvec_ln_b: model.xvec_ln_b.clone(),
+                xvec_ln_eps: 1e-5,
+                spk_dim: model.spk_dim,
+            };
+            let backend_label = model.backend_label.clone();
+            let sample_rate = codec.sample_rate;
+            return Ok(Self {
+                root: root.to_path_buf(),
+                checkpoint_dir: ckpt_dir_for_extras,
+                codec_dir: codec_dir.to_path_buf(),
+                threads: effective_threads,
+                want_cuda,
+                sample_rate,
+                backend_label,
+                cfg,
+                heads,
+                tokenizer,
+                g2p,
+                presets,
+                preset_infos,
+                aliases,
+                default_voice,
+                core: EngineCore::CandleTurbo {
+                    model: Box::new(model),
+                    codec: Box::new(codec),
+                },
+                denoiser: None,
+                speaker_encoder: None,
+                ref_cache_order: VecDeque::new(),
+                ref_cache: HashMap::new(),
+                last_raw_ref_emb: None,
+            });
+        }
+
+        // ── Case 3: ONNX Runtime v3-Turbo (`onnx_update/` or `onnx_int8/`) ──
+        let Some(onnx_dir) = onnx_sub else {
+            let lower = checkpoint_path.to_string_lossy().to_ascii_lowercase();
+            if lower.contains("enhanced") {
+                return Err(format!(
+                    "Chưa tải model Enhanced ONNX tại {}. Hãy bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} rồi chạy: vieneu download --model enhanced --backend onnx --hf-token hf_xxx",
+                    checkpoint_path.display()
+                ));
+            }
+            return Err(format!(
+                "Thiếu thư mục onnx_update/ tại {} (hãy chạy `vieneu download --backend onnx` để tải bản ONNX).",
+                checkpoint_path.display()
+            ));
+        };
+        if !onnx_codec_ok {
+            return Err(format!(
+                "Thiếu codec MOSS ONNX tại {} (hãy chạy `vieneu download --backend onnx`).",
+                codec_dir.display()
+            ));
+        }
+
+        let cfg = VieNeuConfig::from_file(&onnx_dir.join("config.json"))?;
+        let heads = load_vieneu_heads_npz(&onnx_dir.join("vieneu_v3_heads.npz"))?;
+        let tokenizer = VieNeuTokenizer::from_file(&onnx_dir.join("tokenizer.json"))?;
+
         let use_cuda = want_cuda && has_cuda_onnx_provider(root);
         let backend_label = if use_cuda {
             "ONNX / CUDA / FP32".to_string()
@@ -2669,10 +3227,11 @@ impl VieNeuEngine {
 
         Ok(Self {
             root: root.to_path_buf(),
-            checkpoint_dir: checkpoint_dir.to_path_buf(),
+            checkpoint_dir: ckpt_dir_for_extras,
             codec_dir: codec_dir.to_path_buf(),
             threads: effective_threads,
             want_cuda: use_cuda,
+            sample_rate: VOICE_SAMPLE_RATE,
             backend_label,
             cfg,
             heads,
@@ -2682,13 +3241,15 @@ impl VieNeuEngine {
             preset_infos,
             aliases,
             default_voice,
-            sess_pre,
-            sess_dec,
-            sess_ac,
-            sess_codec_dec,
-            sess_codec_step,
-            codec_stream_spec,
-            sess_codec_enc: None,
+            core: EngineCore::OnnxTurbo {
+                sess_pre,
+                sess_dec,
+                sess_ac,
+                sess_codec_dec,
+                sess_codec_step,
+                codec_stream_spec,
+                sess_codec_enc: None,
+            },
             denoiser: None,
             speaker_encoder: None,
             ref_cache_order: VecDeque::new(),
@@ -2727,12 +3288,28 @@ impl VieNeuEngine {
                         .collect();
                     strip_encoder_pad_frame(raw_codes)
                 });
-                let code_frames = codes.as_ref().map(|c| c.len()).unwrap_or(0);
+                let nano_style = v.get("style").and_then(Value::as_array).map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_array)
+                        .map(|r| {
+                            r.iter()
+                                .filter_map(Value::as_f64)
+                                .map(|x| x as f32)
+                                .collect::<Vec<f32>>()
+                        })
+                        .collect::<Vec<Vec<f32>>>()
+                });
+                let code_frames = codes
+                    .as_ref()
+                    .map(|c| c.len())
+                    .or_else(|| nano_style.as_ref().map(|s| s.len()))
+                    .unwrap_or(0);
                 presets.insert(
                     name.clone(),
                     PresetVoice {
                         speaker_emb,
                         codes,
+                        nano_style,
                     },
                 );
                 let mut voice_aliases = Vec::new();
@@ -2845,7 +3422,25 @@ impl VieNeuEngine {
         &self.checkpoint_dir
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn is_nano(&self) -> bool {
+        matches!(self.core, EngineCore::OnnxNano { .. })
+    }
+
+    pub fn encode_phonemes(&self, phonemes: &str) -> Vec<i64> {
+        match &self.core {
+            EngineCore::OnnxNano { nano } => nano.cfg.encode_phones(phonemes),
+            _ => self.tokenizer.encode(phonemes),
+        }
+    }
+
     pub fn model_name(&self) -> String {
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            return NANO_MODEL_REPO.to_string();
+        }
         let lower = self.checkpoint_dir.to_string_lossy().to_ascii_lowercase();
         if lower.contains("enhanced") {
             VOICE_MODEL_ENHANCED.to_string()
@@ -2866,7 +3461,7 @@ impl VieNeuEngine {
 
     /// Enrolls a reference audio clip (`.wav`, `.mp3`, `.m4a`, `.ogg`, etc.) into a
     /// reusable `VoiceProfile` containing its 192-d speaker embedding and optional
-    /// 16-codebook MOSS prompt codes.
+    /// 16-codebook MOSS prompt codes (or `[50, 256]` style tokens for `v3-Nano`).
     pub fn enroll_voice_profile(
         &mut self,
         ref_audio_path: &Path,
@@ -2874,6 +3469,38 @@ impl VieNeuEngine {
         denoise: bool,
         use_ref_codes: bool,
     ) -> Result<VoiceProfile, String> {
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            let (raw_orig_wav, raw_orig_sr) = read_wav_any_mono_f32(&self.root, ref_audio_path)?;
+            let max_s = (30.0 * raw_orig_sr as f64) as usize;
+            let mut wav = raw_orig_wav[..raw_orig_wav.len().min(max_s)].to_vec();
+            let mut sr = raw_orig_sr;
+            let raw_ref_emb = self.ensure_speaker_encoder()?.embed(&wav, sr)?;
+            if denoise {
+                if let Ok(den) = self.ensure_denoiser() {
+                    if let Ok(den_wav) = den.denoise(&wav, sr) {
+                        wav = den_wav;
+                        sr = OnnxDenoiser::WAV_RATE;
+                    }
+                }
+            }
+            let speaker_emb = self.ensure_speaker_encoder()?.embed(&wav, sr)?;
+            let wav_24k = resample_sinc_mono(&wav, sr, NANO_SAMPLE_RATE);
+            let style = match &mut self.core {
+                EngineCore::OnnxNano { nano } => nano.extract_reference_style(&wav_24k)?,
+                _ => unreachable!(),
+            };
+            self.last_raw_ref_emb = Some(raw_ref_emb);
+            return Ok(VoiceProfile {
+                format: 1,
+                name: name.to_string(),
+                model: self.model_name(),
+                created_at: Utc::now().to_rfc3339(),
+                speaker_emb,
+                codes: None,
+                nano_style: Some(style),
+            });
+        }
+
         let (speaker_emb, codes) =
             self.prepare_reference(ref_audio_path, Some(name), denoise, use_ref_codes)?;
         Ok(VoiceProfile {
@@ -2883,6 +3510,7 @@ impl VieNeuEngine {
             created_at: Utc::now().to_rfc3339(),
             speaker_emb,
             codes,
+            nano_style: None,
         })
     }
 
@@ -3145,6 +3773,70 @@ impl VieNeuEngine {
         tok.extend_from_slice(h_cond);
         tok.extend_from_slice(&self.heads.text_emb[sgs_idx * h..(sgs_idx + 1) * h]);
 
+        if matches!(self.core, EngineCore::CandleTurbo { .. }) {
+            let mut ac_cache: AcousticKvCache = match &self.core {
+                EngineCore::CandleTurbo { model, .. } => model.new_acoustic_cache(),
+                _ => unreachable!(),
+            };
+            let hid0 = match &self.core {
+                EngineCore::CandleTurbo { model, .. } => {
+                    model.acoustic_forward(&tok, &[0, 1], &mut ac_cache)?
+                }
+                _ => unreachable!(),
+            };
+            let slot0 = &hid0[..h];
+            let hidden1 = &hid0[h..2 * h];
+
+            let mut codes = Vec::with_capacity(self.cfg.n_vq);
+            {
+                let logits0 = self.matvec_audio_head(hidden1, 0);
+                let c0 = Self::sample_logits(
+                    &logits0,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    params.repetition_penalty,
+                    hist.as_ref(),
+                    0,
+                    rng,
+                );
+                if let Some(hr) = hist.as_mut() {
+                    hr.add(0, c0);
+                }
+                codes.push(c0);
+            }
+
+            let va = self.heads.audio_vocab;
+            for ch in 1..self.cfg.n_vq {
+                let prev_code = (codes[ch - 1].max(0) as usize).min(va - 1);
+                let base = ((ch - 1) * va + prev_code) * h;
+                let emb = &self.heads.audio_emb[base..base + h];
+                let vec_h = match &self.core {
+                    EngineCore::CandleTurbo { model, .. } => {
+                        model.acoustic_forward(emb, &[(ch + 1) as u32], &mut ac_cache)?
+                    }
+                    _ => unreachable!(),
+                };
+                let logits = self.matvec_audio_head(&vec_h[..h], ch);
+                let c = Self::sample_logits(
+                    &logits,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    params.repetition_penalty,
+                    hist.as_ref(),
+                    ch,
+                    rng,
+                );
+                if let Some(hr) = hist.as_mut() {
+                    hr.add(ch, c);
+                }
+                codes.push(c);
+            }
+            let eos = self.argmax_text_head(slot0) == self.cfg.eos_speech;
+            return Ok((codes, eos));
+        }
+
         let t_tok = Tensor::from_array(([1usize, 2, h], tok))
             .map_err(|e| format!("Tensor token_emb lỗi: {e}"))?;
         let t_pos = Tensor::from_array(([1usize, 2], vec![0i64, 1i64]))
@@ -3168,10 +3860,12 @@ impl VieNeuEngine {
             inputs.push((format!("past_v_{i}"), SessionInputValue::from(ev)));
         }
 
-        let mut out = self
-            .sess_ac
-            .run(inputs)
-            .map_err(|e| format!("Lỗi chạy vieneu_acoustic_cached step 0: {e}"))?;
+        let mut out = match &mut self.core {
+            EngineCore::OnnxTurbo { sess_ac, .. } => sess_ac
+                .run(inputs)
+                .map_err(|e| format!("Lỗi chạy vieneu_acoustic_cached step 0: {e}"))?,
+            _ => return Err("acoustic_frame chỉ dùng cho v3-Turbo.".to_string()),
+        };
         let (slot0, hidden1) = {
             let (_, hid) = out["hidden"]
                 .try_extract_tensor::<f32>()
@@ -3229,10 +3923,12 @@ impl VieNeuEngine {
                 step_inputs.push((format!("past_k_{i}"), SessionInputValue::from(&pk[i])));
                 step_inputs.push((format!("past_v_{i}"), SessionInputValue::from(&pv[i])));
             }
-            let mut step_out = self
-                .sess_ac
-                .run(step_inputs)
-                .map_err(|e| format!("Lỗi chạy vieneu_acoustic_cached ch={ch}: {e}"))?;
+            let mut step_out = match &mut self.core {
+                EngineCore::OnnxTurbo { sess_ac, .. } => sess_ac
+                    .run(step_inputs)
+                    .map_err(|e| format!("Lỗi chạy vieneu_acoustic_cached ch={ch}: {e}"))?,
+                _ => unreachable!(),
+            };
             let vec_h = {
                 let (_, hid) = step_out["hidden"]
                     .try_extract_tensor::<f32>()
@@ -3285,40 +3981,50 @@ impl VieNeuEngine {
         if t == 0 {
             return Ok(Vec::new());
         }
-        let n_vq = self.cfg.n_vq;
-        let mut flat = Vec::with_capacity(t * n_vq);
-        for row in frames {
-            for ch in 0..n_vq {
-                flat.push(row[ch] as i32);
+        match &mut self.core {
+            EngineCore::CandleTurbo { codec, .. } => codec.decode_full(frames),
+            EngineCore::OnnxTurbo { sess_codec_dec, .. } => {
+                let n_vq = self.cfg.n_vq;
+                let mut flat = Vec::with_capacity(t * n_vq);
+                for row in frames {
+                    for ch in 0..n_vq {
+                        flat.push(row[ch] as i32);
+                    }
+                }
+                let t_codes = Tensor::from_array(([1usize, t, n_vq], flat))
+                    .map_err(|e| format!("Tensor audio_codes lỗi: {e}"))?;
+                let t_lens = Tensor::from_array(([1usize], vec![t as i32]))
+                    .map_err(|e| format!("Tensor audio_code_lengths lỗi: {e}"))?;
+                let inputs: Vec<(&str, SessionInputValue<'_>)> = vec![
+                    ("audio_codes", SessionInputValue::from(t_codes)),
+                    ("audio_code_lengths", SessionInputValue::from(t_lens)),
+                ];
+                let outputs = sess_codec_dec
+                    .run(inputs)
+                    .map_err(|e| format!("Lỗi chạy moss_audio_tokenizer_decode_full.onnx: {e}"))?;
+                let (shape, audio) = outputs["audio"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("Lỗi đọc audio từ codec full: {e}"))?;
+                let (_, lengths) = outputs["audio_lengths"]
+                    .try_extract_tensor::<i32>()
+                    .map_err(|e| format!("Lỗi đọc audio_lengths từ codec full: {e}"))?;
+                let valid_len = lengths.first().copied().unwrap_or(0).max(0) as usize;
+                Ok(mix_codec_stereo_to_mono(&shape, audio, valid_len))
+            }
+            EngineCore::OnnxNano { .. } => {
+                Err("decode_codes_full chỉ dùng cho v3-Turbo.".to_string())
             }
         }
-        let t_codes = Tensor::from_array(([1usize, t, n_vq], flat))
-            .map_err(|e| format!("Tensor audio_codes lỗi: {e}"))?;
-        let t_lens = Tensor::from_array(([1usize], vec![t as i32]))
-            .map_err(|e| format!("Tensor audio_code_lengths lỗi: {e}"))?;
-        let inputs: Vec<(&str, SessionInputValue<'_>)> = vec![
-            ("audio_codes", SessionInputValue::from(t_codes)),
-            ("audio_code_lengths", SessionInputValue::from(t_lens)),
-        ];
-        let outputs = self
-            .sess_codec_dec
-            .run(inputs)
-            .map_err(|e| format!("Lỗi chạy moss_audio_tokenizer_decode_full.onnx: {e}"))?;
-        let (shape, audio) = outputs["audio"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| format!("Lỗi đọc audio từ codec full: {e}"))?;
-        let (_, lengths) = outputs["audio_lengths"]
-            .try_extract_tensor::<i32>()
-            .map_err(|e| format!("Lỗi đọc audio_lengths từ codec full: {e}"))?;
-        let valid_len = lengths.first().copied().unwrap_or(0).max(0) as usize;
-        Ok(mix_codec_stereo_to_mono(&shape, audio, valid_len))
     }
 
     fn init_stream_codec_state(&self) -> Result<HashMap<String, DynValue>, String> {
-        let spec = self
-            .codec_stream_spec
-            .as_ref()
-            .ok_or_else(|| "Thiếu cấu hình streaming_decode.".to_string())?;
+        let spec = match &self.core {
+            EngineCore::OnnxTurbo {
+                codec_stream_spec: Some(spec),
+                ..
+            } => spec,
+            _ => return Err("Thiếu cấu hình streaming_decode.".to_string()),
+        };
         let mut state: HashMap<String, DynValue> = HashMap::new();
         for t in &spec.transformer_offsets {
             let n: usize = t.shape.iter().product();
@@ -3370,14 +4076,14 @@ impl VieNeuEngine {
         let t_lens = Tensor::from_array(([1usize], vec![t as i32]))
             .map_err(|e| format!("Tensor stream audio_code_lengths lỗi: {e}"))?;
 
-        let sess = self
-            .sess_codec_step
-            .as_mut()
-            .ok_or_else(|| "Streaming codec không khả dụng.".to_string())?;
-        let spec = self
-            .codec_stream_spec
-            .as_ref()
-            .ok_or_else(|| "Thiếu codec_stream_spec.".to_string())?;
+        let (sess, spec) = match &mut self.core {
+            EngineCore::OnnxTurbo {
+                sess_codec_step: Some(sess),
+                codec_stream_spec: Some(spec),
+                ..
+            } => (sess, spec),
+            _ => return Err("Streaming codec ONNX không khả dụng.".to_string()),
+        };
 
         let mut inputs: Vec<(String, SessionInputValue<'_>)> = Vec::with_capacity(2 + state.len());
         inputs.push(("audio_codes".to_string(), SessionInputValue::from(t_codes)));
@@ -3441,12 +4147,29 @@ impl VieNeuEngine {
         Ok(mono)
     }
 
+    fn find_auxiliary_onnx(&self, filename: &str) -> Option<PathBuf> {
+        let candidates = [
+            self.checkpoint_dir.join(filename),
+            self.checkpoint_dir
+                .parent()
+                .map(|p| p.join(filename))
+                .unwrap_or_default(),
+            default_base_checkpoint_dir(&self.root).join(filename),
+            default_enhanced_checkpoint_dir(&self.root).join(filename),
+            default_nano_checkpoint_dir(&self.root).join(filename),
+            self.root.join("models").join(filename),
+        ];
+        candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())
+    }
+
     fn ensure_denoiser(&mut self) -> Result<&mut OnnxDenoiser, String> {
         if self.denoiser.is_none() {
-            let path = self.checkpoint_dir.join("denoiser.onnx");
-            if !path.is_file() {
-                return Err("Thiếu model denoiser.onnx cho nhân bản giọng nói.".to_string());
-            }
+            let Some(path) = self.find_auxiliary_onnx("denoiser.onnx") else {
+                return Err(
+                    "Thiếu model denoiser.onnx cho nhân bản giọng nói (hãy chạy: vieneu download --with-clone, hoặc truyền --no-denoise)."
+                        .to_string(),
+                );
+            };
             self.denoiser = Some(OnnxDenoiser::load(&self.root, &path, self.threads)?);
         }
         Ok(self.denoiser.as_mut().unwrap())
@@ -3454,9 +4177,17 @@ impl VieNeuEngine {
 
     fn ensure_speaker_encoder(&mut self) -> Result<&mut OnnxSpeakerEncoder, String> {
         if self.speaker_encoder.is_none() {
-            let path = self.checkpoint_dir.join(&self.cfg.speaker_encoder_filename);
-            if !path.is_file() {
-                return Err("Thiếu model speaker_encoder.onnx cho nhân bản giọng nói.".to_string());
+            let Some(path) = self.find_auxiliary_onnx(&self.cfg.speaker_encoder_filename) else {
+                return Err(
+                    "Tính năng nhân bản giọng mẫu mới (clone) & chấm điểm SECS cần `speaker_encoder.onnx` + ONNX Runtime. Hãy chạy: vieneu download --with-clone"
+                        .to_string(),
+                );
+            };
+            if resolve_onnxruntime_lib(&self.root).is_none() {
+                return Err(
+                    "Tính năng nhân bản giọng mẫu mới (clone) cần thư viện ONNX Runtime (cho speaker_encoder.onnx). Hãy chạy: vieneu download --with-clone"
+                        .to_string(),
+                );
             }
             self.speaker_encoder = Some(OnnxSpeakerEncoder::load(&self.root, &path, self.threads)?);
         }
@@ -3470,18 +4201,29 @@ impl VieNeuEngine {
         if n_frames == 0 {
             return Err("Âm thanh tham chiếu quá ngắn để mã hóa codec.".to_string());
         }
-        if self.sess_codec_enc.is_none() {
-            let enc_path = self.codec_dir.join("moss_audio_tokenizer_encode.onnx");
-            if !enc_path.is_file() {
-                return Err("Thiếu moss_audio_tokenizer_encode.onnx.".to_string());
-            }
-            self.sess_codec_enc = Some(build_voice_ort_session(
-                &self.root,
-                &enc_path,
-                self.want_cuda,
-                self.threads,
-            )?);
+        if let EngineCore::CandleTurbo { codec, .. } = &self.core {
+            let codes = codec.encode_wav_48k(&padded)?;
+            return Ok(strip_encoder_pad_frame(codes));
         }
+
+        let root = self.root.clone();
+        let codec_dir = self.codec_dir.clone();
+        let want_cuda = self.want_cuda;
+        let threads = self.threads;
+        let sess = match &mut self.core {
+            EngineCore::OnnxTurbo { sess_codec_enc, .. } => {
+                if sess_codec_enc.is_none() {
+                    let enc_path = codec_dir.join("moss_audio_tokenizer_encode.onnx");
+                    if !enc_path.is_file() {
+                        return Err("Thiếu moss_audio_tokenizer_encode.onnx.".to_string());
+                    }
+                    *sess_codec_enc =
+                        Some(build_voice_ort_session(&root, &enc_path, want_cuda, threads)?);
+                }
+                sess_codec_enc.as_mut().unwrap()
+            }
+            _ => return Err("encode_ref_wav chỉ dùng cho v3-Turbo.".to_string()),
+        };
         let n = padded.len();
         let mut stereo = Vec::with_capacity(2 * n);
         stereo.extend_from_slice(&padded);
@@ -3494,7 +4236,6 @@ impl VieNeuEngine {
             ("waveform", SessionInputValue::from(t_wav)),
             ("input_lengths", SessionInputValue::from(t_len)),
         ];
-        let sess = self.sess_codec_enc.as_mut().unwrap();
         let outputs = sess
             .run(inputs)
             .map_err(|e| format!("Lỗi chạy moss_audio_tokenizer_encode.onnx: {e}"))?;
@@ -3633,12 +4374,52 @@ impl VieNeuEngine {
     ) -> Result<Vec<Vec<i64>>, String> {
         let h = self.cfg.hidden;
         let l = self.cfg.num_layers;
+
+        if matches!(self.core, EngineCore::CandleTurbo { .. }) {
+            let mut sem_cache: SemanticKvCache = match &self.core {
+                EngineCore::CandleTurbo { model, .. } => model.new_semantic_cache(),
+                _ => unreachable!(),
+            };
+            let mut h_cur = match &self.core {
+                EngineCore::CandleTurbo { model, .. } => {
+                    model.semantic_forward_last(prompt_embeds, t_prompt, &mut sem_cache)?
+                }
+                _ => unreachable!(),
+            };
+            let mut hist = if (params.repetition_penalty - 1.0).abs() > 1e-6 {
+                Some(RepetitionHistory::new(self.cfg.n_vq, params.repetition_window))
+            } else {
+                None
+            };
+            let mut frames = Vec::new();
+            for _ in 0..max_new_frames {
+                let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
+                frames.push(codes.clone());
+                if eos {
+                    break;
+                }
+                let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
+                row.push(self.cfg.sgs);
+                row.extend_from_slice(&codes);
+                let se = self.embed_rows(&[row], anchor);
+                h_cur = match &self.core {
+                    EngineCore::CandleTurbo { model, .. } => {
+                        model.semantic_forward_last(&se, 1, &mut sem_cache)?
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            return Ok(frames);
+        }
+
         let t_pre = Tensor::from_array(([1usize, t_prompt, h], prompt_embeds.to_vec()))
             .map_err(|e| format!("Tensor prefill inputs_embeds lỗi: {e}"))?;
-        let mut pre_out = self
-            .sess_pre
-            .run(vec![("inputs_embeds", SessionInputValue::from(t_pre))])
-            .map_err(|e| format!("Lỗi chạy vieneu_prefill.onnx: {e}"))?;
+        let mut pre_out = match &mut self.core {
+            EngineCore::OnnxTurbo { sess_pre, .. } => sess_pre
+                .run(vec![("inputs_embeds", SessionInputValue::from(t_pre))])
+                .map_err(|e| format!("Lỗi chạy vieneu_prefill.onnx: {e}"))?,
+            _ => return Err("generate_chunk_frames chỉ dùng cho v3-Turbo.".to_string()),
+        };
         let mut h_cur = {
             let (_, hid) = pre_out["hidden"]
                 .try_extract_tensor::<f32>()
@@ -3688,10 +4469,12 @@ impl VieNeuEngine {
                 feed.push((format!("past_k_{i}"), SessionInputValue::from(&past_k[i])));
                 feed.push((format!("past_v_{i}"), SessionInputValue::from(&past_v[i])));
             }
-            let mut dec_out = self
-                .sess_dec
-                .run(feed)
-                .map_err(|e| format!("Lỗi chạy vieneu_decode_step t={t}: {e}"))?;
+            let mut dec_out = match &mut self.core {
+                EngineCore::OnnxTurbo { sess_dec, .. } => sess_dec
+                    .run(feed)
+                    .map_err(|e| format!("Lỗi chạy vieneu_decode_step t={t}: {e}"))?,
+                _ => unreachable!(),
+            };
             h_cur = {
                 let (_, hid) = dec_out["hidden"]
                     .try_extract_tensor::<f32>()
@@ -3821,7 +4604,31 @@ impl VieNeuEngine {
         Ok(best_wav)
     }
 
-    /// Synthesizes full Vietnamese/bilingual text into a single 48 kHz mono `Vec<f32>`.
+    fn resolve_nano_style_fallback(&self, speaker_emb: &[f32]) -> Result<Vec<Vec<f32>>, String> {
+        for preset in self.presets.values() {
+            if preset.speaker_emb == speaker_emb {
+                if let Some(ref st) = preset.nano_style {
+                    return Ok(st.clone());
+                }
+            }
+        }
+        if let Some(def_name) = self.default_voice.as_deref() {
+            if let Some(preset) = self.presets.get(def_name) {
+                if let Some(ref st) = preset.nano_style {
+                    return Ok(st.clone());
+                }
+            }
+        }
+        for preset in self.presets.values() {
+            if let Some(ref st) = preset.nano_style {
+                return Ok(st.clone());
+            }
+        }
+        Err("Không tìm thấy style token [50, 256] cho giọng v3-Nano.".to_string())
+    }
+
+    /// Synthesizes full Vietnamese/bilingual text into a single mono `Vec<f32>`
+    /// at [`VieNeuEngine::sample_rate()`] (`48,000 Hz` for Turbo, `24,000 Hz` for Nano).
     pub fn infer_text(
         &mut self,
         text: &str,
@@ -3831,26 +4638,85 @@ impl VieNeuEngine {
         is_cloning: bool,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
+        self.infer_text_with_voice(text, speaker_emb, ref_codes, None, params, is_cloning, rng)
+    }
+
+    /// Synthesizes full text accepting both v3-Turbo `ref_codes` and v3-Nano `nano_style`.
+    pub fn infer_text_with_voice(
+        &mut self,
+        text: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        nano_style: Option<&[Vec<f32>]>,
+        params: &SynthParams,
+        is_cloning: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f32>, String> {
         let (chunks, gaps) =
             normalize_to_chunks_v3_with_gaps(&self.g2p, text, params.max_chars, 20);
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
+        let sr = self.sample_rate;
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            let owned_style = match nano_style {
+                Some(s) => s.to_vec(),
+                None => self.resolve_nano_style_fallback(speaker_emb)?,
+            };
+            let mut wavs = Vec::with_capacity(chunks.len());
+            for chunk in &chunks {
+                let ph = phonemize_text_with_emotions(&self.g2p, chunk);
+                let w = match &mut self.core {
+                    EngineCore::OnnxNano { nano } => nano.infer_chunk(
+                        &ph,
+                        speaker_emb,
+                        &owned_style,
+                        params.nano_steps,
+                        params.nano_cfg,
+                        params.nano_sway,
+                        params.nano_speed,
+                        rng,
+                    )?,
+                    _ => unreachable!(),
+                };
+                wavs.push(w);
+            }
+            return Ok(join_audio_chunks(&wavs, sr, &gaps));
+        }
+
         let mut wavs = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
             let ph = phonemize_text_with_emotions(&self.g2p, chunk);
-            let w = self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, is_cloning, rng)?;
+            let w =
+                self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, is_cloning, rng)?;
             wavs.push(w);
         }
-        Ok(join_audio_chunks(&wavs, VOICE_SAMPLE_RATE, &gaps))
+        Ok(join_audio_chunks(&wavs, sr, &gaps))
     }
 
-    /// Low-latency native streaming synthesis using `moss_audio_tokenizer_decode_step.onnx`.
+    /// Low-latency native streaming synthesis (Pure-Rust Candle `MossStreamSession`,
+    /// ONNX `decode_step`, or chunk-level streaming on `v3-Nano`).
     pub fn infer_stream_text<F>(
         &mut self,
         text: &str,
         speaker_emb: &[f32],
         ref_codes: Option<&[Vec<i64>]>,
+        params: &SynthParams,
+        rng: &mut StdRng,
+        on_chunk: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[f32]) -> Result<(), String>,
+    {
+        self.infer_stream_text_with_voice(text, speaker_emb, ref_codes, None, params, rng, on_chunk)
+    }
+
+    pub fn infer_stream_text_with_voice<F>(
+        &mut self,
+        text: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        nano_style: Option<&[Vec<f32>]>,
         params: &SynthParams,
         rng: &mut StdRng,
         mut on_chunk: F,
@@ -3863,8 +4729,59 @@ impl VieNeuEngine {
         if chunks.is_empty() {
             return Ok(());
         }
+        let sr = self.sample_rate;
         let mut last_out: Option<Vec<f32>> = None;
-        let can_step = self.sess_codec_step.is_some() && self.codec_stream_spec.is_some();
+
+        // v3-Nano: non-autoregressive flow-matching yields one finished sentence chunk at a time
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            let owned_style = match nano_style {
+                Some(s) => s.to_vec(),
+                None => self.resolve_nano_style_fallback(speaker_emb)?,
+            };
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let ph = phonemize_text_with_emotions(&self.g2p, chunk);
+                let wav = match &mut self.core {
+                    EngineCore::OnnxNano { nano } => nano.infer_chunk(
+                        &ph,
+                        speaker_emb,
+                        &owned_style,
+                        params.nano_steps,
+                        params.nano_cfg,
+                        params.nano_sway,
+                        params.nano_speed,
+                        rng,
+                    )?,
+                    _ => unreachable!(),
+                };
+                if wav.is_empty() {
+                    continue;
+                }
+                if let Some(ref prev) = last_out {
+                    let pause_s = gaps
+                        .get(ci.saturating_sub(1))
+                        .map(|g| g.silence_seconds())
+                        .unwrap_or(0.0);
+                    let pad = pause_pad_samples(prev, &wav, sr, pause_s);
+                    if pad > 0 {
+                        on_chunk(&vec![0.0f32; pad])?;
+                    }
+                }
+                on_chunk(&wav)?;
+                last_out = Some(wav);
+            }
+            return Ok(());
+        }
+
+        let is_candle = matches!(self.core, EngineCore::CandleTurbo { .. });
+        let can_step = is_candle
+            || matches!(
+                self.core,
+                EngineCore::OnnxTurbo {
+                    sess_codec_step: Some(_),
+                    codec_stream_spec: Some(_),
+                    ..
+                }
+            );
 
         for (ci, chunk) in chunks.iter().enumerate() {
             let ph = phonemize_text_with_emotions(&self.g2p, chunk);
@@ -3879,7 +4796,7 @@ impl VieNeuEngine {
                             .get(ci.saturating_sub(1))
                             .map(|g| g.silence_seconds())
                             .unwrap_or(0.0);
-                        let pad = pause_pad_samples(prev, &sub, VOICE_SAMPLE_RATE, pause_s);
+                        let pad = pause_pad_samples(prev, &sub, sr, pause_s);
                         if pad > 0 {
                             on_chunk(&vec![0.0f32; pad])?;
                         }
@@ -3892,7 +4809,8 @@ impl VieNeuEngine {
             };
 
             if !can_step {
-                let wav = self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, false, rng)?;
+                let wav =
+                    self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, false, rng)?;
                 emit_sub(wav)?;
                 continue;
             }
@@ -3910,12 +4828,104 @@ impl VieNeuEngine {
             let h = self.cfg.hidden;
             let l = self.cfg.num_layers;
 
+            if is_candle {
+                let (mut sem_cache, mut moss_sess): (SemanticKvCache, MossStreamSession) =
+                    match &self.core {
+                        EngineCore::CandleTurbo { model, codec } => {
+                            (model.new_semantic_cache(), codec.new_decode_session())
+                        }
+                        _ => unreachable!(),
+                    };
+                let mut h_cur = match &self.core {
+                    EngineCore::CandleTurbo { model, .. } => {
+                        model.semantic_forward_last(&prompt_embeds, t_prompt, &mut sem_cache)?
+                    }
+                    _ => unreachable!(),
+                };
+                let mut hist = if (params.repetition_penalty - 1.0).abs() > 1e-6 {
+                    Some(RepetitionHistory::new(self.cfg.n_vq, params.repetition_window))
+                } else {
+                    None
+                };
+                let mut buffer: Vec<Vec<i64>> = Vec::new();
+                let mut emitted_samples = 0usize;
+                let mut t_first: Option<Instant> = None;
+                let chunk_frames_cap = 25usize;
+
+                for _ in 0..cap {
+                    let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
+                    buffer.push(codes.clone());
+                    if !eos {
+                        let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
+                        row.push(self.cfg.sgs);
+                        row.extend_from_slice(&codes);
+                        let se = self.embed_rows(&[row], anchor.as_deref());
+                        h_cur = match &self.core {
+                            EngineCore::CandleTurbo { model, .. } => {
+                                model.semantic_forward_last(&se, 1, &mut sem_cache)?
+                            }
+                            _ => unreachable!(),
+                        };
+                    }
+
+                    let target = match t_first {
+                        None => chunk_frames_cap.min(STREAM_LEADIN_FRAMES),
+                        Some(t0) => {
+                            let lead = (emitted_samples as f64) / (sr as f64)
+                                - t0.elapsed().as_secs_f64();
+                            if lead < 0.20 {
+                                chunk_frames_cap.min(STREAM_LEADIN_FRAMES)
+                            } else if lead < 0.55 {
+                                chunk_frames_cap.min(6)
+                            } else if lead < 1.10 {
+                                chunk_frames_cap.min(8)
+                            } else {
+                                chunk_frames_cap
+                            }
+                        }
+                    };
+                    if buffer.len() >= target || eos {
+                        let wav_chunk = match &self.core {
+                            EngineCore::CandleTurbo { codec, .. } => {
+                                codec.decode_step(&mut moss_sess, &buffer)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        buffer.clear();
+                        if !wav_chunk.is_empty() {
+                            if t_first.is_none() {
+                                t_first = Some(Instant::now());
+                            }
+                            emitted_samples += wav_chunk.len();
+                            emit_sub(wav_chunk)?;
+                        }
+                    }
+                    if eos {
+                        break;
+                    }
+                }
+                if !buffer.is_empty() {
+                    let wav_chunk = match &self.core {
+                        EngineCore::CandleTurbo { codec, .. } => {
+                            codec.decode_step(&mut moss_sess, &buffer)?
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !wav_chunk.is_empty() {
+                        emit_sub(wav_chunk)?;
+                    }
+                }
+                continue;
+            }
+
             let t_pre = Tensor::from_array(([1usize, t_prompt, h], prompt_embeds))
                 .map_err(|e| format!("Tensor stream prefill lỗi: {e}"))?;
-            let mut pre_out = self
-                .sess_pre
-                .run(vec![("inputs_embeds", SessionInputValue::from(t_pre))])
-                .map_err(|e| format!("Lỗi chạy stream prefill: {e}"))?;
+            let mut pre_out = match &mut self.core {
+                EngineCore::OnnxTurbo { sess_pre, .. } => sess_pre
+                    .run(vec![("inputs_embeds", SessionInputValue::from(t_pre))])
+                    .map_err(|e| format!("Lỗi chạy stream prefill: {e}"))?,
+                _ => unreachable!(),
+            };
             let mut h_cur = {
                 let (_, hid) = pre_out["hidden"]
                     .try_extract_tensor::<f32>()
@@ -3968,10 +4978,12 @@ impl VieNeuEngine {
                         feed.push((format!("past_k_{i}"), SessionInputValue::from(&past_k[i])));
                         feed.push((format!("past_v_{i}"), SessionInputValue::from(&past_v[i])));
                     }
-                    let mut dec_out = self
-                        .sess_dec
-                        .run(feed)
-                        .map_err(|e| format!("Lỗi chạy stream decode t={t}: {e}"))?;
+                    let mut dec_out = match &mut self.core {
+                        EngineCore::OnnxTurbo { sess_dec, .. } => sess_dec
+                            .run(feed)
+                            .map_err(|e| format!("Lỗi chạy stream decode t={t}: {e}"))?,
+                        _ => unreachable!(),
+                    };
                     h_cur = {
                         let (_, hid) = dec_out["hidden"]
                             .try_extract_tensor::<f32>()
@@ -4000,7 +5012,7 @@ impl VieNeuEngine {
                 let target = match t_first {
                     None => chunk_frames_cap.min(STREAM_LEADIN_FRAMES),
                     Some(t0) => {
-                        let lead = (emitted_samples as f64) / (VOICE_SAMPLE_RATE as f64)
+                        let lead = (emitted_samples as f64) / (sr as f64)
                             - t0.elapsed().as_secs_f64();
                         if lead < 0.20 {
                             chunk_frames_cap.min(STREAM_LEADIN_FRAMES)
@@ -4185,6 +5197,10 @@ fn validate_and_parse_options(options: &Value) -> Result<(SynthParams, usize, Op
             denoise,
             babble_retries,
             frame_cap: true,
+            nano_steps: 16,
+            nano_cfg: 3.0,
+            nano_sway: 0.0,
+            nano_speed: 1.0,
         },
         threads,
         seed,
@@ -4208,6 +5224,7 @@ fn validate_reference_audio_path(raw: &str) -> Result<PathBuf, String> {
 fn execute_worker_request(
     root: &Path,
     variant: &ModelVariant,
+    backend: BackendPreference,
     want_cuda: bool,
     engine_slot: &mut Option<VieNeuEngine>,
     request: &Value,
@@ -4265,10 +5282,11 @@ fn execute_worker_request(
 
     if engine_slot.is_none() {
         emit_json_line(out, &json!({ "event": "loading", "id": req_id }));
-        let eng = VieNeuEngine::load_variant(root, variant, threads, want_cuda)?;
+        let eng = VieNeuEngine::load_variant_with_backend(root, variant, backend, threads, want_cuda)?;
         *engine_slot = Some(eng);
     }
     let engine = engine_slot.as_mut().unwrap();
+    let sr = engine.sample_rate();
     let model_repo = engine.model_name();
     emit_json_line(
         out,
@@ -4277,15 +5295,25 @@ fn execute_worker_request(
             "id": req_id,
             "backend": engine.backend_label,
             "model": model_repo,
+            "sampleRate": sr,
         }),
     );
 
-    let cloned_voice: Option<(Vec<f32>, Option<Vec<Vec<i64>>>)> =
+    let cloned_voice: Option<(Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>)> =
         if let Some(profile) = voice_profile_opt {
-            Some((profile.speaker_emb, profile.codes))
+            Some((profile.speaker_emb, profile.codes, profile.nano_style))
         } else if let Some(ref_canon) = ref_audio_opt {
-            let scope = request.get("referenceScope").and_then(Value::as_str);
-            Some(engine.prepare_reference(&ref_canon, scope, params.denoise, params.use_ref_codes)?)
+            let scope = request
+                .get("referenceScope")
+                .and_then(Value::as_str)
+                .unwrap_or("clone");
+            let prof = engine.enroll_voice_profile(
+                &ref_canon,
+                scope,
+                params.denoise,
+                params.use_ref_codes,
+            )?;
+            Some((prof.speaker_emb, prof.codes, prof.nano_style))
         } else {
             None
         };
@@ -4312,6 +5340,7 @@ fn execute_worker_request(
         }
     }
 
+    let min_samples = (sr as usize) / 10;
     for (index, scene) in scenes.iter().enumerate() {
         let text = scene
             .get("narration")
@@ -4325,18 +5354,23 @@ fn execute_worker_request(
         {
             return Err("Invalid narration".to_string());
         }
-        let (spk_emb, ref_codes) = if let Some((ref emb, ref codes)) = cloned_voice {
-            (emb.clone(), codes.clone())
-        } else {
-            let vname = scene
-                .get("voice")
-                .and_then(Value::as_str)
-                .unwrap_or(default_voice_name.as_str());
-            let preset = engine
-                .resolve_preset_voice(Some(vname))
-                .ok_or_else(|| "Unknown preset voice".to_string())?;
-            (preset.speaker_emb.clone(), preset.codes.clone())
-        };
+        let (spk_emb, ref_codes, nano_style) =
+            if let Some((ref emb, ref codes, ref style)) = cloned_voice {
+                (emb.clone(), codes.clone(), style.clone())
+            } else {
+                let vname = scene
+                    .get("voice")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_voice_name.as_str());
+                let preset = engine
+                    .resolve_preset_voice(Some(vname))
+                    .ok_or_else(|| "Unknown preset voice".to_string())?;
+                (
+                    preset.speaker_emb.clone(),
+                    preset.codes.clone(),
+                    preset.nano_style.clone(),
+                )
+            };
 
         let wav_path = directory.join(format!("scene-{}.wav", index + output_offset));
         let started = Instant::now();
@@ -4346,15 +5380,16 @@ fn execute_worker_request(
             let mut energy = 0.0f64;
             let mut first_ms: Option<u64> = None;
 
-            engine.infer_stream_text(
+            engine.infer_stream_text_with_voice(
                 text,
                 &spk_emb,
                 ref_codes.as_deref(),
+                nano_style.as_deref(),
                 &params,
                 &mut rng,
                 |chunk| {
                     if chunk.iter().any(|x| !x.is_finite())
-                        || all_samples.len() + chunk.len() > (VOICE_SAMPLE_RATE as usize) * 240
+                        || all_samples.len() + chunk.len() > (sr as usize) * 240
                     {
                         return Err("Invalid streamed waveform".to_string());
                     }
@@ -4392,13 +5427,13 @@ fn execute_worker_request(
                 },
             )?;
 
-            if all_samples.len() < 4800
+            if all_samples.len() < min_samples
                 || (energy / all_samples.len() as f64).sqrt() < 0.0001
             {
                 return Err("Generated waveform is silent or too short".to_string());
             }
-            write_wav_pcm16_mono(&wav_path, &all_samples, VOICE_SAMPLE_RATE)?;
-            let seconds = (all_samples.len() as f64) / (VOICE_SAMPLE_RATE as f64);
+            write_wav_pcm16_mono(&wav_path, &all_samples, sr)?;
+            let seconds = (all_samples.len() as f64) / (sr as f64);
             emit_json_line(
                 out,
                 &json!({
@@ -4420,16 +5455,17 @@ fn execute_worker_request(
                 }),
             );
         } else {
-            let mut audio = engine.infer_text(
+            let mut audio = engine.infer_text_with_voice(
                 text,
                 &spk_emb,
                 ref_codes.as_deref(),
+                nano_style.as_deref(),
                 &params,
                 is_cloning,
                 &mut rng,
             )?;
-            if audio.len() < 4800
-                || audio.len() > (VOICE_SAMPLE_RATE as usize) * 240
+            if audio.len() < min_samples
+                || audio.len() > (sr as usize) * 240
                 || audio.iter().any(|x| !x.is_finite())
             {
                 return Err("Invalid generated waveform".to_string());
@@ -4447,8 +5483,8 @@ fn execute_worker_request(
                     *x *= scale;
                 }
             }
-            write_wav_pcm16_mono(&wav_path, &audio, VOICE_SAMPLE_RATE)?;
-            let seconds = (audio.len() as f64) / (VOICE_SAMPLE_RATE as f64);
+            write_wav_pcm16_mono(&wav_path, &audio, sr)?;
+            let seconds = (audio.len() as f64) / (sr as f64);
             emit_json_line(
                 out,
                 &json!({
@@ -4477,18 +5513,35 @@ fn execute_worker_request(
 /// Persistent JSON-lines stdio worker daemon (defaults to auto-unloading the model after
 /// [`DEFAULT_IDLE_TIMEOUT_SECS`] seconds of inactivity).
 pub fn run_worker_stdio(home: &Path, variant: ModelVariant, want_cuda: bool) -> i32 {
-    run_worker_stdio_with_idle_timeout(home, variant, want_cuda, DEFAULT_IDLE_TIMEOUT_SECS)
+    run_worker_stdio_with_options(
+        home,
+        variant,
+        BackendPreference::Auto,
+        want_cuda,
+        DEFAULT_IDLE_TIMEOUT_SECS,
+    )
 }
 
-/// Persistent JSON-lines stdio worker daemon with configurable idle RAM/VRAM release.
-///
-/// - `idle_timeout_secs > 0`: drops `VieNeuEngine` and trims OS heap memory after that many
-///   continuous idle seconds without incoming requests, then transparently reloads on the next
-///   synthesis request.
-/// - `idle_timeout_secs == 0`: disables automatic unloading (keeps the model permanently warm).
 pub fn run_worker_stdio_with_idle_timeout(
     home: &Path,
     variant: ModelVariant,
+    want_cuda: bool,
+    idle_timeout_secs: u64,
+) -> i32 {
+    run_worker_stdio_with_options(
+        home,
+        variant,
+        BackendPreference::Auto,
+        want_cuda,
+        idle_timeout_secs,
+    )
+}
+
+/// Persistent JSON-lines stdio worker daemon with configurable backend & idle RAM/VRAM release.
+pub fn run_worker_stdio_with_options(
+    home: &Path,
+    variant: ModelVariant,
+    backend: BackendPreference,
     want_cuda: bool,
     idle_timeout_secs: u64,
 ) -> i32 {
@@ -4608,6 +5661,7 @@ pub fn run_worker_stdio_with_idle_timeout(
         match execute_worker_request(
             home,
             &variant,
+            backend,
             want_cuda,
             &mut engine_slot,
             &req_val,
@@ -4636,6 +5690,29 @@ pub fn run_worker_stdio_with_idle_timeout(
 // ============================================================================
 // 7. Native Rust HuggingFace, G2P & ONNX Runtime Downloader (zero Python)
 // ============================================================================
+
+const BASE_CANDLE_FILES: &[&str] = &[
+    "update/config.json",
+    "update/tokenizer.json",
+    "update/special_tokens_map.json",
+    "update/tokenizer_config.json",
+    "update/model.safetensors",
+];
+
+const ENHANCED_CANDLE_FILES: &[&str] = &[
+    "update/config.json",
+    "update/tokenizer.json",
+    "update/special_tokens_map.json",
+    "update/tokenizer_config.json",
+    "update/model.safetensors",
+];
+
+const CODEC_CANDLE_FILES: &[&str] = &[
+    "config.json",
+    "model-00001-of-00001.safetensors",
+];
+
+const CLONE_AUX_FILES: &[&str] = &["speaker_encoder.onnx", "denoiser.onnx"];
 
 const BASE_MODEL_FILES: &[&str] = &[
     "config.json",
@@ -4742,6 +5819,11 @@ impl OrtDownloadFlavor {
 pub struct DownloadOptions {
     pub include_enhanced: bool,
     pub include_base: bool,
+    pub include_q8_gguf: bool,
+    pub include_nano: bool,
+    pub include_clone_assets: bool,
+    pub backend: BackendPreference,
+    pub explicit_ort_requested: bool,
     pub custom_hf_repo: Option<String>,
     pub custom_hf_rev: Option<String>,
     pub hf_endpoint: String,
@@ -4764,6 +5846,11 @@ impl Default for DownloadOptions {
         Self {
             include_enhanced: false,
             include_base: true,
+            include_q8_gguf: false,
+            include_nano: false,
+            include_clone_assets: false,
+            backend: BackendPreference::Auto,
+            explicit_ort_requested: false,
             custom_hf_repo: None,
             custom_hf_rev: None,
             hf_endpoint,
@@ -5262,9 +6349,130 @@ async fn ensure_ort_runtime_downloaded(
     Ok(extracted)
 }
 
-/// Downloads VieNeu-TTS ONNX checkpoints (`enhanced`, `base`, or custom HuggingFace repo),
-/// `MOSS-Audio-Tokenizer-Nano-ONNX`, `sea_g2p.bin`, `voices_v3_turbo.json`, and optionally
-/// official ONNX Runtime shared libraries directly without Python.
+async fn discover_custom_hf_repo_files(
+    client: &reqwest::Client,
+    hf_base: &str,
+    repo: &str,
+    rev: &str,
+    backend: BackendPreference,
+    include_clone: bool,
+    token: Option<&str>,
+) -> Result<(Vec<String>, bool, bool, bool), String> {
+    let api_url = format!("{hf_base}/api/models/{repo}/tree/{rev}?recursive=true");
+    let mut req = client.get(&api_url);
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Lỗi truy vấn HuggingFace API {api_url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "HTTP {} khi truy vấn danh sách tệp của repo `{repo}` (nếu là Gated/Private repo, hãy truyền --hf-token).",
+            resp.status()
+        ));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Lỗi đọc phản hồi HF API: {e}"))?;
+    let items: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Phản hồi HF API lỗi JSON: {e}"))?;
+    let paths: Vec<String> = items
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|x| x.get("type").and_then(Value::as_str) == Some("file"))
+                .filter_map(|x| x.get("path").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has = |p: &str| paths.iter().any(|x| x == p);
+
+    // Returns (files_to_download, needs_candle_moss, needs_onnx_moss, needs_ort)
+    if has("vector_estimator.onnx") && has("codec_decoder.onnx") {
+        let mut files: Vec<String> = NANO_CORE_FILES.iter().map(|s| (*s).to_string()).collect();
+        if include_clone {
+            for f in NANO_CLONE_FILES {
+                if has(f) {
+                    files.push((*f).to_string());
+                }
+            }
+        }
+        return Ok((files, false, false, true));
+    }
+
+    let prefer_onnx = backend == BackendPreference::Onnx;
+    if !prefer_onnx {
+        if has("update/model.safetensors") {
+            let mut files: Vec<String> = BASE_CANDLE_FILES
+                .iter()
+                .filter(|f| has(f))
+                .map(|s| (*s).to_string())
+                .collect();
+            if !files.iter().any(|f| f == "update/model.safetensors") {
+                files.push("update/model.safetensors".to_string());
+            }
+            if include_clone {
+                for f in CLONE_AUX_FILES {
+                    if has(f) {
+                        files.push((*f).to_string());
+                    }
+                }
+            }
+            return Ok((files, true, false, include_clone));
+        }
+        if has("model.safetensors") {
+            let mut files = vec!["model.safetensors".to_string()];
+            for f in ["config.json", "tokenizer.json", "special_tokens_map.json", "tokenizer_config.json"] {
+                if has(f) {
+                    files.push(f.to_string());
+                }
+            }
+            if include_clone {
+                for f in CLONE_AUX_FILES {
+                    if has(f) {
+                        files.push((*f).to_string());
+                    }
+                }
+            }
+            return Ok((files, true, false, include_clone));
+        }
+        if let Some(gguf) = paths
+            .iter()
+            .find(|p| p.ends_with(".gguf") && p.to_ascii_lowercase().contains("q8"))
+            .or_else(|| paths.iter().find(|p| p.ends_with(".gguf")))
+        {
+            return Ok((vec![gguf.clone()], false, false, include_clone));
+        }
+    }
+
+    if has("onnx_update/vieneu_prefill.onnx") {
+        let files: Vec<String> = BASE_MODEL_FILES
+            .iter()
+            .filter(|f| has(f))
+            .map(|s| (*s).to_string())
+            .collect();
+        return Ok((files, false, true, true));
+    }
+    if has("onnx_int8/vieneu_prefill.onnx") {
+        let files: Vec<String> = paths
+            .iter()
+            .filter(|p| p.starts_with("onnx_int8/") || *p == "speaker_encoder.onnx" || *p == "denoiser.onnx")
+            .cloned()
+            .collect();
+        return Ok((files, false, true, true));
+    }
+
+    Err(format!(
+        "Repo `{repo}` không chứa tệp checkpoint VieNeu hợp lệ (`update/model.safetensors`, `model.safetensors`, `*.gguf`, `onnx_update/`, hoặc `vector_estimator.onnx`)."
+    ))
+}
+
+/// Downloads VieNeu-TTS checkpoints (`base`, `q8` GGUF, `enhanced`, `nano`, or any custom
+/// HuggingFace fine-tune repo), matching MOSS codec, `sea_g2p.bin`, voice catalogs, and
+/// ONNX Runtime (ONLY when ONNX / Nano / voice cloning / explicit `--ort` is requested).
 pub async fn download_models_with_options(
     home: &Path,
     opts: &DownloadOptions,
@@ -5273,10 +6481,17 @@ pub async fn download_models_with_options(
     std::fs::create_dir_all(&models_root)
         .map_err(|e| format!("Không tạo được thư mục models: {e}"))?;
 
+    let use_onnx_turbo = opts.backend == BackendPreference::Onnx;
+
     // Guardrail: `enhanced` is a Gated Repo on HuggingFace; require HF_TOKEN if missing locally.
     if opts.include_enhanced {
         let enh_dir = default_enhanced_checkpoint_dir(home);
-        let needs_download = ENHANCED_MODEL_FILES.iter().any(|rel| {
+        let check_files: &[&str] = if use_onnx_turbo {
+            ENHANCED_MODEL_FILES
+        } else {
+            ENHANCED_CANDLE_FILES
+        };
+        let needs_download = check_files.iter().any(|rel| {
             !enh_dir
                 .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
                 .is_file()
@@ -5302,24 +6517,185 @@ pub async fn download_models_with_options(
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(900))
-        .user_agent("VieNeu-TTS-Rust/0.1")
+        .user_agent("VieNeu-TTS-Rust/0.2")
         .build()
         .map_err(|e| format!("Không khởi tạo HTTP client: {e}"))?;
 
-    // 1. Ensure ONNX Runtime shared library (when missing or explicitly requested)
-    let ort_extracted = ensure_ort_runtime_downloaded(&client, home, opts.ort_flavor).await?;
+    let hf_base = opts.hf_endpoint.trim_end_matches('/');
 
-    // 2. Ensure `models/voices_v3_turbo.json`
-    let voices_dest = models_root.join("voices_v3_turbo.json");
-    if !voices_dest.is_file() {
-        let bundled = home.join("assets").join("voices_v3_turbo.json");
-        if bundled.is_file() {
-            std::fs::copy(&bundled, &voices_dest)
-                .map_err(|e| format!("Không sao chép được assets/voices_v3_turbo.json: {e}"))?;
+    // Plan checkpoint & codec specs first so we know whether ONNX Runtime is actually needed.
+    let mut specs: Vec<(String, String, PathBuf, Vec<String>)> = Vec::new();
+    let mut need_candle_moss = false;
+    let mut need_onnx_moss = false;
+    let mut need_ort = use_onnx_turbo
+        || opts.include_nano
+        || opts.include_clone_assets
+        || opts.explicit_ort_requested;
+    let mut need_turbo_voices = opts.include_base
+        || opts.include_enhanced
+        || opts.include_q8_gguf
+        || opts.custom_hf_repo.is_some();
+
+    if opts.include_enhanced {
+        if use_onnx_turbo {
+            specs.push((
+                VOICE_MODEL_ENHANCED.to_string(),
+                VOICE_ENHANCED_REVISION.to_string(),
+                default_enhanced_checkpoint_dir(home),
+                ENHANCED_MODEL_FILES.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            need_onnx_moss = true;
         } else {
-            eprintln!("[download] voices_v3_turbo.json");
-            let _ = download_url_streaming(&client, VOICES_JSON_FALLBACK_URL, &voices_dest, None)
+            let mut files: Vec<String> = ENHANCED_CANDLE_FILES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if opts.include_clone_assets {
+                files.extend(CLONE_AUX_FILES.iter().map(|s| (*s).to_string()));
+            }
+            specs.push((
+                VOICE_MODEL_ENHANCED.to_string(),
+                "main".to_string(),
+                default_enhanced_checkpoint_dir(home),
+                files,
+            ));
+            need_candle_moss = true;
+        }
+    }
+
+    if opts.include_base {
+        if use_onnx_turbo {
+            specs.push((
+                VOICE_MODEL.to_string(),
+                VOICE_REVISION.to_string(),
+                default_base_checkpoint_dir(home),
+                BASE_MODEL_FILES.iter().map(|s| (*s).to_string()).collect(),
+            ));
+            need_onnx_moss = true;
+        } else {
+            let mut files: Vec<String> = BASE_CANDLE_FILES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if opts.include_clone_assets {
+                files.extend(CLONE_AUX_FILES.iter().map(|s| (*s).to_string()));
+            }
+            specs.push((
+                VOICE_MODEL.to_string(),
+                "main".to_string(),
+                default_base_checkpoint_dir(home),
+                files,
+            ));
+            need_candle_moss = true;
+        }
+    }
+
+    if opts.include_q8_gguf {
+        let mut files = vec![GGUF_Q8_REL_PATH.to_string()];
+        if opts.include_clone_assets {
+            files.extend(CLONE_AUX_FILES.iter().map(|s| (*s).to_string()));
+        }
+        specs.push((
+            VOICE_MODEL.to_string(),
+            "main".to_string(),
+            default_base_checkpoint_dir(home),
+            files,
+        ));
+    }
+
+    if opts.include_nano {
+        let mut files: Vec<String> = NANO_CORE_FILES.iter().map(|s| (*s).to_string()).collect();
+        if opts.include_clone_assets {
+            files.extend(NANO_CLONE_FILES.iter().map(|s| (*s).to_string()));
+        }
+        specs.push((
+            NANO_MODEL_REPO.to_string(),
+            "main".to_string(),
+            default_nano_checkpoint_dir(home),
+            files,
+        ));
+    }
+
+    if let Some(ref custom_repo) = opts.custom_hf_repo {
+        let rev = opts
+            .custom_hf_rev
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
+        let (files, c_moss, o_moss, c_ort) = discover_custom_hf_repo_files(
+            &client,
+            hf_base,
+            custom_repo,
+            &rev,
+            opts.backend,
+            opts.include_clone_assets,
+            opts.hf_token.as_deref(),
+        )
+        .await?;
+        let slug = custom_repo.replace('/', "--");
+        specs.push((custom_repo.clone(), rev, models_root.join(slug), files));
+        need_candle_moss |= c_moss;
+        need_onnx_moss |= o_moss;
+        need_ort |= c_ort;
+        need_turbo_voices = true;
+    }
+
+    if need_candle_moss {
+        specs.push((
+            CODEC_CANDLE_REPO.to_string(),
+            "main".to_string(),
+            default_codec_dir(home),
+            CODEC_CANDLE_FILES.iter().map(|s| (*s).to_string()).collect(),
+        ));
+    }
+    if need_onnx_moss {
+        specs.push((
+            CODEC_REPO.to_string(),
+            CODEC_REVISION.to_string(),
+            default_codec_dir(home),
+            CODEC_MODEL_FILES.iter().map(|s| (*s).to_string()).collect(),
+        ));
+    }
+
+    // 1. Ensure ONNX Runtime shared library ONLY when ONNX / Nano / clone / explicit `--ort` is needed
+    let ort_extracted = if need_ort && opts.ort_flavor != OrtDownloadFlavor::None {
+        ensure_ort_runtime_downloaded(&client, home, opts.ort_flavor).await?
+    } else {
+        Vec::new()
+    };
+
+    // 2. Ensure `models/voices_v3_turbo.json` and/or `models/voices_v3_nano.json`
+    if need_turbo_voices {
+        let voices_dest = models_root.join("voices_v3_turbo.json");
+        if !voices_dest.is_file() {
+            let bundled = home.join("assets").join("voices_v3_turbo.json");
+            if bundled.is_file() {
+                std::fs::copy(&bundled, &voices_dest)
+                    .map_err(|e| format!("Không sao chép được assets/voices_v3_turbo.json: {e}"))?;
+            } else {
+                eprintln!("[download] voices_v3_turbo.json");
+                let _ =
+                    download_url_streaming(&client, VOICES_JSON_FALLBACK_URL, &voices_dest, None)
+                        .await?;
+            }
+        }
+    }
+    if opts.include_nano {
+        let nano_voices_dest = models_root.join("voices_v3_nano.json");
+        if !nano_voices_dest.is_file() {
+            let bundled = home.join("assets").join("voices_v3_nano.json");
+            if bundled.is_file() {
+                std::fs::copy(&bundled, &nano_voices_dest)
+                    .map_err(|e| format!("Không sao chép được assets/voices_v3_nano.json: {e}"))?;
+            } else {
+                eprintln!("[download] voices_v3_nano.json");
+                let _ = download_url_streaming(
+                    &client,
+                    VOICES_NANO_FALLBACK_URL,
+                    &nano_voices_dest,
+                    None,
+                )
                 .await?;
+            }
         }
     }
 
@@ -5344,44 +6720,6 @@ pub async fn download_models_with_options(
     }
 
     // 4. Download selected HuggingFace checkpoints + MOSS codec
-    let mut specs: Vec<(String, String, PathBuf, &[&str])> = Vec::new();
-    if opts.include_enhanced {
-        specs.push((
-            VOICE_MODEL_ENHANCED.to_string(),
-            VOICE_ENHANCED_REVISION.to_string(),
-            default_enhanced_checkpoint_dir(home),
-            ENHANCED_MODEL_FILES,
-        ));
-    }
-    if opts.include_base {
-        specs.push((
-            VOICE_MODEL.to_string(),
-            VOICE_REVISION.to_string(),
-            default_base_checkpoint_dir(home),
-            BASE_MODEL_FILES,
-        ));
-    }
-    if let Some(ref custom_repo) = opts.custom_hf_repo {
-        let rev = opts
-            .custom_hf_rev
-            .clone()
-            .unwrap_or_else(|| "main".to_string());
-        let slug = custom_repo.replace('/', "--");
-        specs.push((
-            custom_repo.clone(),
-            rev,
-            models_root.join(slug),
-            BASE_MODEL_FILES,
-        ));
-    }
-    specs.push((
-        CODEC_REPO.to_string(),
-        CODEC_REVISION.to_string(),
-        default_codec_dir(home),
-        CODEC_MODEL_FILES,
-    ));
-
-    let hf_base = opts.hf_endpoint.trim_end_matches('/');
     let mut manifest_files: Vec<Value> = Vec::new();
     for (repo, rev, target_dir, rel_files) in specs {
         std::fs::create_dir_all(&target_dir)
@@ -5411,14 +6749,15 @@ pub async fn download_models_with_options(
 
     let manifest = json!({
         "hfEndpoint": hf_base,
+        "backend": opts.backend.as_str(),
         "enhancedModel": VOICE_MODEL_ENHANCED,
-        "enhancedRevision": VOICE_ENHANCED_REVISION,
         "baseModel": VOICE_MODEL,
-        "baseRevision": VOICE_REVISION,
-        "codecRevision": CODEC_REVISION,
+        "nanoModel": NANO_MODEL_REPO,
+        "codecCandleRepo": CODEC_CANDLE_REPO,
+        "codecOnnxRepo": CODEC_REPO,
         "ortVersion": active_ort_release_version(),
         "ortExtracted": ort_extracted,
-        "sampleRate": VOICE_SAMPLE_RATE,
+        "sampleRate": if opts.include_nano && !need_turbo_voices { NANO_SAMPLE_RATE } else { VOICE_SAMPLE_RATE },
         "verifiedAt": Utc::now().to_rfc3339(),
         "files": manifest_files,
     });
@@ -6134,5 +7473,151 @@ mod tests {
             "cloned waveform weak: len={} secs={secs:.3}",
             cloned_wav.len()
         );
+    }
+
+    #[test]
+    #[ignore = "requires locally downloaded base Candle + ONNX checkpoints"]
+    fn test_candle_vs_onnx_numerical_parity() {
+        let home = workspace_home();
+        let base_dir = default_base_checkpoint_dir(&home);
+        let codec_dir = default_codec_dir(&home);
+        let gguf_path = default_q8_gguf_path(&home);
+
+        // 1. Load real preset codes ("Hải Đăng") from assets/voices_v3_turbo.json
+        let voices_path = resolve_preset_voices_json(&home).expect("voices_v3_turbo.json");
+        let raw_v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&voices_path).unwrap()).unwrap();
+        let raw_codes: Vec<Vec<i64>> = raw_v["presets"]["Hải Đăng"]["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_i64().unwrap())
+                    .collect()
+            })
+            .collect();
+        let codes = strip_encoder_pad_frame(raw_codes);
+        let subset = &codes[..codes.len().min(20)];
+
+        // 2. Compare Candle MOSS (safetensors) decode_full vs streaming decode_step vs ONNX MOSS
+        let moss_candle =
+            MossAudioCodec::load_from_dir(&codec_dir, &candle_core::Device::Cpu).unwrap();
+        let wav_candle_full = moss_candle.decode_full(subset).unwrap();
+        let mut sess = moss_candle.new_decode_session();
+        let mut wav_candle_stream = Vec::new();
+        for ch in subset.chunks(4) {
+            wav_candle_stream.extend_from_slice(&moss_candle.decode_step(&mut sess, ch).unwrap());
+        }
+        assert_eq!(wav_candle_full.len(), wav_candle_stream.len());
+        let max_stream_diff = wav_candle_full
+            .iter()
+            .zip(&wav_candle_stream)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+
+        let mut onnx_eng = VieNeuEngine::load_variant_with_backend(
+            &home,
+            &ModelVariant::Base,
+            BackendPreference::Onnx,
+            4,
+            false,
+        )
+        .unwrap();
+        let wav_onnx = onnx_eng.decode_codes_full(subset).unwrap();
+        assert_eq!(wav_candle_full.len(), wav_onnx.len());
+        let pearson = |a: &[f32], b: &[f32]| -> f64 {
+            let n = a.len() as f64;
+            let ma: f64 = a.iter().map(|&x| x as f64).sum::<f64>() / n;
+            let mb: f64 = b.iter().map(|&x| x as f64).sum::<f64>() / n;
+            let mut num = 0.0;
+            let mut da = 0.0;
+            let mut db = 0.0;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let xa = (x as f64) - ma;
+                let yb = (y as f64) - mb;
+                num += xa * yb;
+                da += xa * xa;
+                db += yb * yb;
+            }
+            num / (da.sqrt() * db.sqrt() + 1e-12)
+        };
+        let r_moss = pearson(&wav_candle_full, &wav_onnx);
+
+        // Also test GGUF MOSS (F16) vs ONNX MOSS
+        let gguf = AudiocppGguf::from_file(&gguf_path).unwrap();
+        let moss_gguf = MossAudioCodec::load_from_gguf(&gguf, &candle_core::Device::Cpu).unwrap();
+        let wav_gguf = moss_gguf.decode_full(subset).unwrap();
+        let r_moss_gguf = pearson(&wav_gguf, &wav_onnx);
+
+        // 3. Compare MOSS Candle encode_wav_48k vs ONNX encode_ref_wav
+        let enc_candle = moss_candle.encode_wav_48k(&wav_candle_full).unwrap();
+        let enc_onnx = onnx_eng
+            .encode_ref_wav(&wav_candle_full, VOICE_SAMPLE_RATE)
+            .unwrap();
+        let mut exact_match = 0usize;
+        let mut total_codes = 0usize;
+        for (rc, ro) in enc_candle.iter().zip(enc_onnx.iter()) {
+            for (a, b) in rc.iter().zip(ro.iter()) {
+                if a == b {
+                    exact_match += 1;
+                }
+                total_codes += 1;
+            }
+        }
+        let enc_acc = exact_match as f64 / total_codes.max(1) as f64;
+
+        // 4. Compare CandleV3Turbo semantic_backbone prefill hidden state vs ONNX vieneu_prefill.onnx
+        let (candle_turbo, _, _) =
+            CandleV3Turbo::load_from_safetensors_dir(&base_dir, false).unwrap();
+        let preset = onnx_eng.resolve_preset_voice(Some("Hải Đăng")).unwrap().clone();
+        let ph = phonemize_text_with_emotions(onnx_eng.g2p(), "xin chào từ việt nam.");
+        let anchor = onnx_eng.speaker_anchor(&preset.speaker_emb).unwrap();
+        let rows = onnx_eng.build_rows(&ph, preset.codes.as_deref());
+        let t_prompt = rows.len();
+        let prompt_embeds = onnx_eng.embed_rows(&rows, anchor.as_deref());
+
+        let mut sem_cache = candle_turbo.new_semantic_cache();
+        let h_candle = candle_turbo
+            .semantic_forward_last(&prompt_embeds, t_prompt, &mut sem_cache)
+            .unwrap();
+
+        let h_onnx = match &mut onnx_eng.core {
+            EngineCore::OnnxTurbo { sess_pre, .. } => {
+                let t_pre = Tensor::from_array((
+                    [1usize, t_prompt, onnx_eng.cfg.hidden],
+                    prompt_embeds.clone(),
+                ))
+                .unwrap();
+                let pre_out = sess_pre
+                    .run(vec![("inputs_embeds", SessionInputValue::from(t_pre))])
+                    .unwrap();
+                let (_, hid) = pre_out["hidden"].try_extract_tensor::<f32>().unwrap();
+                hid[(t_prompt - 1) * onnx_eng.cfg.hidden..t_prompt * onnx_eng.cfg.hidden].to_vec()
+            }
+            _ => unreachable!(),
+        };
+        let cos_sem = cosine_similarity(&h_candle, &h_onnx);
+
+        // Also compare GGUF Q8_0 semantic_backbone vs ONNX
+        let (gguf_turbo, _, _) = CandleV3Turbo::load_from_gguf(&gguf, false).unwrap();
+        let mut gguf_cache = gguf_turbo.new_semantic_cache();
+        let h_gguf = gguf_turbo
+            .semantic_forward_last(&prompt_embeds, t_prompt, &mut gguf_cache)
+            .unwrap();
+        let cos_sem_gguf = cosine_similarity(&h_gguf, &h_onnx);
+
+        println!(
+            "PARITY RESULTS:\n  MOSS Candle full vs stream max_diff = {max_stream_diff:.8}\n  MOSS Candle (safetensors) vs ONNX r = {r_moss:.6}\n  MOSS Candle (GGUF F16) vs ONNX r    = {r_moss_gguf:.6}\n  MOSS encode exact RVQ match         = {:.2}% ({exact_match}/{total_codes})\n  Qwen3 Backbone Candle vs ONNX cos   = {cos_sem:.6}\n  Qwen3 Backbone GGUF Q8 vs ONNX cos  = {cos_sem_gguf:.6}",
+            enc_acc * 100.0
+        );
+
+        assert!(max_stream_diff < 1e-4, "stream drift: {max_stream_diff}");
+        assert!(r_moss > 0.999, "MOSS safetensors correlation too low: {r_moss}");
+        assert!(r_moss_gguf > 0.999, "MOSS GGUF correlation too low: {r_moss_gguf}");
+        assert!(cos_sem > 0.999, "Qwen3 semantic backbone cosine too low: {cos_sem}");
+        assert!(cos_sem_gguf > 0.99, "Qwen3 GGUF Q8 semantic cosine too low: {cos_sem_gguf}");
     }
 }

@@ -18,9 +18,11 @@ services:
     ports:
       - "${VIENEU_PORT:-8080}:8080"
     environment:
-      # Model mặc định `base` (mở, không cần HF_TOKEN); đổi sang `enhanced` nếu đã Accept repo + có HF_TOKEN
+      # Backend mặc định `auto` (ưu tiên Candle thuần Rust; đổi `onnx` nếu muốn chạy ONNX v3-Turbo)
+      VIENEU_BACKEND: ${VIENEU_BACKEND:-auto}
+      # Model mặc định `base` (Candle .safetensors mở); hỗ trợ `q8` (GGUF 179 MB), `nano` (24 kHz VPS siêu nhẹ), `enhanced` (cần HF_TOKEN)
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
-      # Tự giải phóng model khỏi RAM sau 20 giây nhàn rỗi (~1 GB -> ~42 MB); đặt 0 để giữ nóng liên tục
+      # Tự giải phóng model khỏi RAM sau 20 giây nhàn rỗi; đặt 0 để giữ nóng liên tục
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
       # Tuỳ chọn khoá Bearer API Key cho HTTP API (để trống = mở tự do)
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}
@@ -33,7 +35,7 @@ services:
       - ./voices:/app/voices
 
   # ---------------------------------------------------------------------------
-  # 2. Tuỳ chọn GPU NVIDIA (CUDA 12 + cuDNN 9, yêu cầu nvidia-container-toolkit):
+  # 2. Tuỳ chọn GPU NVIDIA (Candle CUDA BF16 + ORT CUDA 12 + cuDNN 9):
   #      docker compose --profile gpu up -d vieneu-gpu
   # ---------------------------------------------------------------------------
   vieneu-gpu:
@@ -44,13 +46,16 @@ services:
     #   context: .
     #   dockerfile: Dockerfile
     #   args:
+    #     BUILDER_IMAGE: nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
     #     RUNTIME_IMAGE: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
     #     ORT_FLAVOR: cuda12
+    #     CUDA_COMPUTE_CAP: 80
     container_name: vieneu-tts-gpu
     restart: unless-stopped
     ports:
       - "${VIENEU_PORT:-8080}:8080"
     environment:
+      VIENEU_BACKEND: ${VIENEU_BACKEND:-auto}
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}

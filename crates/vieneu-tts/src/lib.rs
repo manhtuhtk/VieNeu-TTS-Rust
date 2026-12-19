@@ -1,31 +1,44 @@
-//! # `vieneu-tts` — Standalone Pure-Rust VieNeu-TTS v3 Turbo Engine
+//! # `vieneu-tts` — Standalone Multi-Backend Pure-Rust VieNeu-TTS Engine
 //!
-//! 100% Python-free Vietnamese & bilingual Text-to-Speech and Zero-Shot Voice Cloning
-//! powered by ONNX Runtime (`CUDAExecutionProvider` with automatic `CPUExecutionProvider`
-//! fallback), pure-Rust `sea-g2p`, and streaming `MOSS-Audio-Tokenizer-Nano` (48 kHz).
+//! 100% Python-free Vietnamese & bilingual Text-to-Speech and Zero-Shot Voice Cloning:
+//! - **Pure-Rust `Candle` backend (default)**: native `.safetensors` (FP32 / CUDA BF16 / Metal FP16)
+//!   and single-file packed `audiocpp` `.gguf` (`Q8_0` 179 MB) for `VieNeu-TTS-v3-Turbo` +
+//!   `MOSS-Audio-Tokenizer-Nano` (48 kHz batch, streaming `decode_step`, and RVQ encoder) with
+//!   **zero ONNX Runtime required** for preset & saved-voice TTS.
+//! - **Dynamic ONNX Runtime (`ort` `load-dynamic`)**: full `v3-Turbo` ONNX (`onnx_update/` &
+//!   `onnx_int8/`), `VieNeu-TTS-v3-Nano` (48M-param 24 kHz flow-matching CPU model), and
+//!   zero-shot voice cloning (`speaker_encoder.onnx` + `denoiser.onnx`).
 
+pub mod audiocpp_gguf;
+pub mod candle_moss;
+pub mod candle_v3_turbo;
 pub mod demucs;
 pub mod engine;
+pub mod nano_ort;
 pub mod ort_runtime;
 
+pub use candle_v3_turbo::candle_compiled_accelerators;
 pub use engine::{
-    AdaptiveDenoiseAction, CODEC_REVISION, CODEC_REPO, CODEC_SAMPLES_PER_FRAME,
-    DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE, GapKind, ModelVariant,
-    NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
-    ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION, OrtDownloadFlavor,
-    PresetVoice, PresetVoiceInfo, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION,
-    VOICE_MODEL, VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE, VieNeuEngine,
-    VieNeuTokenizer, VoiceProfile, apply_punc_norm, cosine_similarity, decide_adaptive_denoise,
+    AdaptiveDenoiseAction, BackendPreference, CODEC_CANDLE_REPO, CODEC_REPO, CODEC_REVISION,
+    CODEC_SAMPLES_PER_FRAME, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE,
+    GapKind, ModelVariant, NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
+    ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION, OrtDownloadFlavor, PresetVoice,
+    PresetVoiceInfo, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION, VOICE_MODEL,
+    VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer,
+    VoiceProfile, apply_punc_norm, cosine_similarity, decide_adaptive_denoise,
     default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
-    download_models, download_models_with_options, has_standalone_voice_assets,
-    load_preset_voice_catalog, load_preset_voice_infos_from_file, max_expected_frames,
-    normalize_to_chunks_v3_with_gaps, pack_sentences_into_chunks, pad_to_codec_frame,
-    phonemize_text_with_emotions, read_wav_any_mono_f32, resample_sinc_mono,
+    default_nano_checkpoint_dir, default_q8_gguf_path, download_models,
+    download_models_with_options, has_standalone_voice_assets, is_variant_ready,
+    load_preset_voice_catalog, load_preset_voice_catalog_for_variant,
+    load_preset_voice_infos_from_file, max_expected_frames, normalize_to_chunks_v3_with_gaps,
+    pack_sentences_into_chunks, pad_to_codec_frame, phonemize_text_with_emotions,
+    read_wav_any_mono_f32, resample_sinc_mono, resolve_nano_voices_json,
     resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio,
-    run_worker_stdio_with_idle_timeout, split_into_sentences, strip_encoder_pad_frame,
-    syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
+    run_worker_stdio_with_idle_timeout, run_worker_stdio_with_options, split_into_sentences,
+    strip_encoder_pad_frame, syllable_count, variant_sample_rate, vietnamese_to_slug,
+    write_wav_pcm16_mono,
 };
-
+pub use nano_ort::{NANO_MODEL_REPO, NANO_SAMPLE_RATE, VOICES_NANO_FALLBACK_URL};
 pub use ort_runtime::{
     KaldiWindow, WinJobObject, build_ort_session_device, cpu_threads, detect_installed_cuda_major,
     detect_linux_glibc_version, detect_macos_version, detect_music_prob_16k_sync, get_ort_env,

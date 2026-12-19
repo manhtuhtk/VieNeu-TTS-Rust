@@ -1,12 +1,18 @@
 [package]
 name = "vieneu-cli"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
-description = "Standalone CLI & OpenAI-compatible HTTP API server for VieNeu-TTS v3 Turbo pure-Rust ONNX engine"
+description = "Standalone CLI & OpenAI-compatible HTTP API server for VieNeu-TTS pure-Rust Candle + ONNX Runtime multi-backend engine"
 
 [[bin]]
 name = "vieneu"
 path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["vieneu-tts/cuda"]
+metal = ["vieneu-tts/metal"]
+accelerate = ["vieneu-tts/accelerate"]
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }

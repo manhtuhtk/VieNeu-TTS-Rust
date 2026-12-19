@@ -37,8 +37,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use vieneu_tts::{
-    ModelVariant, PresetVoiceInfo, SynthParams, VOICE_MODEL, VOICE_MODEL_ENHANCED,
-    VOICE_SAMPLE_RATE, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
+    BackendPreference, ModelVariant, NANO_MODEL_REPO, PresetVoiceInfo, SynthParams, VOICE_MODEL,
+    VOICE_MODEL_ENHANCED, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
     normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, resolve_ffmpeg,
     syllable_count, trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
 };
@@ -62,6 +62,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub variant: ModelVariant,
+    pub backend: BackendPreference,
     pub want_cuda: bool,
     pub threads: usize,
     pub api_key: Option<String>,
@@ -71,6 +72,7 @@ pub struct ServerConfig {
 struct ServerMeta {
     model_name: String,
     backend_label: String,
+    sample_rate: u32,
     default_voice: String,
     preset_infos: Vec<PresetVoiceInfo>,
     idle_timeout_secs: u64,
@@ -80,6 +82,7 @@ struct ServerMeta {
 struct EngineReloadConfig {
     home: PathBuf,
     variant: ModelVariant,
+    backend: BackendPreference,
     threads: usize,
     want_cuda: bool,
     idle_timeout_secs: u64,
@@ -95,6 +98,7 @@ struct ApiState {
 
 struct SpeechOutput {
     wav_samples: Vec<f32>,
+    sample_rate: u32,
     synth_ms: u64,
     seconds: f64,
     rtf: f64,
@@ -207,7 +211,13 @@ fn ensure_engine_loaded<'a>(
 ) -> Result<&'a mut VieNeuEngine, String> {
     if slot.is_none() {
         let t0 = Instant::now();
-        let eng = VieNeuEngine::load_variant(&cfg.home, &cfg.variant, cfg.threads, cfg.want_cuda)?;
+        let eng = VieNeuEngine::load_variant_with_backend(
+            &cfg.home,
+            &cfg.variant,
+            cfg.backend,
+            cfg.threads,
+            cfg.want_cuda,
+        )?;
         eprintln!(
             "[vieneu] Đã nạp lại model {} ({}) trong {} ms.",
             eng.model_name(),
@@ -378,7 +388,7 @@ fn spawn_engine_worker(
                                         );
                                         let syllables = syllable_count(&phonemes);
                                         let frame_cap = max_expected_frames(&phonemes);
-                                        let token_ids = engine.tokenizer().encode(&phonemes);
+                                        let token_ids = engine.encode_phonemes(&phonemes);
                                         G2pChunkInfo {
                                             normalized,
                                             phonemes,
@@ -412,9 +422,14 @@ fn resolve_emb_and_codes(
     engine: &VieNeuEngine,
     voice: &str,
     custom_profile: Option<&VoiceProfile>,
-) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>, bool), String> {
+) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>, bool), String> {
     if let Some(p) = custom_profile {
-        return Ok((p.speaker_emb.clone(), p.codes.clone(), true));
+        return Ok((
+            p.speaker_emb.clone(),
+            p.codes.clone(),
+            p.nano_style.clone(),
+            true,
+        ));
     }
     let mapped = map_openai_alias(voice.trim());
     let query = if mapped.is_empty() {
@@ -425,7 +440,12 @@ fn resolve_emb_and_codes(
     let preset = engine.resolve_preset_voice(query).ok_or_else(|| {
         format!("Không tìm thấy giọng `{voice}`. Gọi GET /v1/voices để xem danh sách.")
     })?;
-    Ok((preset.speaker_emb.clone(), preset.codes.clone(), false))
+    Ok((
+        preset.speaker_emb.clone(),
+        preset.codes.clone(),
+        preset.nano_style.clone(),
+        false,
+    ))
 }
 
 fn normalize_peak(samples: &mut [f32]) {
@@ -453,20 +473,23 @@ fn handle_batch(
     params: &SynthParams,
     seed: Option<u64>,
 ) -> Result<SpeechOutput, String> {
-    let (spk_emb, ref_codes, is_cloning) = resolve_emb_and_codes(engine, voice, custom_profile)?;
+    let (spk_emb, ref_codes, nano_style, is_cloning) =
+        resolve_emb_and_codes(engine, voice, custom_profile)?;
+    let sr = engine.sample_rate();
     let mut rng = make_rng(seed);
     let started = Instant::now();
-    let mut wav = engine.infer_text(
+    let mut wav = engine.infer_text_with_voice(
         text,
         &spk_emb,
         ref_codes.as_deref(),
+        nano_style.as_deref(),
         params,
         is_cloning,
         &mut rng,
     )?;
     let synth_ms = started.elapsed().as_millis() as u64;
     normalize_peak(&mut wav);
-    let seconds = wav.len() as f64 / VOICE_SAMPLE_RATE as f64;
+    let seconds = wav.len() as f64 / sr as f64;
     let rtf = if seconds > 0.0 {
         (synth_ms as f64 / 1000.0) / seconds
     } else {
@@ -474,6 +497,7 @@ fn handle_batch(
     };
     Ok(SpeechOutput {
         wav_samples: wav,
+        sample_rate: sr,
         synth_ms,
         seconds,
         rtf,
@@ -542,29 +566,39 @@ fn handle_stream(
     wav_header: bool,
     chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
 ) {
-    let (spk_emb, ref_codes, _) = match resolve_emb_and_codes(engine, voice, custom_profile) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = chunk_tx.blocking_send(Err(e));
-            return;
-        }
-    };
+    let (spk_emb, ref_codes, nano_style, _) =
+        match resolve_emb_and_codes(engine, voice, custom_profile) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = chunk_tx.blocking_send(Err(e));
+                return;
+            }
+        };
+    let sr = engine.sample_rate();
     if wav_header {
-        let hdr = streaming_wav_header(VOICE_SAMPLE_RATE);
+        let hdr = streaming_wav_header(sr);
         if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&hdr))).is_err() {
             return;
         }
     }
     let mut rng = make_rng(seed);
-    let res = engine.infer_stream_text(text, &spk_emb, ref_codes.as_deref(), params, &mut rng, |chunk| {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let pcm = samples_to_pcm16_bytes(chunk);
-        chunk_tx
-            .blocking_send(Ok(Bytes::from(pcm)))
-            .map_err(|_| "Client disconnected".to_string())
-    });
+    let res = engine.infer_stream_text_with_voice(
+        text,
+        &spk_emb,
+        ref_codes.as_deref(),
+        nano_style.as_deref(),
+        params,
+        &mut rng,
+        |chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let pcm = samples_to_pcm16_bytes(chunk);
+            chunk_tx
+                .blocking_send(Ok(Bytes::from(pcm)))
+                .map_err(|_| "Client disconnected".to_string())
+        },
+    );
     if let Err(e) = res {
         let _ = chunk_tx.blocking_send(Err(e));
     }
@@ -577,21 +611,34 @@ fn handle_oneshot_clone(
     params: &SynthParams,
     seed: Option<u64>,
 ) -> Result<SpeechOutput, String> {
-    let (spk_emb, ref_codes) =
-        engine.prepare_reference(ref_path, Some("http-oneshot"), params.denoise, params.use_ref_codes)?;
+    let profile = engine.enroll_voice_profile(
+        ref_path,
+        "http-oneshot",
+        params.denoise,
+        params.use_ref_codes,
+    )?;
+    let sr = engine.sample_rate();
     let raw_ref_emb = engine
         .last_raw_reference_emb()
         .map(|s| s.to_vec())
-        .unwrap_or_else(|| spk_emb.clone());
+        .unwrap_or_else(|| profile.speaker_emb.clone());
     let mut rng = make_rng(seed);
     let started = Instant::now();
-    let mut wav = engine.infer_text(text, &spk_emb, ref_codes.as_deref(), params, true, &mut rng)?;
+    let mut wav = engine.infer_text_with_voice(
+        text,
+        &profile.speaker_emb,
+        profile.codes.as_deref(),
+        profile.nano_style.as_deref(),
+        params,
+        true,
+        &mut rng,
+    )?;
     let synth_ms = started.elapsed().as_millis() as u64;
     normalize_peak(&mut wav);
     let secs_score = engine
-        .measure_similarity_to_emb(&wav, VOICE_SAMPLE_RATE, &raw_ref_emb)
+        .measure_similarity_to_emb(&wav, sr, &raw_ref_emb)
         .ok();
-    let seconds = wav.len() as f64 / VOICE_SAMPLE_RATE as f64;
+    let seconds = wav.len() as f64 / sr as f64;
     let rtf = if seconds > 0.0 {
         (synth_ms as f64 / 1000.0) / seconds
     } else {
@@ -599,6 +646,7 @@ fn handle_oneshot_clone(
     };
     Ok(SpeechOutput {
         wav_samples: wav,
+        sample_rate: sr,
         synth_ms,
         seconds,
         rtf,
@@ -615,9 +663,9 @@ fn handle_oneshot_clone_stream(
     wav_header: bool,
     chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
 ) {
-    let (spk_emb, ref_codes) = match engine.prepare_reference(
+    let profile = match engine.enroll_voice_profile(
         ref_path,
-        Some("http-oneshot-stream"),
+        "http-oneshot-stream",
         params.denoise,
         params.use_ref_codes,
     ) {
@@ -627,22 +675,31 @@ fn handle_oneshot_clone_stream(
             return;
         }
     };
+    let sr = engine.sample_rate();
     if wav_header {
-        let hdr = streaming_wav_header(VOICE_SAMPLE_RATE);
+        let hdr = streaming_wav_header(sr);
         if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&hdr))).is_err() {
             return;
         }
     }
     let mut rng = make_rng(seed);
-    let res = engine.infer_stream_text(text, &spk_emb, ref_codes.as_deref(), params, &mut rng, |chunk| {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        let pcm = samples_to_pcm16_bytes(chunk);
-        chunk_tx
-            .blocking_send(Ok(Bytes::from(pcm)))
-            .map_err(|_| "Client disconnected".to_string())
-    });
+    let res = engine.infer_stream_text_with_voice(
+        text,
+        &profile.speaker_emb,
+        profile.codes.as_deref(),
+        profile.nano_style.as_deref(),
+        params,
+        &mut rng,
+        |chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let pcm = samples_to_pcm16_bytes(chunk);
+            chunk_tx
+                .blocking_send(Ok(Bytes::from(pcm)))
+                .map_err(|_| "Client disconnected".to_string())
+        },
+    );
     if let Err(e) = res {
         let _ = chunk_tx.blocking_send(Err(e));
     }
@@ -739,13 +796,17 @@ pub fn load_custom_voice_if_exists(home: &Path, voice: &str) -> Option<VoiceProf
 fn transcode_wav_if_needed(
     home: &Path,
     samples: &[f32],
+    sample_rate: u32,
     format: &str,
-) -> Result<(Vec<u8>, &'static str), String> {
+) -> Result<(Vec<u8>, String), String> {
     match format {
-        "wav" => Ok((encode_wav_pcm16_bytes(samples, VOICE_SAMPLE_RATE), "audio/wav")),
+        "wav" => Ok((
+            encode_wav_pcm16_bytes(samples, sample_rate),
+            "audio/wav".to_string(),
+        )),
         "pcm" => Ok((
             samples_to_pcm16_bytes(samples),
-            "audio/pcm; rate=48000; encoding=signed-int; bits=16; channels=1",
+            format!("audio/pcm; rate={sample_rate}; encoding=signed-int; bits=16; channels=1"),
         )),
         "mp3" | "opus" | "flac" | "aac" => {
             let ffmpeg = resolve_ffmpeg(home).ok_or_else(|| {
@@ -769,7 +830,7 @@ fn transcode_wav_if_needed(
                 _ => unreachable!(),
             };
             let out_file = std::env::temp_dir().join(format!("vieneu-http-out-{id}.{ext}"));
-            write_wav_pcm16_mono(&in_wav, samples, VOICE_SAMPLE_RATE)?;
+            write_wav_pcm16_mono(&in_wav, samples, sample_rate)?;
 
             let job = WinJobObject::new().map_err(|e| format!("JobObject lỗi: {e}"))?;
             let mut cmd = std::process::Command::new(&ffmpeg);
@@ -798,7 +859,7 @@ fn transcode_wav_if_needed(
             let bytes = std::fs::read(&out_file)
                 .map_err(|e| format!("Không đọc được tệp `{format}` sau khi mã hoá: {e}"))?;
             let _ = std::fs::remove_file(&out_file);
-            Ok((bytes, mime))
+            Ok((bytes, mime.to_string()))
         }
         other => Err(format!(
             "Định dạng `response_format` không hỗ trợ: `{other}` (hỗ trợ: wav, pcm, mp3, opus, flac, aac)."
@@ -886,7 +947,7 @@ async fn handle_health(State(state): State<ApiState>) -> impl IntoResponse {
         "backend": state.meta.backend_label,
         "model_loaded": state.meta.model_loaded.load(Ordering::Acquire),
         "idle_timeout_secs": state.meta.idle_timeout_secs,
-        "sample_rate": VOICE_SAMPLE_RATE,
+        "sample_rate": state.meta.sample_rate,
         "preset_voices": state.meta.preset_infos.len(),
         "custom_voices": custom_count,
     }))
@@ -923,6 +984,14 @@ async fn handle_models(State(state): State<ApiState>) -> impl IntoResponse {
             "default": true,
             "gated": false,
             "active": VOICE_MODEL == active,
+        }),
+        json!({
+            "id": NANO_MODEL_REPO,
+            "object": "model",
+            "owned_by": "pnnbao-ump",
+            "default": false,
+            "gated": false,
+            "active": NANO_MODEL_REPO == active,
         }),
         json!({
             "id": VOICE_MODEL_ENHANCED,
@@ -1105,13 +1174,17 @@ async fn handle_audio_speech(
             Some((mapped, rx))
         });
         let content_type = if wav_header {
-            "audio/wav"
+            "audio/wav".to_string()
         } else {
-            "audio/pcm; rate=48000; encoding=signed-int; bits=16; channels=1"
+            format!(
+                "audio/pcm; rate={}; encoding=signed-int; bits=16; channels=1",
+                state.meta.sample_rate
+            )
         };
         let mut resp = Response::new(Body::from_stream(byte_stream));
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        if let Ok(ct) = HeaderValue::from_str(&content_type) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
         if let Ok(val) = HeaderValue::from_str(&state.meta.backend_label) {
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-backend"), val);
@@ -1143,7 +1216,7 @@ async fn handle_audio_speech(
     let home = state.home.clone();
     let format_clone = format.clone();
     let encoded = tokio::task::spawn_blocking(move || {
-        transcode_wav_if_needed(&home, &out.wav_samples, &format_clone)
+        transcode_wav_if_needed(&home, &out.wav_samples, out.sample_rate, &format_clone)
             .map(|(b, m)| (b, m, out.synth_ms, out.seconds, out.rtf))
     })
     .await;
@@ -1151,7 +1224,9 @@ async fn handle_audio_speech(
         Ok(Ok((bytes, mime, synth_ms, seconds, rtf))) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
             let h = resp.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            if let Ok(ct) = HeaderValue::from_str(&mime) {
+                h.insert(header::CONTENT_TYPE, ct);
+            }
             let _ = HeaderValue::from_str(&synth_ms.to_string())
                 .map(|v| h.insert(HeaderName::from_static("x-synthesis-ms"), v));
             let _ = HeaderValue::from_str(&format!("{seconds:.3}"))
@@ -1547,13 +1622,17 @@ async fn handle_audio_clone(
             Some((mapped, rx))
         });
         let content_type = if wav_header {
-            "audio/wav"
+            "audio/wav".to_string()
         } else {
-            "audio/pcm; rate=48000; encoding=signed-int; bits=16; channels=1"
+            format!(
+                "audio/pcm; rate={}; encoding=signed-int; bits=16; channels=1",
+                state.meta.sample_rate
+            )
         };
         let mut resp = Response::new(Body::from_stream(byte_stream));
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        if let Ok(ct) = HeaderValue::from_str(&content_type) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
         return resp;
     }
 
@@ -1579,7 +1658,7 @@ async fn handle_audio_clone(
     };
     let home = state.home.clone();
     let encoded = tokio::task::spawn_blocking(move || {
-        transcode_wav_if_needed(&home, &out.wav_samples, &format).map(|(b, m)| {
+        transcode_wav_if_needed(&home, &out.wav_samples, out.sample_rate, &format).map(|(b, m)| {
             (b, m, out.synth_ms, out.seconds, out.rtf, out.secs_score)
         })
     })
@@ -1588,7 +1667,9 @@ async fn handle_audio_clone(
         Ok(Ok((bytes, mime, synth_ms, seconds, rtf, secs_score))) => {
             let mut resp = (StatusCode::OK, bytes).into_response();
             let h = resp.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            if let Ok(ct) = HeaderValue::from_str(&mime) {
+                h.insert(header::CONTENT_TYPE, ct);
+            }
             let _ = HeaderValue::from_str(&synth_ms.to_string())
                 .map(|v| h.insert(HeaderName::from_static("x-synthesis-ms"), v));
             let _ = HeaderValue::from_str(&format!("{seconds:.3}"))
@@ -1695,13 +1776,20 @@ async fn shutdown_signal() {
 
 pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     let t_load = Instant::now();
-    let engine = VieNeuEngine::load_variant(&cfg.home, &cfg.variant, cfg.threads, cfg.want_cuda)?;
+    let engine = VieNeuEngine::load_variant_with_backend(
+        &cfg.home,
+        &cfg.variant,
+        cfg.backend,
+        cfg.threads,
+        cfg.want_cuda,
+    )?;
     let load_ms = t_load.elapsed().as_millis();
     let model_loaded = Arc::new(AtomicBool::new(true));
 
     let meta = Arc::new(ServerMeta {
         model_name: engine.model_name(),
         backend_label: engine.backend_label.clone(),
+        sample_rate: engine.sample_rate(),
         default_voice: engine
             .default_voice_name()
             .unwrap_or("Hải Đăng")
@@ -1715,6 +1803,7 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
         EngineReloadConfig {
             home: cfg.home.clone(),
             variant: cfg.variant.clone(),
+            backend: cfg.backend,
             threads: cfg.threads,
             want_cuda: cfg.want_cuda,
             idle_timeout_secs: cfg.idle_timeout_secs,
@@ -1776,6 +1865,7 @@ mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
     use std::sync::atomic::AtomicUsize;
+    use vieneu_tts::VOICE_SAMPLE_RATE;
 
     struct TrackedEngine {
         drops: Arc<AtomicUsize>,
@@ -1798,7 +1888,8 @@ mod tests {
             api_key,
             meta: Arc::new(ServerMeta {
                 model_name: VOICE_MODEL.to_string(),
-                backend_label: "ONNX / CPU / FP32".to_string(),
+                backend_label: "Candle / CPU / FP32".to_string(),
+                sample_rate: VOICE_SAMPLE_RATE,
                 default_voice: "Hải Đăng".to_string(),
                 preset_infos: vec![PresetVoiceInfo {
                     id: "hai_dang".to_string(),

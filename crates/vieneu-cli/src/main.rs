@@ -9,66 +9,69 @@ use std::{
     time::Instant,
 };
 use vieneu_tts::{
-    DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant, OrtDownloadFlavor, SeaG2pPipeline,
-    SynthParams, VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer, VoiceProfile, cpu_threads,
-    default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
-    download_models_with_options, has_cuda_onnx_provider, load_preset_voice_catalog,
-    max_expected_frames, normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions,
-    preclean_models_dir, resolve_ffmpeg, resolve_home, resolve_onnxruntime_lib,
-    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio_with_idle_timeout,
+    BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant,
+    OrtDownloadFlavor, SeaG2pPipeline, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
+    candle_compiled_accelerators, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
+    default_enhanced_checkpoint_dir, default_nano_checkpoint_dir, default_q8_gguf_path,
+    download_models_with_options, has_cuda_onnx_provider, is_variant_ready,
+    load_preset_voice_catalog, load_preset_voice_catalog_for_variant, max_expected_frames,
+    normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, preclean_models_dir,
+    resolve_ffmpeg, resolve_home, resolve_nano_voices_json, resolve_onnxruntime_lib,
+    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio_with_options,
     syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 fn print_usage() {
     println!(
-        r#"VieNeu-TTS-Rust v{ver} — Pure-Rust VieNeu-TTS v3 Turbo (CLI + OpenAI HTTP API)
+        r#"VieNeu-TTS-Rust v{ver} — Multi-Backend Pure-Rust Candle + Dynamic ORT (CLI + OpenAI HTTP API)
 
 CÁCH DÙNG:
   vieneu <lệnh> [tuỳ chọn]
 
 CÁC LỆNH:
   serve      Khởi chạy HTTP API Server chuẩn OpenAI (/v1/audio/speech, streaming, voice clone)
-  download   Tải model từ HuggingFace + sea_g2p.bin + ONNX Runtime tương thích HĐH (không cần Python)
-  info       Kiểm tra đường dẫn home, ONNX Runtime CUDA GPU và trạng thái model
-  voices     Liệt kê 25 giọng có sẵn (hỗ trợ lọc --region/--gender/--style/--json) & giọng clone đã lưu
-  g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token BPE
-  speak      Tổng hợp giọng đọc (batch) ra tệp WAV 48 kHz mono
-  stream     Tổng hợp cuốn chiếu độ trễ thấp (MOSS decode_step) ra WAV hoặc --raw-stdout
+  download   Tải model từ HuggingFace (.safetensors / .gguf / v3-Nano / custom --hf-repo) & sea_g2p.bin
+  info       Kiểm tra tăng tốc Candle (CPU/CUDA/Metal/Accelerate), ONNX Runtime & trạng thái model
+  voices     Liệt kê 25 giọng v3-Turbo (hoặc 11 giọng v3-Nano với `--model nano`) & giọng clone đã lưu
+  g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token
+  speak      Tổng hợp giọng đọc (batch) ra tệp WAV (48 kHz v3-Turbo / 24 kHz v3-Nano)
+  stream     Tổng hợp cuốn chiếu độ trễ thấp ra WAV hoặc --raw-stdout
   clone      Nhân bản giọng từ tệp mẫu (.wav/.mp3/.m4a), lưu vào voices/<id>.json hoặc file rời, chấm SECS
   worker     Chạy daemon JSON-lines qua stdin/stdout (tự giải phóng RAM sau 20s nhàn rỗi)
 
 TUỲ CHỌN CHUNG:
-  --home <dir>            Ghi đè thư mục gốc (mặc định tự dò VIENEU_HOME / cạnh exe / cwd)
-  --model <base|enhanced> Chọn checkpoint (mặc định: base [mở]; enhanced cần Accept repo + HF_TOKEN)
-  --checkpoint <dir>      Trỏ tới thư mục checkpoint tuỳ chỉnh chứa onnx_update/
-  --auto-download         Tự động tải model từ HuggingFace & ORT nếu thư mục models/ còn trống
-  --cpu                   Ép chạy CPU (mặc định tự dùng GPU CUDA nếu sẵn sàng)
-  --threads <N>           Số luồng ONNX intra-op (0 = tự động)
-  --idle-timeout <giây>   Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để không tự unload)
-  --seed <u64>            Hạt giống ngẫu nhiên để tái lập kết quả
+  --home <dir>                Ghi đè thư mục gốc (mặc định tự dò VIENEU_HOME / cạnh exe / cwd)
+  --backend <auto|candle|onnx> Chọn runtime (mặc định: auto = ưu tiên Candle thuần Rust, 0 phụ thuộc ORT)
+  --model <base|q8|nano|enhanced|path> Chọn model (mặc định: base; q8 = GGUF 179 MB; nano = 24 kHz VPS nhẹ)
+  --checkpoint <path>         Trỏ tới thư mục checkpoint (.safetensors / onnx_update) hoặc tệp `.gguf`
+  --auto-download             Tự động tải model còn thiếu từ HuggingFace trước khi chạy
+  --cpu                       Ép chạy CPU (mặc định tự dùng CUDA/Metal GPU nếu sẵn sàng)
+  --threads <N>               Số luồng ONNX intra-op (0 = tự động)
+  --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
+  --seed <u64>                Hạt giống ngẫu nhiên để tái lập kết quả
+  --steps <N> --cfg <f> --sway <f> --speed <f>  Tuỳ chỉnh flow-matching cho `--model nano`
 
 VÍ DỤ NHANH:
-  # 1. Tải model gốc mặc định (công khai, không cần HF_TOKEN):
-  vieneu download --model base --ort auto
+  # 1. Tải model mặc định Pure-Rust Candle (.safetensors — KHÔNG cần tải ONNX Runtime):
+  vieneu download --model base
 
-  # 2. (Tuỳ chọn) Tải bản Enhanced (phải Accept repo trên HuggingFace trước & cấp HF_TOKEN):
-  vieneu download --model enhanced --hf-token hf_xxx
+  # 2. Tải bản nén lượng tử GGUF Q8_0 gọn nhẹ (1 file duy nhất 179 MB, gồm cả model + MOSS codec):
+  vieneu download --model q8
+  vieneu speak --model q8 -v hai_dang -t "Xin chào từ VieNeu GGUF thuần Rust!" -o q8.wav
 
-  # 3. Xem danh sách 25 giọng đọc & giọng clone đã lưu:
-  vieneu voices
-  vieneu voices --region Nam --gender female
+  # 3. Tải model VieNeu-TTS-v3-Nano siêu nhẹ 48M tham số (24 kHz cho VPS 1-2 vCPU):
+  vieneu download --model nano
+  vieneu speak --model nano -v minh_quan -t "Xin chào từ VieNeu Nano siêu nhẹ!" -o nano.wav
 
-  # 4. Đọc văn bản (hỗ trợ tên có dấu "Hải Đăng", slug không dấu "hai_dang", hoặc ID giọng clone):
-  vieneu speak -v hai_dang -t "Xin chào từ VieNeu Rust!" -o out.wav
+  # 4. Tải bất kỳ model fine-tune VieNeu nào từ HuggingFace:
+  vieneu download --hf-repo <owner/repo>
 
-  # 5. Nhân bản giọng & lưu vào thư viện chung `voices/my_voice.json` (dùng chung CLI + HTTP API):
+  # 5. Nhân bản giọng mới (cần thêm speaker_encoder.onnx + ORT qua `--with-clone`):
+  vieneu download --model base --with-clone
   vieneu clone --ref sample.wav --id my_voice --name "Giọng Tôi" -t "Thử giọng nhân bản." -o clone.wav
-  vieneu stream -v my_voice -t "Đoạn phát trực tiếp độ trễ thấp." -o stream.wav
 
-  # 6. Mở HTTP API Server chuẩn OpenAI (mặc định tự giải phóng RAM sau 20s nhàn rỗi; --idle-timeout 0 để giữ luôn):
+  # 6. Mở HTTP API Server chuẩn OpenAI (tự giải phóng RAM sau 20s nhàn rỗi):
   vieneu serve --host 127.0.0.1 --port 8080
-  vieneu serve --host 127.0.0.1 --port 8080 --idle-timeout 120
-  vieneu serve --host 127.0.0.1 --port 8080 --idle-timeout 0
 "#,
         ver = env!("CARGO_PKG_VERSION")
     );
@@ -77,6 +80,7 @@ VÍ DỤ NHANH:
 struct CommonOpts {
     home_override: Option<PathBuf>,
     variant: ModelVariant,
+    backend: BackendPreference,
     want_cuda: bool,
     auto_download: bool,
     threads: usize,
@@ -91,6 +95,10 @@ impl Default for CommonOpts {
             .ok()
             .and_then(|s| ModelVariant::from_label(&s).ok())
             .unwrap_or_default();
+        let backend = std::env::var("VIENEU_BACKEND")
+            .ok()
+            .and_then(|s| BackendPreference::from_label(&s).ok())
+            .unwrap_or_default();
         let idle_timeout_secs = std::env::var("VIENEU_IDLE_TIMEOUT")
             .or_else(|_| std::env::var("VIENEU_IDLE_TIMEOUT_SECS"))
             .ok()
@@ -99,6 +107,7 @@ impl Default for CommonOpts {
         Self {
             home_override: None,
             variant,
+            backend,
             want_cuda: true,
             auto_download: false,
             threads: 0,
@@ -125,6 +134,11 @@ fn try_parse_common(
     match args[*i].as_str() {
         "--home" => {
             common.home_override = Some(PathBuf::from(next_val(args, i, "--home")?));
+            Ok(true)
+        }
+        "--backend" | "-b" => {
+            let raw = next_val(args, i, "--backend")?;
+            common.backend = BackendPreference::from_label(raw)?;
             Ok(true)
         }
         "--model" | "-m" => {
@@ -223,6 +237,34 @@ fn try_parse_common(
             common.params.use_ref_codes = false;
             Ok(true)
         }
+        "--steps" => {
+            let v: usize = next_val(args, i, "--steps")?
+                .parse()
+                .map_err(|_| "--steps phải là số nguyên (1 - 64).".to_string())?;
+            common.params.nano_steps = v.clamp(1, 64);
+            Ok(true)
+        }
+        "--cfg" => {
+            let v: f32 = next_val(args, i, "--cfg")?
+                .parse()
+                .map_err(|_| "--cfg phải là số thực (0.0 - 10.0).".to_string())?;
+            common.params.nano_cfg = v.clamp(0.0, 10.0);
+            Ok(true)
+        }
+        "--sway" => {
+            let v: f32 = next_val(args, i, "--sway")?
+                .parse()
+                .map_err(|_| "--sway phải là số thực (-2.0 - 2.0).".to_string())?;
+            common.params.nano_sway = v.clamp(-2.0, 2.0);
+            Ok(true)
+        }
+        "--speed" => {
+            let v: f32 = next_val(args, i, "--speed")?
+                .parse()
+                .map_err(|_| "--speed phải là số thực (0.5 - 2.0).".to_string())?;
+            common.params.nano_speed = v.clamp(0.5, 2.0);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -231,27 +273,20 @@ fn ensure_models_if_requested(home: &Path, common: &CommonOpts) -> Result<(), St
     if !common.auto_download {
         return Ok(());
     }
-    let ckpt_ready = common
-        .variant
-        .resolve_checkpoint_dir(home)
-        .join("onnx_update")
-        .join("vieneu_prefill.onnx")
-        .is_file();
-    let codec_ready = default_codec_dir(home)
-        .join("moss_audio_tokenizer_decode_full.onnx")
-        .is_file();
-    let g2p_ready = resolve_sea_g2p_dict(home).is_some();
-    let ort_ready = resolve_onnxruntime_lib(home).is_some();
-    if ckpt_ready && codec_ready && g2p_ready && ort_ready {
+    if is_variant_ready(home, &common.variant, common.backend) {
         return Ok(());
     }
     eprintln!(
-        "[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} ...",
-        home.display()
+        "[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} (backend={}) ...",
+        home.display(),
+        common.backend.as_str()
     );
     let opts = DownloadOptions {
         include_enhanced: matches!(common.variant, ModelVariant::Enhanced),
         include_base: matches!(common.variant, ModelVariant::Base),
+        include_q8_gguf: matches!(common.variant, ModelVariant::TurboQ8Gguf),
+        include_nano: matches!(common.variant, ModelVariant::Nano),
+        backend: common.backend,
         ..DownloadOptions::default()
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -302,12 +337,22 @@ fn resolve_voice_inputs(
     engine: &VieNeuEngine,
     voice_name: Option<&str>,
     voice_file: Option<&Path>,
-) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>, bool, String), String> {
+) -> Result<
+    (
+        Vec<f32>,
+        Option<Vec<Vec<i64>>>,
+        Option<Vec<Vec<f32>>>,
+        bool,
+        String,
+    ),
+    String,
+> {
     if let Some(vf) = voice_file {
         let profile = VoiceProfile::load_from_file(vf)?;
         return Ok((
             profile.speaker_emb,
             profile.codes,
+            profile.nano_style,
             true,
             format!("profile:{}", profile.name),
         ));
@@ -320,6 +365,7 @@ fn resolve_voice_inputs(
             return Ok((
                 profile.speaker_emb,
                 profile.codes,
+                profile.nano_style,
                 true,
                 format!("profile:{}", profile.name),
             ));
@@ -329,17 +375,18 @@ fn resolve_voice_inputs(
             return Ok((
                 profile.speaker_emb,
                 profile.codes,
+                profile.nano_style,
                 true,
                 format!("custom:{raw_voice} ({})", profile.name),
             ));
         }
     }
-    // 3. Built-in 25 preset voices (supports accented name, slug `hai_dang`, or alias)
+    // 3. Built-in preset voices (25 v3-Turbo or 11 v3-Nano)
     let canonical = engine
         .resolve_preset_canonical_name(voice_name)
         .ok_or_else(|| {
             format!(
-                "Không tìm thấy giọng `{}`. Chạy `vieneu voices` để xem 25 giọng có sẵn và giọng clone đã lưu.",
+                "Không tìm thấy giọng `{}`. Chạy `vieneu voices` để xem giọng có sẵn và giọng clone đã lưu.",
                 voice_name.unwrap_or("<mặc định>")
             )
         })?
@@ -347,7 +394,13 @@ fn resolve_voice_inputs(
     let preset = engine
         .resolve_preset_voice(Some(&canonical))
         .ok_or_else(|| format!("Không nạp được giọng `{canonical}`."))?;
-    Ok((preset.speaker_emb.clone(), preset.codes.clone(), false, canonical))
+    Ok((
+        preset.speaker_emb.clone(),
+        preset.codes.clone(),
+        preset.nano_style.clone(),
+        false,
+        canonical,
+    ))
 }
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
@@ -365,8 +418,11 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     let ffmpeg = resolve_ffmpeg(&home);
     let dict = resolve_sea_g2p_dict(&home);
     let voices_json = resolve_preset_voices_json(&home);
+    let nano_voices_json = resolve_nano_voices_json(&home);
     let enh_dir = default_enhanced_checkpoint_dir(&home);
     let base_dir = default_base_checkpoint_dir(&home);
+    let q8_gguf = default_q8_gguf_path(&home);
+    let nano_dir = default_nano_checkpoint_dir(&home);
     let codec_dir = default_codec_dir(&home);
     let preclean = preclean_models_dir(&home);
 
@@ -374,6 +430,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         .map(|v| v.len())
         .unwrap_or(0);
     let custom_count = server::list_custom_voices(&home).len();
+    let candle_acc = candle_compiled_accelerators().join(" + ");
 
     println!("VieNeu-TTS-Rust v{}", env!("CARGO_PKG_VERSION"));
     #[cfg(target_os = "macos")]
@@ -391,15 +448,23 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         );
     }
     println!("Home dir        : {}", home.display());
-    println!("Default model   : {} (đổi bằng --model enhanced hoặc VIENEU_MODEL)", common.variant.model_repo_id());
+    println!(
+        "Default backend : {} | Candle compiled: [{}]",
+        common.backend.as_str(),
+        candle_acc
+    );
+    println!(
+        "Default model   : {} (đổi bằng --model base|q8|nano|enhanced hoặc VIENEU_MODEL)",
+        common.variant.model_repo_id()
+    );
     println!(
         "ONNX Runtime    : {}",
         ort_lib
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "KHÔNG TÌM THẤY (chạy `vieneu download --ort auto`)".to_string())
+            .unwrap_or_else(|| "chưa cài (không cần cho Candle TTS; chạy `vieneu download --with-clone` nếu cần clone/nano/onnx)".to_string())
     );
-    println!("CUDA available  : {} (CPU threads: {})", cuda_ok, cpu_threads());
+    println!("ORT CUDA ready  : {} (CPU threads: {})", cuda_ok, cpu_threads());
     println!(
         "FFmpeg helper   : {}",
         ffmpeg
@@ -414,7 +479,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "THIẾU (chạy `vieneu download`)".to_string())
     );
     println!(
-        "Voices          : {} preset + {} custom cloned ({})",
+        "Voices (Turbo)  : {} preset + {} custom cloned ({})",
         voice_count,
         custom_count,
         voices_json
@@ -423,17 +488,40 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "THIẾU".to_string())
     );
     println!(
-        "Model Base      : {} ({}) [mặc định, mở]",
+        "Voices (Nano)   : {}",
+        nano_voices_json
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "chưa tải (`vieneu download --model nano`)".to_string())
+    );
+    println!(
+        "Model Base      : Candle={}, ONNX={} ({})",
+        base_dir.join("update").join("model.safetensors").is_file()
+            || base_dir.join("model.safetensors").is_file(),
         base_dir.join("onnx_update").join("vieneu_prefill.onnx").is_file(),
         base_dir.display()
     );
     println!(
-        "Model Enhanced  : {} ({}) [gated, cần Accept + HF_TOKEN]",
+        "Model Q8 GGUF   : {} ({})",
+        q8_gguf.is_file(),
+        q8_gguf.display()
+    );
+    println!(
+        "Model Enhanced  : Candle={}, ONNX={} ({}) [gated]",
+        enh_dir.join("update").join("model.safetensors").is_file()
+            || enh_dir.join("model.safetensors").is_file(),
         enh_dir.join("onnx_update").join("vieneu_prefill.onnx").is_file(),
         enh_dir.display()
     );
     println!(
-        "Codec MOSS ONNX : {} ({})",
+        "Model v3-Nano   : {} ({}) [24 kHz CPU]",
+        nano_dir.join("vector_estimator.onnx").is_file(),
+        nano_dir.display()
+    );
+    println!(
+        "Codec MOSS      : Candle={}, ONNX={} ({})",
+        codec_dir.join("model-00001-of-00001.safetensors").is_file()
+            || codec_dir.join("model.safetensors").is_file(),
         codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file(),
         codec_dir.display()
     );
@@ -484,7 +572,7 @@ fn cmd_voices(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut catalog = load_preset_voice_catalog(&home)?;
+    let mut catalog = load_preset_voice_catalog_for_variant(&home, &common.variant)?;
     if let Some(ref rf) = region_filter {
         let want = vietnamese_to_slug(rf);
         catalog.retain(|v| vietnamese_to_slug(&v.region) == want);
@@ -580,12 +668,14 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
     let g2p = SeaG2pPipeline::open(&dict)?;
     let (chunks, gaps) = normalize_to_chunks_v3_with_gaps(&g2p, &text, common.params.max_chars, 20);
     let ckpt = common.variant.resolve_checkpoint_dir(&home);
-    let tok_path = ckpt.join("onnx_update").join("tokenizer.json");
-    let tok = if tok_path.is_file() {
-        VieNeuTokenizer::from_file(&tok_path).ok()
-    } else {
-        None
-    };
+    let tok = [
+        ckpt.join("update").join("tokenizer.json"),
+        ckpt.join("onnx_update").join("tokenizer.json"),
+        ckpt.join("tokenizer.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .and_then(|p| VieNeuTokenizer::from_file(&p).ok());
 
     println!("Input : {text}");
     println!("Chunks: {} (gaps: {:?})", chunks.len(), gaps);
@@ -640,19 +730,26 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     ensure_models_if_requested(&home, &common)?;
 
     let t_load = Instant::now();
-    let mut engine =
-        VieNeuEngine::load_variant(&home, &common.variant, common.threads, common.want_cuda)?;
+    let mut engine = VieNeuEngine::load_variant_with_backend(
+        &home,
+        &common.variant,
+        common.backend,
+        common.threads,
+        common.want_cuda,
+    )?;
     let load_ms = t_load.elapsed().as_millis();
+    let sr = engine.sample_rate();
 
-    let (spk_emb, ref_codes, is_cloning, voice_label) =
+    let (spk_emb, ref_codes, nano_style, is_cloning, voice_label) =
         resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
     let t_synth = Instant::now();
-    let mut wav = engine.infer_text(
+    let mut wav = engine.infer_text_with_voice(
         &text,
         &spk_emb,
         ref_codes.as_deref(),
+        nano_style.as_deref(),
         &common.params,
         is_cloning,
         &mut rng,
@@ -666,9 +763,9 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("Không tạo được thư mục đích: {e}"))?;
         }
     }
-    write_wav_pcm16_mono(&out_path, &wav, VOICE_SAMPLE_RATE)?;
+    write_wav_pcm16_mono(&out_path, &wav, sr)?;
 
-    let dur_s = wav.len() as f64 / VOICE_SAMPLE_RATE as f64;
+    let dur_s = wav.len() as f64 / sr as f64;
     let rtf = if dur_s > 0.0 {
         (synth_ms as f64 / 1000.0) / dur_s
     } else {
@@ -678,7 +775,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
         "Hoàn tất -> {} | {:.2}s audio @ {} Hz | load={} ms | synth={} ms | RTF={:.3} | {} | {} | voice={}",
         out_path.display(),
         dur_s,
-        VOICE_SAMPLE_RATE,
+        sr,
         load_ms,
         synth_ms,
         rtf,
@@ -728,11 +825,17 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     ensure_models_if_requested(&home, &common)?;
 
     let t_load = Instant::now();
-    let mut engine =
-        VieNeuEngine::load_variant(&home, &common.variant, common.threads, common.want_cuda)?;
+    let mut engine = VieNeuEngine::load_variant_with_backend(
+        &home,
+        &common.variant,
+        common.backend,
+        common.threads,
+        common.want_cuda,
+    )?;
     let load_ms = t_load.elapsed().as_millis();
+    let sr = engine.sample_rate();
 
-    let (spk_emb, ref_codes, _is_cloning, voice_label) =
+    let (spk_emb, ref_codes, nano_style, _is_cloning, voice_label) =
         resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
@@ -742,10 +845,11 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let mut all_samples: Vec<f32> = Vec::new();
     let stdout = io::stdout();
 
-    engine.infer_stream_text(
+    engine.infer_stream_text_with_voice(
         &text,
         &spk_emb,
         ref_codes.as_deref(),
+        nano_style.as_deref(),
         &common.params,
         &mut rng,
         |chunk| {
@@ -780,10 +884,10 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("Không tạo được thư mục đích: {e}"))?;
             }
         }
-        write_wav_pcm16_mono(out_path, &all_samples, VOICE_SAMPLE_RATE)?;
+        write_wav_pcm16_mono(out_path, &all_samples, sr)?;
     }
 
-    let dur_s = all_samples.len() as f64 / VOICE_SAMPLE_RATE as f64;
+    let dur_s = all_samples.len() as f64 / sr as f64;
     let rtf = if dur_s > 0.0 {
         (synth_ms as f64 / 1000.0) / dur_s
     } else {
@@ -865,9 +969,15 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
     ensure_models_if_requested(&home, &common)?;
 
     let t_load = Instant::now();
-    let mut engine =
-        VieNeuEngine::load_variant(&home, &common.variant, common.threads, common.want_cuda)?;
+    let mut engine = VieNeuEngine::load_variant_with_backend(
+        &home,
+        &common.variant,
+        common.backend,
+        common.threads,
+        common.want_cuda,
+    )?;
     let load_ms = t_load.elapsed().as_millis();
+    let sr = engine.sample_rate();
 
     let profile_name = name_opt.unwrap_or_else(|| {
         validated_id.clone().unwrap_or_else(|| {
@@ -921,10 +1031,11 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         let out_path = out_opt.unwrap_or_else(|| PathBuf::from("cloned.wav"));
         let mut rng = make_rng(common.seed);
         let t_synth = Instant::now();
-        let mut wav = engine.infer_text(
+        let mut wav = engine.infer_text_with_voice(
             &text,
             &profile.speaker_emb,
             profile.codes.as_deref(),
+            profile.nano_style.as_deref(),
             &common.params,
             true,
             &mut rng,
@@ -938,12 +1049,12 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("Không tạo được thư mục đích: {e}"))?;
             }
         }
-        write_wav_pcm16_mono(&out_path, &wav, VOICE_SAMPLE_RATE)?;
+        write_wav_pcm16_mono(&out_path, &wav, sr)?;
 
         let secs = engine
-            .measure_similarity_to_emb(&wav, VOICE_SAMPLE_RATE, &raw_ref_emb)
+            .measure_similarity_to_emb(&wav, sr, &raw_ref_emb)
             .unwrap_or(0.0);
-        let dur_s = wav.len() as f64 / VOICE_SAMPLE_RATE as f64;
+        let dur_s = wav.len() as f64 / sr as f64;
         let rtf = if dur_s > 0.0 {
             (synth_ms as f64 / 1000.0) / dur_s
         } else {
@@ -1008,6 +1119,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         host,
         port,
         variant: common.variant,
+        backend: common.backend,
         want_cuda: common.want_cuda,
         threads: common.threads,
         api_key,
@@ -1026,9 +1138,10 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
     }
     let home = resolve_home(common.home_override.as_deref());
     ensure_models_if_requested(&home, &common)?;
-    Ok(run_worker_stdio_with_idle_timeout(
+    Ok(run_worker_stdio_with_options(
         &home,
         common.variant,
+        common.backend,
         common.want_cuda,
         common.idle_timeout_secs,
     ))
@@ -1043,7 +1156,12 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--home" => home_override = Some(PathBuf::from(next_val(args, &mut i, "--home")?)),
+            "--backend" | "-b" => {
+                opts.backend =
+                    BackendPreference::from_label(next_val(args, &mut i, "--backend")?)?;
+            }
             "--model" | "-m" => target = next_val(args, &mut i, "--model")?.to_ascii_lowercase(),
+            "--with-clone" => opts.include_clone_assets = true,
             "--hf-repo" => {
                 opts.custom_hf_repo = Some(next_val(args, &mut i, "--hf-repo")?.to_string())
             }
@@ -1060,6 +1178,7 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
             }
             "--ort" => {
                 opts.ort_flavor = OrtDownloadFlavor::from_label(next_val(args, &mut i, "--ort")?)?;
+                opts.explicit_ort_requested = opts.ort_flavor != OrtDownloadFlavor::None;
             }
             other => return Err(format!("Tham số không hỗ trợ cho `download`: {other}")),
         }
@@ -1068,23 +1187,43 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
     if opts.custom_hf_repo.is_some() {
         opts.include_enhanced = false;
         opts.include_base = false;
+        opts.include_q8_gguf = false;
+        opts.include_nano = false;
     } else {
         match target.as_str() {
-            "base" | "original" | "default" => {
+            "base" | "original" | "default" | "turbo" | "v3-turbo" => {
                 opts.include_base = true;
                 opts.include_enhanced = false;
+                opts.include_q8_gguf = false;
+                opts.include_nano = false;
+            }
+            "q8" | "gguf" | "q8_0" | "turbo-q8" | "v3-turbo-q8" => {
+                opts.include_base = false;
+                opts.include_enhanced = false;
+                opts.include_q8_gguf = true;
+                opts.include_nano = false;
+            }
+            "nano" | "v3-nano" | "v3nano" => {
+                opts.include_base = false;
+                opts.include_enhanced = false;
+                opts.include_q8_gguf = false;
+                opts.include_nano = true;
             }
             "enhanced" => {
                 opts.include_enhanced = true;
                 opts.include_base = false;
+                opts.include_q8_gguf = false;
+                opts.include_nano = false;
             }
             "all" | "both" => {
                 opts.include_enhanced = true;
                 opts.include_base = true;
+                opts.include_q8_gguf = false;
+                opts.include_nano = false;
             }
             _ => {
                 return Err(
-                    "Giá trị `--model` cho `download` phải là `base` [mặc định], `enhanced` [cần Accept + HF_TOKEN] hoặc `all`."
+                    "Giá trị `--model` cho `download` phải là `base` [mặc định], `q8` [GGUF 179 MB], `nano` [24 kHz siêu nhẹ], `enhanced` [cần Accept + HF_TOKEN] hoặc `all`."
                         .to_string(),
                 );
             }

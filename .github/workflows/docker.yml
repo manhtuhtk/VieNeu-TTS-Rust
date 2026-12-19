@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release version tag to publish (e.g. v0.1.3)"
+        description: "Optional release version tag to publish (e.g. v0.2.0)"
         required: false
         default: ""
 
@@ -35,10 +35,12 @@ jobs:
         include:
           - flavor: cpu
             platforms: linux/amd64,linux/arm64
+            builder_image: ubuntu:24.04
             runtime_image: ubuntu:24.04
             free_disk: false
           - flavor: cuda12
             platforms: linux/amd64
+            builder_image: nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
             runtime_image: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
             free_disk: true
 
@@ -102,7 +104,9 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
+            BUILDER_IMAGE=${{ matrix.builder_image }}
             RUNTIME_IMAGE=${{ matrix.runtime_image }}
             ORT_FLAVOR=${{ matrix.flavor }}
+            CUDA_COMPUTE_CAP=80
           cache-from: type=gha,scope=docker-${{ matrix.flavor }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.flavor }}

@@ -16,7 +16,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        include:
+          - os: ubuntu-latest
+            cargo_features: ""
+          - os: windows-latest
+            cargo_features: ""
+          - os: macos-latest
+            cargo_features: "--features metal,accelerate"
+          - os: macos-15-intel
+            cargo_features: "--features accelerate"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,10 +36,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check workspace targets
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets ${{ matrix.cargo_features }}
 
       - name: Run unit tests
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --workspace ${{ matrix.cargo_features }} -- --nocapture
 
       - name: Build release CLI binary
-        run: cargo build --release --bin vieneu
+        run: cargo build --release --bin vieneu ${{ matrix.cargo_features }}
