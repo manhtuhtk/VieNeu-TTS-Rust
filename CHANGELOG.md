@@ -4,6 +4,22 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Unreleased]
+
+### Thêm mới & Cải thiện (Added & Improved)
+- **Mở rộng danh mục giọng `v3-Turbo` dựng sẵn từ 25 lên 33 giọng tiếng Việt (`assets/voices_v3_turbo.json`):** Dùng chung tức thì cho cả `base`, `q8` (GGUF) và `enhanced` (không cần ONNX Runtime). Bổ sung 8 giọng mới phủ 2 miền Bắc · Nam (`21 Bắc · 2 Trung · 10 Nam`, `18 Nam · 15 Nữ`) kèm bí danh gõ tắt không dấu gạch dưới:
+  - **Bảo Trang** (`bao_trang`, `baotrang`) — Nữ · Bắc · Tự nhiên
+  - **Gia Huy** (`gia_huy`, `giahuy`) — Nam · Nam · Kể chuyện
+  - **Hà My** (`ha_my`, `hamy`) — Nữ · Bắc · Tự nhiên
+  - **Hữu Đức** (`huu_duc`, `huuduc`) — Nam · Bắc · Tin tức
+  - **Kim Oanh** (`kim_oanh`, `kimoanh`) — Nữ · Nam · Đọc truyện
+  - **Mai Chi** (`mai_chi`, `maichi`) — Nữ · Bắc · Tự nhiên
+  - **Quang Minh** (`quang_minh`, `quangminh`) — Nam · Bắc · Tin tức
+  - **Tiến Đạt** (`tien_dat`, `tiendat`) — Nam · Bắc · Tự nhiên
+- **Chống che khuất khi nâng cấp danh mục giọng:** Ưu tiên nạp `assets/voices_v3_turbo.json` đi kèm bản dựng mới trước `models/voices_v3_turbo.json` (đồng thời gộp giữ lại mọi giọng bổ sung riêng trong `models/voices_v3_turbo.json`), tự động cập nhật `models/voices_v3_turbo.json` khi chạy `vieneu download` và trỏ `VOICES_JSON_FALLBACK_URL` về bản 33 giọng của dự án — đảm bảo người dùng Docker Compose gắn volume `./models` cũ vẫn nhận đủ 33 giọng ngay sau khi kéo image mới.
+
+---
+
 ## [0.2.0] - 2026-12-19
 
 ### Thêm mới (Added)

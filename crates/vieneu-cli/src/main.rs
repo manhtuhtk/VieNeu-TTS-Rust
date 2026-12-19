@@ -32,7 +32,7 @@ CÁC LỆNH:
   serve      Khởi chạy HTTP API Server chuẩn OpenAI (/v1/audio/speech, streaming, voice clone)
   download   Tải model từ HuggingFace (.safetensors / .gguf / v3-Nano / custom --hf-repo) & sea_g2p.bin
   info       Kiểm tra tăng tốc Candle (CPU/CUDA/Metal/Accelerate), ONNX Runtime & trạng thái model
-  voices     Liệt kê 25 giọng v3-Turbo (hoặc 11 giọng v3-Nano với `--model nano`) & giọng clone đã lưu
+  voices     Liệt kê 33 giọng v3-Turbo (hoặc 11 giọng v3-Nano với `--model nano`) & giọng clone đã lưu
   g2p        Chuẩn hoá văn bản, chia đoạn, phiên âm IPA và mã hoá token
   speak      Tổng hợp giọng đọc (batch) ra tệp WAV (48 kHz v3-Turbo / 24 kHz v3-Nano)
   stream     Tổng hợp cuốn chiếu độ trễ thấp ra WAV hoặc --raw-stdout
@@ -381,7 +381,7 @@ fn resolve_voice_inputs(
             ));
         }
     }
-    // 3. Built-in preset voices (25 v3-Turbo or 11 v3-Nano)
+    // 3. Built-in preset voices (33 v3-Turbo or 11 v3-Nano)
     let canonical = engine
         .resolve_preset_canonical_name(voice_name)
         .ok_or_else(|| {

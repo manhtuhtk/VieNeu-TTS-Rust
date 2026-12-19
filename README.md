@@ -8,7 +8,7 @@
 ![VieNeu-TTS-Rust — Động cơ Giọng đọc AI Tiếng Việt 48 kHz & Nhân bản Giọng Thuần Rust](./docs/images/hero-4k.png)
 
 **VieNeu-TTS thuần Rust `v0.2.0` — Kiến trúc Đa Backend (`Candle` Thuần Rust mặc định + `ONNX Runtime` động), Không Python, không PyTorch.**
-Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chuẩn OpenAI** (`vieneu serve`) cho tổng hợp tiếng nói tiếng Việt **48 kHz (`v3-Turbo`)** & **24 kHz siêu nhẹ (`v3-Nano`)** với **25 giọng 3 miền Bắc · Trung · Nam** & **Zero-Shot Voice Cloning**:
+Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chuẩn OpenAI** (`vieneu serve`) cho tổng hợp tiếng nói tiếng Việt **48 kHz (`v3-Turbo`)** & **24 kHz siêu nhẹ (`v3-Nano`)** với **33 giọng 3 miền Bắc · Trung · Nam** & **Zero-Shot Voice Cloning**:
 - **Mặc định 100% Thuần Rust (`Candle`)**: Chạy trực tiếp trọng số `.safetensors` (`BF16`/`FP32`), tệp lượng tử đơn lẻ **`.gguf` `Q8_0` chỉ 179 MB** (đóng gói sẵn cả model + MOSS codec), và **mọi checkpoint fine-tune tuỳ chỉnh trên HuggingFace** (`--hf-repo <owner/repo>`) mà **không cần tải hay cài ONNX Runtime** cho TTS & Streaming.
 - **Tăng tốc phần cứng chuẩn PyTorch**: Native **CUDA `BF16`** (khắc phục hoàn toàn sai lệch `INT8/FP32` của bản ONNX), **Apple Metal GPU + Accelerate AMX** tích hợp sẵn trên macOS Apple Silicon (`arm64`), và **CPU SIMD** đa nền tảng.
 - **Giữ song song `ONNX Runtime` động (`load-dynamic`)**: Phục vụ **Zero-Shot Voice Cloning** (`speaker_encoder.onnx` + `denoiser.onnx`), mô hình siêu nhẹ **`VieNeu-TTS-v3-Nano` (48M tham số, 24 kHz cho VPS 1–2 vCPU)**, và chế độ tương thích ngược `--backend onnx`.
@@ -163,10 +163,10 @@ Muốn chuyển nhanh A/B giữa cả 9 bản thu WAV PCM16 gốc không nén AA
 
 | Model (`--model`) | Định dạng & Backend | Kho HuggingFace | Tần số & Giọng | Dung lượng tải | Khuyến nghị sử dụng |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **`base` *(Mặc định)*** | **Pure-Rust `Candle`** (`.safetensors` + MOSS `.safetensors`) — hoặc `--backend onnx` | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) | **48 kHz** · 25 giọng | **~343 MB** *(0 cần ORT)* | Mặc định cho chất lượng gốc chuẩn PyTorch (`BF16` CUDA / `FP16` Metal / `FP32` CPU). |
-| **`q8` *(GGUF 1 file)*** | **Pure-Rust `Candle`** (`audiocpp` `.gguf` `Q8_0` tích hợp sẵn MOSS codec + tokenizer) | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (`gguf/vieneu-v3-turbo-q8_0.gguf`) | **48 kHz** · 25 giọng | **~186 MB** *(1 file duy nhất, 0 cần ORT)* | Tải nhanh nhất, tiết kiệm RAM (`~625 MB`), load `0.21 s` mà vẫn giữ âm thanh 48 kHz. |
+| **`base` *(Mặc định)*** | **Pure-Rust `Candle`** (`.safetensors` + MOSS `.safetensors`) — hoặc `--backend onnx` | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) | **48 kHz** · 33 giọng | **~343 MB** *(0 cần ORT)* | Mặc định cho chất lượng gốc chuẩn PyTorch (`BF16` CUDA / `FP16` Metal / `FP32` CPU). |
+| **`q8` *(GGUF 1 file)*** | **Pure-Rust `Candle`** (`audiocpp` `.gguf` `Q8_0` tích hợp sẵn MOSS codec + tokenizer) | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (`gguf/vieneu-v3-turbo-q8_0.gguf`) | **48 kHz** · 33 giọng | **~186 MB** *(1 file duy nhất, 0 cần ORT)* | Tải nhanh nhất, tiết kiệm RAM (`~625 MB`), load `0.21 s` mà vẫn giữ âm thanh 48 kHz. |
 | **`nano` *(Siêu nhẹ VPS)*** | **Dynamic `ORT`** (Flow-matching 48M tham số, Euler ODE) | [`pnnbao-ump/VieNeu-TTS-v3-Nano`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) | **24 kHz** · 11 giọng | **~285 MB** + ORT CPU | Tối ưu riêng cho VPS giá rẻ 1–2 vCPU / 1 GB RAM (`RTF = 0.109`, ~`357 MB` RAM). |
-| **`enhanced` *(Gated)*** | **Pure-Rust `Candle`** (`.safetensors`) — hoặc `--backend onnx` | [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) | **48 kHz** · 25 giọng | **~585 MB** *(cần Accept + `HF_TOKEN`)* | Bản tinh chỉnh nâng cao (cải thiện độ tự nhiên & sắc thái giọng). |
+| **`enhanced` *(Gated)*** | **Pure-Rust `Candle`** (`.safetensors`) — hoặc `--backend onnx` | [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) | **48 kHz** · 33 giọng | **~585 MB** *(cần Accept + `HF_TOKEN`)* | Bản tinh chỉnh nâng cao (cải thiện độ tự nhiên & sắc thái giọng). |
 | **`--hf-repo <owner/repo>`** | **Tự nhận diện** (`.safetensors` / `.gguf` / `onnx_update/` / `onnx_int8/` / Nano) | Bất kỳ repo fine-tune VieNeu nào trên HuggingFace | 48 kHz / 24 kHz | Tự động | Chạy thẳng mọi checkpoint cộng đồng fine-tune mà không cần viết lại code hay convert ONNX. |
 | **Codec 48 kHz *(tự tải kèm)*** | **Pure-Rust `Candle`** (`.safetensors`) / ONNX | [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano) | **48 kHz** (full, stream, encode) | ~88 MB | Tự động dùng chung cho `base`, `enhanced` và model custom `.safetensors` (bản `q8` đã nhúng sẵn bên trong `.gguf`). |
 
@@ -176,7 +176,7 @@ Khi gõ **`./vieneu download`** không truyền thêm cờ nào, công cụ mặ
 1. Trọng số `pnnbao-ump/VieNeu-TTS-v3-Turbo` (`.safetensors` + `config.json` + `tokenizer.json`) → `models/vieneu-tts-v3-turbo/update/`
 2. Codec 48 kHz `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano` (`.safetensors`) → `models/moss-audio-tokenizer-nano/`
 3. Từ điển phát âm tiếng Việt `sea_g2p.bin` → `models/sea_g2p.bin`
-4. Danh mục 25 giọng preset → `models/voices_v3_turbo.json`
+4. Danh mục 33 giọng preset → `models/voices_v3_turbo.json`
 
 Để **đổi sang tải model khác** (hoặc tải thêm nhiều bản song song trong cùng thư mục `models/`), chỉ cần truyền cờ `--model`:
 
@@ -250,7 +250,7 @@ models/
 ├── team-b--vieneu-cskh-nam/              # Model custom #2 tải từ `--hf-repo team-b/vieneu-cskh-nam`
 ├── moss-audio-tokenizer-nano/            # Codec 48 kHz dùng chung cho mọi model v3-Turbo .safetensors
 ├── sea_g2p.bin                           # Từ điển phát âm G2P dùng chung
-├── voices_v3_turbo.json                  # 25 giọng preset v3-Turbo
+├── voices_v3_turbo.json                  # 33 giọng preset v3-Turbo
 └── voices_v3_nano.json                   # 11 giọng preset v3-Nano
 ```
 
@@ -351,7 +351,7 @@ Khi trong cùng một thư mục checkpoint có cả `.safetensors` lẫn `onnx_
 
 ## 3. Cài đặt & Hướng dẫn chạy nhanh (macOS · Linux · Windows)
 
-Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest) đã đóng gói sẵn binary `vieneu`, thư viện `ONNX Runtime` CPU và danh mục **25 giọng Việt 3 miền** (`assets/voices_v3_turbo.json`) — bạn chỉ cần giải nén và gõ `download` để tải model gốc miễn phí từ HuggingFace (không cần Python, không cần `HF_TOKEN`).
+Mọi gói phát hành trên [GitHub Releases](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest) đã đóng gói sẵn binary `vieneu`, thư viện `ONNX Runtime` CPU và danh mục **33 giọng Việt 3 miền** (`assets/voices_v3_turbo.json`) — bạn chỉ cần giải nén và gõ `download` để tải model gốc miễn phí từ HuggingFace (không cần Python, không cần `HF_TOKEN`).
 
 | Nền tảng | Kiến trúc | Tệp phát hành (GitHub Releases) | Tăng tốc Candle & ONNX Runtime đóng gói sẵn |
 | :--- | :---: | :--- | :--- |
@@ -561,10 +561,10 @@ cargo build --release --bin vieneu
 
 ---
 
-## 4. Danh sách đầy đủ 25 Giọng Đọc Tiếng Việt Hỗ Trợ Sẵn
+## 4. Danh sách đầy đủ 33 Giọng Đọc Tiếng Việt Hỗ Trợ Sẵn
 
-Thư viện đóng gói sẵn **25 giọng đọc tiếng Việt** phủ đủ **3 miền (14 Bắc · 2 Trung · 9 Nam)** và cả **2 giới tính (14 Nam · 11 Nữ)** trong `assets/voices_v3_turbo.json`.
-Bạn có thể gọi giọng bằng **tên có dấu** (`"Hải Đăng"`), **slug không dấu** (`hai_dang` / `hai-dang` — rất tiện cho terminal/API), hoặc **bí danh cũ** (`"Minh Quân Pro"`).
+Thư viện đóng gói sẵn **33 giọng đọc tiếng Việt** (dùng chung cho cả `base`, `q8` GGUF và `enhanced`) phủ đủ **3 miền (21 Bắc · 2 Trung · 10 Nam)** và cả **2 giới tính (18 Nam · 15 Nữ)** trong `assets/voices_v3_turbo.json`.
+Bạn có thể gọi giọng bằng **tên có dấu** (`"Hải Đăng"`, `"Bảo Trang"`), **slug không dấu** (`hai_dang` / `bao_trang` — rất tiện cho terminal/API), hoặc **bí danh** (`"Minh Quân Pro"`, `baotrang`, `giahuy`...).
 
 | # | Tên giọng | Slug không dấu | Giới tính | Vùng miền | Phong cách | Bí danh (Aliases) |
 | :-: | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -579,24 +579,32 @@ Bạn có thể gọi giọng bằng **tên có dấu** (`"Hải Đăng"`), **sl
 | 9 | ⭐ **Quang Sơn** | `quang_son` | Nam | Trung | Tự nhiên | — |
 | 10 | ⭐ **Ngọc Trân** | `ngoc_tran` | Nữ | Trung | Tự nhiên | — |
 | 11 | **Adam** | `adam` | Nam | Nam | Tự nhiên | — |
-| 12 | **Kim Thanh** | `kim_thanh` | Nữ | Nam | Đọc truyện | — |
-| 13 | **Minh Triết** | `minh_triet` | Nam | Nam | Tin tức | — |
-| 14 | **Minh Đức** | `minh_duc` | Nam | Bắc | Tin tức | — |
-| 15 | **Mỹ Duyên** | `my_duyen` | Nữ | Nam | Đọc truyện | — |
-| 16 | **Ngọc Linh** | `ngoc_linh` | Nữ | Bắc | Kể chuyện | — |
-| 17 | **Phạm Tuyên** | `pham_tuyen` | Nam | Bắc | Tự nhiên | — |
-| 18 | **Quốc Tuấn** | `quoc_tuan` | Nam | Bắc | Tự nhiên | `Mạnh Dũng` |
-| 19 | **Quỳnh Anh** | `quynh_anh` | Nữ | Bắc | Đọc truyện | — |
-| 20 | **Thanh Bình** | `thanh_binh` | Nam | Bắc | Kể chuyện | — |
-| 21 | **Thái Sơn** | `thai_son` | Nam | Nam | Kể chuyện | — |
-| 22 | **Thục Đoan** | `thuc_doan` | Nữ | Nam | Kể chuyện | — |
-| 23 | **Xuân Vĩnh** | `xuan_vinh` | Nam | Bắc | Tự nhiên | — |
-| 24 | **Đoan Trang** | `doan_trang` | Nữ | Bắc | Tự nhiên | — |
-| 25 | **Đức Trí** | `duc_tri` | Nam | Nam | Đọc truyện | — |
+| 12 | **Bảo Trang** *(Mới)* | `bao_trang` | Nữ | Bắc | Tự nhiên | `baotrang` |
+| 13 | **Gia Huy** *(Mới)* | `gia_huy` | Nam | Nam | Kể chuyện | `giahuy` |
+| 14 | **Hà My** *(Mới)* | `ha_my` | Nữ | Bắc | Tự nhiên | `hamy` |
+| 15 | **Hữu Đức** *(Mới)* | `huu_duc` | Nam | Bắc | Tin tức | `huuduc` |
+| 16 | **Kim Oanh** *(Mới)* | `kim_oanh` | Nữ | Nam | Đọc truyện | `kimoanh` |
+| 17 | **Kim Thanh** | `kim_thanh` | Nữ | Nam | Đọc truyện | — |
+| 18 | **Mai Chi** *(Mới)* | `mai_chi` | Nữ | Bắc | Tự nhiên | `maichi` |
+| 19 | **Minh Triết** | `minh_triet` | Nam | Nam | Tin tức | — |
+| 20 | **Minh Đức** | `minh_duc` | Nam | Bắc | Tin tức | — |
+| 21 | **Mỹ Duyên** | `my_duyen` | Nữ | Nam | Đọc truyện | — |
+| 22 | **Ngọc Linh** | `ngoc_linh` | Nữ | Bắc | Kể chuyện | — |
+| 23 | **Phạm Tuyên** | `pham_tuyen` | Nam | Bắc | Tự nhiên | — |
+| 24 | **Quang Minh** *(Mới)* | `quang_minh` | Nam | Bắc | Tin tức | `quangminh` |
+| 25 | **Quốc Tuấn** | `quoc_tuan` | Nam | Bắc | Tự nhiên | `Mạnh Dũng` |
+| 26 | **Quỳnh Anh** | `quynh_anh` | Nữ | Bắc | Đọc truyện | — |
+| 27 | **Thanh Bình** | `thanh_binh` | Nam | Bắc | Kể chuyện | — |
+| 28 | **Thái Sơn** | `thai_son` | Nam | Nam | Kể chuyện | — |
+| 29 | **Thục Đoan** | `thuc_doan` | Nữ | Nam | Kể chuyện | — |
+| 30 | **Tiến Đạt** *(Mới)* | `tien_dat` | Nam | Bắc | Tự nhiên | `tiendat` |
+| 31 | **Xuân Vĩnh** | `xuan_vinh` | Nam | Bắc | Tự nhiên | — |
+| 32 | **Đoan Trang** | `doan_trang` | Nữ | Bắc | Tự nhiên | — |
+| 33 | **Đức Trí** | `duc_tri` | Nam | Nam | Đọc truyện | — |
 
 > *Mẹo tra cứu nhanh ngay trên terminal:*
 > ```bash
-> ./vieneu voices                        # Liệt kê đủ 25 giọng + các giọng clone đã lưu
+> ./vieneu voices                        # Liệt kê đủ 33 giọng + các giọng clone đã lưu
 > ./vieneu voices --region Nam           # Lọc giọng miền Nam (Bắc | Trung | Nam)
 > ./vieneu voices --gender nu --region Bac
 > ./vieneu voices --style tin_tuc        # Lọc theo phong cách (tu_nhien | tin_tuc | doc_truyen)
@@ -675,7 +683,7 @@ Tệp giọng mẫu (.wav / .mp3 / .m4a / .ogg / .flac)
 ./vieneu speak --voice-file ./my_profile.json -t "Đọc từ tệp hồ sơ rời." -o out2.wav
 
 # 5. Quản lý giọng nhân bản đã lưu:
-./vieneu voices                     # Hiển thị cả 25 giọng dựng sẵn + danh sách voices/*.json
+./vieneu voices                     # Hiển thị cả 33 giọng dựng sẵn + danh sách voices/*.json
 ./vieneu voices --delete giong_toi  # Xoá hồ sơ giọng nhân bản
 ```
 
@@ -782,7 +790,7 @@ Mặc định, cả `vieneu serve` và `vieneu worker` sẽ **tự động giả
 | `GET /health` | Trạng thái server, model, backend (`CUDA`/`CPU`), `model_loaded` (`true`/`false`), `idle_timeout_secs`, `sample_rate` (`48000`), số giọng preset & custom |
 | `GET /v1/models` | Danh sách model chuẩn OpenAI (`pnnbao-ump/VieNeu-TTS-v3-Turbo`, `blaze-voice-ai/vienue-v3-turbo-enhanced`, `tts-1`, `tts-1-hd`) |
 | `POST /v1/models/unload` | Giải phóng thủ công model khỏi RAM/VRAM ngay lập tức (tự nạp lại ở request tổng hợp tiếp theo) |
-| `GET /v1/voices` | Danh sách chi tiết 25 giọng dựng sẵn (`id`, `name`, `region`, `gender`, `style`, `featured`, `aliases`), bí danh OpenAI & giọng clone đã lưu |
+| `GET /v1/voices` | Danh sách chi tiết 33 giọng dựng sẵn (`id`, `name`, `region`, `gender`, `style`, `featured`, `aliases`), bí danh OpenAI & giọng clone đã lưu |
 | `GET /v1/voices/{id}` | Tra cứu chi tiết 1 giọng theo tên, slug (`hai_dang`), bí danh hoặc ID giọng clone |
 | `POST /v1/voices/clone` | Đăng ký tệp giọng mẫu (`multipart/form-data` hoặc JSON `audio_base64`) → lưu vào `voices/<id>.json` |
 | `DELETE /v1/voices/{id}` | Xoá hồ sơ giọng clone đã lưu |
@@ -828,7 +836,7 @@ VieNeu-TTS-Rust/
 │   ├── release.yml                # Tự đóng gói 5 bản phát hành (Win / Linux x86_64 & ARM64 / macOS ARM64 & Intel) khi gắn tag v*
 │   └── docker.yml                 # Tự build & đẩy Docker image đa kiến trúc (CPU amd64/arm64 & CUDA 12) lên GHCR
 ├── assets/
-│   └── voices_v3_turbo.json       # 25 giọng đọc tiếng Việt 3 miền dựng sẵn (Apache-2.0)
+│   └── voices_v3_turbo.json       # 33 giọng đọc tiếng Việt 3 miền dựng sẵn (Apache-2.0)
 ├── crates/
 │   ├── sea-g2p/                   # Chuẩn hoá văn bản & G2P tiếng Việt thuần Rust
 │   ├── vieneu-tts/                # Thư viện suy luận, Voice Cloning & trình tải HuggingFace/ORT

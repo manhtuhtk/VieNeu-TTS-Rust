@@ -393,7 +393,29 @@ pub fn load_preset_voice_infos_from_file(path: &Path) -> Result<Vec<PresetVoiceI
 pub fn load_preset_voice_catalog(home: &Path) -> Result<Vec<PresetVoiceInfo>, String> {
     let path = resolve_preset_voices_json(home)
         .ok_or_else(|| "Không tìm thấy tệp voices_v3_turbo.json.".to_string())?;
-    load_preset_voice_infos_from_file(&path)
+    let mut infos = load_preset_voice_infos_from_file(&path)?;
+    let models_voices = home.join("models").join("voices_v3_turbo.json");
+    if models_voices.is_file() && models_voices != path {
+        if let Ok(extra_infos) = load_preset_voice_infos_from_file(&models_voices) {
+            let mut seen_ids: std::collections::HashSet<String> =
+                infos.iter().map(|v| v.id.clone()).collect();
+            let mut added = false;
+            for item in extra_infos {
+                if seen_ids.insert(item.id.clone()) {
+                    infos.push(item);
+                    added = true;
+                }
+            }
+            if added {
+                infos.sort_by(|a, b| {
+                    let ra = a.featured.unwrap_or(u32::MAX);
+                    let rb = b.featured.unwrap_or(u32::MAX);
+                    ra.cmp(&rb).then_with(|| a.name.cmp(&b.name))
+                });
+            }
+        }
+    }
+    Ok(infos)
 }
 
 pub fn load_preset_voice_catalog_for_variant(
@@ -439,8 +461,8 @@ fn candidate_preset_voices_files(home: &Path) -> Vec<PathBuf> {
             out.push(PathBuf::from(trimmed));
         }
     }
-    out.push(home.join("models").join("voices_v3_turbo.json"));
     out.push(home.join("assets").join("voices_v3_turbo.json"));
+    out.push(home.join("models").join("voices_v3_turbo.json"));
     out.push(home.join("voices_v3_turbo.json"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -2985,13 +3007,23 @@ impl VieNeuEngine {
             });
         }
 
-        // Load Turbo 25 preset voices
+        // Load Turbo 33 preset voices
         let voices_path = resolve_preset_voices_json(root)
             .ok_or_else(|| "Thiếu tệp voices_v3_turbo.json trong models/ hoặc assets/.".to_string())?;
         let mut presets = HashMap::new();
         let mut preset_infos = HashMap::new();
         let mut aliases = HashMap::new();
         let mut default_voice = None;
+        let models_voices = root.join("models").join("voices_v3_turbo.json");
+        if models_voices.is_file() && models_voices != voices_path {
+            let _ = Self::load_voices_file(
+                &models_voices,
+                &mut presets,
+                &mut preset_infos,
+                &mut aliases,
+                &mut default_voice,
+            );
+        }
         Self::load_voices_file(
             &voices_path,
             &mut presets,
@@ -3008,7 +3040,7 @@ impl VieNeuEngine {
             checkpoint_path.to_path_buf()
         };
         let repo_voices = ckpt_dir_for_extras.join("voices_v3_turbo.json");
-        if repo_voices.is_file() {
+        if repo_voices.is_file() && repo_voices != voices_path && repo_voices != models_voices {
             let _ = Self::load_voices_file(
                 &repo_voices,
                 &mut presets,
@@ -5757,7 +5789,7 @@ const SEA_G2P_URLS: &[&str] = &[
 ];
 
 const VOICES_JSON_FALLBACK_URL: &str =
-    "https://raw.githubusercontent.com/pnnbao97/VieNeu-TTS/main/src/vieneu/assets/voices_v3_turbo.json";
+    "https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/assets/voices_v3_turbo.json";
 
 pub const ORT_RELEASE_VERSION: &str = "1.31.1";
 pub const ORT_MACOS_X86_64_VERSION: &str = "1.23.2";
@@ -6666,17 +6698,29 @@ pub async fn download_models_with_options(
     // 2. Ensure `models/voices_v3_turbo.json` and/or `models/voices_v3_nano.json`
     if need_turbo_voices {
         let voices_dest = models_root.join("voices_v3_turbo.json");
-        if !voices_dest.is_file() {
-            let bundled = home.join("assets").join("voices_v3_turbo.json");
-            if bundled.is_file() {
-                std::fs::copy(&bundled, &voices_dest)
-                    .map_err(|e| format!("Không sao chép được assets/voices_v3_turbo.json: {e}"))?;
+        let bundled = home.join("assets").join("voices_v3_turbo.json");
+        if bundled.is_file() {
+            let should_copy = if !voices_dest.is_file() {
+                true
             } else {
-                eprintln!("[download] voices_v3_turbo.json");
-                let _ =
-                    download_url_streaming(&client, VOICES_JSON_FALLBACK_URL, &voices_dest, None)
-                        .await?;
+                let cur_n = load_preset_voice_infos_from_file(&voices_dest)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let bundled_n = load_preset_voice_infos_from_file(&bundled)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                bundled_n > cur_n
+            };
+            if should_copy {
+                std::fs::copy(&bundled, &voices_dest).map_err(|e| {
+                    format!("Không sao chép được assets/voices_v3_turbo.json: {e}")
+                })?;
             }
+        } else if !voices_dest.is_file() {
+            eprintln!("[download] voices_v3_turbo.json");
+            let _ =
+                download_url_streaming(&client, VOICES_JSON_FALLBACK_URL, &voices_dest, None)
+                    .await?;
         }
     }
     if opts.include_nano {
@@ -6826,16 +6870,109 @@ mod tests {
         assert_eq!(vietnamese_to_slug("Mỹ Duyên"), "my_duyen");
 
         let home = workspace_home();
-        let catalog = load_preset_voice_catalog(&home).expect("load bundled 25 voices");
-        assert_eq!(catalog.len(), 25, "expected 25 built-in voices");
+        let catalog = load_preset_voice_catalog(&home).expect("load bundled 33 voices");
+        assert_eq!(catalog.len(), 33, "expected 33 built-in voices");
         let mut slugs = std::collections::HashSet::new();
         for info in &catalog {
             assert!(slugs.insert(info.id.clone()), "duplicate voice slug: {}", info.id);
             assert!(!info.region.is_empty(), "missing region on {}", info.name);
             assert!(!info.gender.is_empty(), "missing gender on {}", info.name);
+            assert!(!info.style.is_empty(), "missing style on {}", info.name);
+            assert!(info.code_frames > 0, "missing RVQ code frames on {}", info.name);
         }
         assert!(catalog[0].featured == Some(1));
         assert!(catalog.iter().any(|v| v.name == "Hải Đăng" && v.is_default));
+
+        let expected_new = [
+            ("Bảo Trang", "bao_trang", "baotrang"),
+            ("Gia Huy", "gia_huy", "giahuy"),
+            ("Hà My", "ha_my", "hamy"),
+            ("Hữu Đức", "huu_duc", "huuduc"),
+            ("Kim Oanh", "kim_oanh", "kimoanh"),
+            ("Mai Chi", "mai_chi", "maichi"),
+            ("Quang Minh", "quang_minh", "quangminh"),
+            ("Tiến Đạt", "tien_dat", "tiendat"),
+        ];
+        for (name, slug, alias) in expected_new {
+            let found = catalog
+                .iter()
+                .find(|v| v.name == name)
+                .unwrap_or_else(|| panic!("missing new built-in voice: {name}"));
+            assert_eq!(found.id, slug, "unexpected slug for {name}");
+            assert!(
+                found.aliases.iter().any(|a| a == alias),
+                "missing alias `{alias}` on {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bundled_assets_voices_not_shadowed_by_stale_models_voices() {
+        let ws = workspace_home();
+        let bundled_src = ws.join("assets").join("voices_v3_turbo.json");
+        let temp_home = std::env::temp_dir().join(format!(
+            "vieneu_voices_merge_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_home);
+        std::fs::create_dir_all(temp_home.join("assets")).expect("create temp assets");
+        std::fs::create_dir_all(temp_home.join("models")).expect("create temp models");
+        std::fs::copy(
+            &bundled_src,
+            temp_home.join("assets").join("voices_v3_turbo.json"),
+        )
+        .expect("copy bundled 33 voices");
+
+        // Write a stale models/voices_v3_turbo.json with only 2 old voices + 1 extra custom voice
+        let zero_emb = vec![0.0f32; 192];
+        let zero_codes = vec![vec![0i64; 16]];
+        let stale_json = serde_json::json!({
+            "meta": {"count": 3},
+            "default_voice": "Hải Đăng",
+            "presets": {
+                "Hải Đăng": {
+                    "description": "Old stale metadata",
+                    "gender": "male",
+                    "region": "Bắc",
+                    "style": "tu_nhien",
+                    "speaker_emb": zero_emb,
+                    "codes": zero_codes
+                },
+                "Trúc Ly": {
+                    "description": "Old stale metadata",
+                    "gender": "female",
+                    "region": "Bắc",
+                    "style": "tu_nhien",
+                    "speaker_emb": zero_emb,
+                    "codes": zero_codes
+                },
+                "Giọng Tùy Chỉnh": {
+                    "description": "Nam · Trung · Phong cách tự nhiên",
+                    "gender": "male",
+                    "region": "Trung",
+                    "style": "tu_nhien",
+                    "speaker_emb": zero_emb,
+                    "codes": zero_codes
+                }
+            }
+        });
+        std::fs::write(
+            temp_home.join("models").join("voices_v3_turbo.json"),
+            serde_json::to_string(&stale_json).unwrap(),
+        )
+        .expect("write stale models voices");
+
+        let catalog = load_preset_voice_catalog(&temp_home).expect("load merged catalog");
+        let _ = std::fs::remove_dir_all(&temp_home);
+
+        assert_eq!(catalog.len(), 34, "expected 33 bundled + 1 custom extra voice");
+        assert!(catalog.iter().any(|v| v.name == "Bảo Trang"));
+        assert!(catalog.iter().any(|v| v.name == "Giọng Tùy Chỉnh"));
+        let hai_dang = catalog.iter().find(|v| v.name == "Hải Đăng").unwrap();
+        assert_ne!(
+            hai_dang.description, "Old stale metadata",
+            "bundled assets metadata must win over stale models metadata"
+        );
     }
 
     #[test]
