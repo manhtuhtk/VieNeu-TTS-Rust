@@ -15,44 +15,70 @@ Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chu�
 
 ---
 
-## 1. So sánh hiệu năng & kiến trúc với Python `vieneu` gốc
+## 1. So sánh hiệu năng, kiến trúc & chất lượng âm thanh (`v0.2.0` Pure-Rust Candle vs ONNX vs Python gốc)
 
 ![VieNeu-TTS-Rust — So sánh thực chiến Rust vs Python gốc & 4 tính năng nổi bật](./docs/images/benchmark-4k.png)
 
-Đo thực tế trên cùng cấu hình: **Intel Core Gen 13 (6 luồng) + NVIDIA GeForce RTX 3060 12 GB**, Windows 11 x64, cùng đồ thị ONNX v3 Turbo, giọng **Hải Đăng**, tần số lấy mẫu **48 kHz mono**, câu mẫu tiếng Việt dài **~4.8 giây**:
+Đo thực tế trên cùng cấu hình: **Intel Core Gen 13 (6 luồng) + NVIDIA GeForce RTX 3060 12 GB**, Windows 11 x64 (bản `Candle CUDA BF16` đo trực tiếp bằng image phát hành `ghcr.io/vuisme/vieneu-tts-rust:0.2.0-cuda12` trên cùng GPU RTX 3060), giọng **Hải Đăng** (`v3-Turbo` **48 kHz**) / **Minh Quân** (`v3-Nano` **24 kHz**), câu mẫu tiếng Việt dài **~4.6–5.3 giây**, `seed = 42`:
 
-| Tiêu chí | **VieNeu-TTS-Rust (ONNX CUDA)** | **VieNeu-TTS-Rust (ONNX CPU)** | Python `vieneu 3.8.3` (PyTorch CUDA) | Python `vieneu 3.8.3` (ONNX CPU) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Thời gian import + nạp model (Cold Start)** | **2.43 s** (`0 ms` import) | **2.35 s** (`0 ms` import) | 7.20 s (`1.19 s` import + `6.01 s` load) | 4.66 s (`1.20 s` import + `3.46 s` load) |
-| **Độ trễ âm thanh đầu tiên — Streaming (`TTFA`)** | **154 ms** (**3.9× nhanh hơn**) | **180 ms** (**2.15× nhanh hơn**) | 607 ms | 387 ms |
-| **Tổng thời gian Streaming (~4.8s audio)** | **1.58 s** (`RTF = 0.329`) | **1.69 s** (`RTF = 0.346`) | 3.33 s (`RTF = 0.681`) | 3.24 s (`RTF = 0.687`) |
-| **Tổng hợp Batch (~4.8s audio)** | 1.40 s (`RTF = 0.292`, ONNX FP32) | **1.64 s** (`RTF = 0.336`, **1.72×**) | **0.53 s** (`RTF = 0.108`, PyTorch BF16)\* | 2.83 s (`RTF = 0.599`) |
-| **Hỗ trợ ONNX trên GPU CUDA** | **Có sẵn (`CUDAExecutionProvider`)** | Fallback tự động | Không (ép dùng PyTorch + `.safetensors`) | Chỉ CPU |
-| **RAM tiến trình (Working Set)** | **~1.04 GB** | **~1.46 GB** | ~2.4–3.2 GB (Python + PyTorch CUDA) | ~1.6–1.9 GB |
-| **Dung lượng bộ chạy (không tính model)** | **~11 MB** binary + ORT runtime | **~11 MB** binary + ~20 MB ORT CPU | ~5.5 GB (`Python` + `PyTorch CUDA` venv) | ~350–500 MB (`Python` + wheels) |
-| **Phụ thuộc Python / GIL / venv** | **Không (100% Native Binary)** | **Không (100% Native Binary)** | Có (Python 3.10–3.12 + pip/uv + GIL) | Có |
-| **HTTP API chuẩn OpenAI & Streaming** | **Tích hợp sẵn (`vieneu serve`)** | **Tích hợp sẵn (`vieneu serve`)** | Cần dựng thêm FastAPI/Uvicorn | Cần dựng thêm FastAPI/Uvicorn |
-| **Tải model HuggingFace không cần Python** | **Tích hợp sẵn (`vieneu download`)** | **Tích hợp sẵn (`vieneu download`)** | Cần `huggingface_hub` Python | Cần `huggingface_hub` Python |
+### Bảng 1A — Đối chiếu trên GPU (`NVIDIA RTX 3060 12 GB`, `v3-Turbo` 48 kHz)
 
-> **\*Ghi chú khách quan:** Ở chế độ tổng hợp Batch không stream trên GPU, bản Python PyTorch tận dụng nhân Tensor Cores `BF16` nên đạt `0.53 s` (`RTF 0.108`) so với `1.40 s` (`RTF 0.292`) của đồ thị ONNX `FP32` hiện tại (cả 2 checkpoint `base` và `enhanced` dùng chung kiến trúc đồ thị ONNX nên tốc độ suy luận tương đương nhau). Đổi lại, **VieNeu-TTS-Rust** vượt trội mạnh ở **khởi động lạnh nhanh hơn 3.0×**, **Streaming TTFA nhanh hơn 3.9× (`154 ms` vs `607 ms`, qua HTTP thực đo `166 ms`)**, **Streaming RTF nhanh hơn 2.1×**, **ONNX CPU nhanh hơn 1.72×–2.15×**, gọn nhẹ trong 1 binary ~11 MB và không cần cài đặt môi trường Python/PyTorch ~5.5 GB.
+| Tiêu chí | **VieNeu-Rust `v0.2.0` (`Candle CUDA BF16`)** | **VieNeu-Rust (`ONNX CUDA`)** | Python `vieneu 3.8.3` (`PyTorch CUDA BF16`) |
+| :--- | :---: | :---: | :---: |
+| **Thời gian import + nạp model (Cold Start)** | **`0.42 s`** (`0 ms` import — **17× nhanh hơn**) | `2.43 s` (`0 ms` import) | `7.20 s` (`1.19 s` import + `6.01 s` load) |
+| **Độ trễ âm thanh đầu tiên — Streaming (`TTFA`)** | **`234 ms`** (**2.6× nhanh hơn** Python) | **`154 ms`** (**3.9× nhanh hơn**) | `607 ms` |
+| **Tổng thời gian Streaming & `RTF`** | **`1.63 s` (`RTF = 0.351`, 1.94×)** | **`1.58 s` (`RTF = 0.329`, 2.07×)** | `3.33 s` (`RTF = 0.681`) |
+| **Tổng hợp Batch & `RTF`** | **`1.56 s` (`RTF = 0.337`)** | `1.40 s` (`RTF = 0.292`) | **`0.53 s` (`RTF = 0.108`)**\* |
+| **Độ chính xác trọng số & Codec (48 kHz)** | **Backbone `BF16` + Acoustic `BF16` + MOSS** *(chuẩn PyTorch, 0 suy hao `INT8`)* | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | Backbone `BF16` + Acoustic `BF16` + MOSS PyTorch |
+| **RAM tiến trình (Working Set / RSS)** | **`~0.99 GB`** | `~1.04 GB` | `~2.4–3.2 GB` (`Python` + `PyTorch CUDA`) |
+| **Dung lượng bộ chạy & Phụ thuộc Runtime** | **1 binary thuần Rust (`0 cần ORT / Python`)** *(sẵn trong `:cuda12`)* | Binary + ORT CUDA (`~195 MB`) | `~5.5 GB` (`Python` + `PyTorch CUDA` venv) |
+| **HTTP API chuẩn OpenAI & Tự giải phóng RAM (`20s`)** | **Tích hợp sẵn (`vieneu serve`)** | **Tích hợp sẵn (`vieneu serve`)** | Cần dựng thêm FastAPI / Uvicorn |
 
-### 🎧 Nghe đối chiếu trực tiếp 4 mẫu âm thanh thực tế (48 kHz WAV — giọng Hải Đăng)
+### Bảng 1B — Đối chiếu trên CPU (`Intel Core Gen 13`, không cần GPU)
 
-Cả 4 mẫu dưới đây đều được tổng hợp trên cùng máy (**RTX 3060 12 GB + Intel Core Gen 13**), cùng checkpoint mặc định [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo), cùng giọng **Hải Đăng**, `seed = 42`, `temperature = 0.8, top_k = 25, top_p = 0.95, repetition_penalty = 1.2`, cho cùng một câu tiếng Việt:
+| Tiêu chí | **VieNeu-Rust `v0.2.0` (`Candle Q8_0 GGUF`)** | **VieNeu-Rust `v0.2.0` (`Candle Base FP32`)** | **VieNeu-Rust `v0.2.0` (`v3-Nano 24 kHz`)** | **VieNeu-Rust (`ONNX CPU`)** | Python `vieneu 3.8.3` (`ONNX CPU`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Thời gian nạp model (Cold Start)** | **`0.21 s`** (**22× nhanh hơn**) | **`0.69 s`** (**6.7× nhanh hơn**) | **`0.68 s`** (**6.8× nhanh hơn**) | `2.35 s` (`0 ms` import) | `4.66 s` (`1.20 s` import + `3.46 s` load) |
+| **Độ trễ âm đầu — Streaming (`TTFA`)** | **`264 ms`** (**1.47× nhanh hơn**) | `388 ms` | `580 ms` *(theo câu)* | **`180 ms`** (**2.15× nhanh hơn**) | `387 ms` |
+| **Tổng hợp Streaming & `RTF`** | **`1.55 s` (`RTF = 0.334`, 2.06×)** | `3.08 s` (`RTF = 0.663`) | **`0.58 s` (`RTF = 0.110`, 6.2×)** | `1.69 s` (`RTF = 0.346`, 1.98×) | `3.24 s` (`RTF = 0.687`) |
+| **Tổng hợp Batch & `RTF`** | **`1.57 s` (`RTF = 0.338`, 1.77×)** | `2.95 s` (`RTF = 0.636`) | **`0.58 s` (`RTF = 0.109`, 5.5×)** | `1.64 s` (`RTF = 0.336`, 1.78×) | `2.83 s` (`RTF = 0.599`) |
+| **Tần số & Trọng số** | **48 kHz** · `Q8_0` + MOSS `F16` *(1 file `179 MB`)* | **48 kHz** · `FP32` gốc *(0 suy hao `INT8`)* | **24 kHz** · Flow-Matching `48M` | **48 kHz** · `FP32` + Acoustic `INT8` | **48 kHz** · `FP32` + Acoustic `INT8` |
+| **RAM tiến trình (Peak Working Set)** | **`~625 MB`** (**2.8× nhẹ hơn**) | `~1.25 GB` | **`~357 MB`** (**5× nhẹ hơn**, chạy tốt VPS 1 GB) | `~1.46 GB` | `~1.6–1.9 GB` |
+| **Phụ thuộc `ONNX Runtime` / Python** | **Không (`0 ORT · 0 Python`)** | **Không (`0 ORT · 0 Python`)** | Chỉ ORT CPU (`0 Python`) | Chỉ ORT CPU (`0 Python`) | Python + wheels (`~350–500 MB`) |
+
+> **\*Ghi chú khách quan:**
+> - **Pure-Rust `Candle` (`v0.2.0`) khắc phục triệt để 2 điểm yếu của `v0.1.x`:** (1) Trên GPU (`:cuda12` / `--features cuda`), **Candle CUDA `BF16`** nạp model trong **`0.42 s`** (nhanh hơn Python **17×**), chạy nguyên bản cả Semantic Backbone lẫn Acoustic Decoder ở **`BF16` không lượng tử hoá `INT8`** (độ chính xác ngang PyTorch `BF16`, streaming nhanh hơn **1.94×–2.6×**, tốn chỉ `~0.99 GB` RAM); bản `Q8_0 GGUF` trên CUDA cũng chạy mượt (`load = 0.36 s`, `TTFA = 246 ms`, `RTF = 0.379`). (2) Trên CPU không GPU, **`Candle Q8_0 GGUF`** gói gọn cả model + MOSS codec trong **1 file duy nhất `179 MB`**, **không cần tải `onnxruntime`**, khởi động trong **`0.21 s`**, tốn chỉ **`~625 MB` RAM** nhưng đạt **`RTF = 0.334–0.338`** (nhanh ngang ONNX CPU và gấp **~2×** Python ONNX CPU).
+> - Trên VPS giá rẻ `1–2 vCPU` / `1 GB RAM`, **`VieNeu-TTS-v3-Nano` (`24 kHz`)** đạt **`RTF = 0.109`** (**nhanh gấp 9.2× thời gian thực trên CPU**) và chỉ dùng **`~357 MB` RAM**.
+> - Ở chế độ Batch không stream trên GPU, Python PyTorch tận dụng kernel hợp nhất `BF16` nên đạt `0.53 s` (`RTF = 0.108`), đổi lại nặng ~`5.5 GB` môi trường, khởi động lạnh `7.20 s` và Streaming TTFA chậm hơn **2.6×–3.9×**.
+
+### 🎧 Nghe đối chiếu trực tiếp 9 mẫu âm thanh ở mọi loại Model & Backend (Play trực tiếp trên Web)
+
+[![Mở Studio Nghe So Sánh Trực Tiếp 9 Mẫu Audio — Không cần tải về](https://img.shields.io/badge/%E2%96%B6%EF%B8%8F_M%E1%BB%9E_STUDIO_NGHE_SO_S%C3%81NH_9_M%E1%BA%AAU_AUDIO-Play_tr%E1%BB%B1c_ti%E1%BA%BFp_tr%C3%AAn_Web-f97316?style=for-the-badge)](https://vuisme.github.io/VieNeu-TTS-Rust/)
+
+> **Mẹo nghe nhanh:** GitHub tự động gỡ thẻ `<audio>` bên trong `README.md` và ép tải file khi bấm link `raw`, vì vậy toàn bộ **9 mẫu đối chiếu** đã được phát hành qua **GitHub Pages (`Content-Type: audio/wav`, không ép tải về)**. Bấm **[▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/)** để mở trình phát A/B ngay trên trình duyệt (tự dừng mẫu cũ khi chuyển mẫu mới) hoặc bấm **[🔊 WAV]** để nghe thẳng trên tab trình duyệt.
+
+Cả **9 mẫu** dưới đây đều được tổng hợp trên cùng máy (**RTX 3060 12 GB + Intel Core Gen 13**), cùng giọng **Hải Đăng** (`v3-Turbo` 48 kHz) / **Minh Quân** (`v3-Nano` 24 kHz — cùng giọng nam miền Bắc mặc định), `seed = 42`, `temperature = 0.8, top_k = 25, top_p = 0.95, repetition_penalty = 1.2`, cho cùng một câu tiếng Việt:
 > *"Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy."*
 
-| # | Chế độ chạy | Nghe / Tải mẫu (48 kHz WAV) | Độ chính xác trọng số | Thời lượng | Độ giống giọng gốc (`SECS`) |
+| # | Loại Model & Backend | Play trực tiếp (Không cần tải về) | Độ chính xác & Tần số | Thời lượng | Độ giống giọng (`SECS`) |
 | :-: | :--- | :--- | :--- | :---: | :---: |
-| 1 | **VieNeu-TTS-Rust (ONNX CUDA)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/1_rust_onnx_cuda.wav) (`examples/compare/1_rust_onnx_cuda.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.24 s` (`585 KB`) | **`0.884`** |
-| 2 | **VieNeu-TTS-Rust (ONNX CPU)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/2_rust_onnx_cpu.wav) (`examples/compare/2_rust_onnx_cpu.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `5.68 s` (`533 KB`) | `0.832` |
-| 3 | **Python `vieneu` (PyTorch CUDA)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/3_python_pytorch_cuda.wav) (`examples/compare/3_python_pytorch_cuda.wav`) | Backbone `BF16` + Acoustic `BF16` + MOSS PyTorch | `6.24 s` (`585 KB`) | `0.843` |
-| 4 | **Python `vieneu` (ONNX CPU)** | [🔊 Tải / Nghe WAV](https://github.com/vuisme/VieNeu-TTS-Rust/raw/main/examples/compare/4_python_onnx_cpu.wav) (`examples/compare/4_python_onnx_cpu.wav`) | Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.72 s` (`630 KB`) | `0.860` |
+| 1 | **VieNeu-Rust `v0.2.0` — `Candle CUDA BF16`** *(Base)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-cuda) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/01_candle_cuda_bf16.wav) | **48 kHz** · Backbone `BF16` + Acoustic `BF16` + MOSS *(0 ORT)* | `6.64 s` (`623 KB`) | **`0.853`** |
+| 2 | **VieNeu-Rust `v0.2.0` — `Candle CPU FP32`** *(Base)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-cpu) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/02_candle_cpu_base.wav) | **48 kHz** · Backbone `FP32` + Acoustic `FP32` + MOSS *(0 ORT)* | `6.56 s` (`615 KB`) | **`0.874`** |
+| 3 | **VieNeu-Rust `v0.2.0` — `Candle CPU Q8_0 GGUF`** *(179 MB)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-q8) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/03_candle_cpu_q8_gguf.wav) | **48 kHz** · 1 file `.gguf` `Q8_0` + MOSS `F16` *(0 ORT)* | `6.48 s` (`608 KB`) | **`0.849`** |
+| 4 | **VieNeu-Rust `v0.2.0` — `v3-Turbo Enhanced`** *(Gated)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#enhanced) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/04_enhanced_48k.wav) | **48 kHz** · Checkpoint nâng cao `enhanced` | `6.40 s` (`600 KB`) | **`0.874`** |
+| 5 | **VieNeu-Rust `v0.2.0` — `VieNeu-TTS-v3-Nano`** *(VPS nhẹ)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#nano-24k) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/05_v3_nano_24k_cpu.wav) | **24 kHz** · Flow-Matching `48M` (giọng `Minh Quân`) | `6.91 s` (`324 KB`) | `0.676`\* |
+| 6 | **VieNeu-Rust — `ONNX CUDA`** *(Dynamic ORT)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#onnx-cuda) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/06_rust_onnx_cuda.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.24 s` (`585 KB`) | **`0.884`** |
+| 7 | **VieNeu-Rust — `ONNX CPU`** *(Dynamic ORT)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#onnx-cpu) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/07_rust_onnx_cpu.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `5.68 s` (`533 KB`) | `0.832` |
+| 8 | **Python `vieneu 3.8.3` — `PyTorch CUDA BF16`** *(Gốc)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#python-pytorch) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/08_python_pytorch_cuda.wav) | **48 kHz** · Backbone `BF16` + Acoustic `BF16` + MOSS PyTorch | `6.24 s` (`585 KB`) | `0.843` |
+| 9 | **Python `vieneu 3.8.3` — `ONNX CPU`** *(Gốc)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#python-onnx) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/09_python_onnx_cpu.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.72 s` (`630 KB`) | `0.860` |
 
-> **Phân tích đối chiếu kỹ thuật từng tầng giữa PyTorch CUDA (`BF16`) và ONNX (`CUDA` / `CPU`):**
-> - **MOSS Audio Codec 48 kHz (PyTorch CUDA vs ONNX):** Với cùng chuỗi mã RVQ 16 tầng, waveform giải mã trùng khớp **`r = 1.000000` (`SNR = 74.11 dB`)** — hoàn toàn tương đương ở mức nghe thực tế.
-> - **Semantic Backbone 12 lớp Qwen3 (PyTorch `BF16` vs ONNX `FP32` 415 MB):** Độ tương đồng vector ẩn cuối đạt **`cosine = 0.999985`**.
-> - **Acoustic Decoder 16 tầng RVQ (`vieneu_acoustic_cached.onnx`):** Trong gói `onnx_update/` thượng nguồn, 5 ma trận chiếu của Acoustic Decoder được lượng tử hoá động sang `INT8` (`DynamicQuantizeLinear` + `MatMulInteger`), cho độ tương đồng logit `0.997–0.9998` (trùng Top-1 **15/16 codebook** so với PyTorch `BF16`). Chênh lệch nhỏ ở tầng RVQ cao kết hợp với lấy mẫu ngẫu nhiên (`temperature = 0.8`) có thể tạo khác biệt nhẹ về sắc thái/độ mượt giữa từng lần sinh; chất lượng giữa **ONNX CUDA** và **ONNX CPU** tương đương nhau.
-> - *Lưu ý tránh giảm chất lượng:* Không nên dùng thư mục `onnx_int8` (lượng tử hoá cả Backbone) trên CPU thiếu tập lệnh `VNNI` (dễ bão hoà `MatMulInteger` gây méo tiếng); với Voice Cloning từ đoạn mẫu thu âm sẵn sạch, nên thử thêm `--no-denoise` để giữ nguyên 100% âm sắc gốc.
+*\*Lưu ý cho mẫu #5 (`v3-Nano`): `VieNeu-TTS-v3-Nano` xuất âm thanh gốc `24 kHz` dùng bộ giọng preset riêng (`Minh Quân` trong `voices_v3_nano.json`), nên chỉ số `SECS = 0.676` khi so chéo với vector `Hải Đăng` `48 kHz` của `v3-Turbo` chỉ mang tính tham khảo.*
+
+> **Kiểm chứng độ khớp số học từng tầng — Pure-Rust `Candle` (`v0.2.0`) vs `PyTorch` / `ONNX`:**
+> - **MOSS Audio Codec 48 kHz thuần Rust (`Candle`) vs `ONNX` / `PyTorch`:** Giải mã `.safetensors` đạt tương quan **`r = 1.000000`** (`GGUF F16` đạt **`r = 0.999999`**), sai số giữa `decode_full` và streaming `decode_step` chỉ **`1.79×10⁻⁶`**, mã hoá RVQ 16 tầng (`encode_wav_48k`) khớp tuyệt đối **`100.00%` (`320/320`)**.
+> - **Semantic Backbone 12 lớp Qwen3 (`Candle` vs `ONNX` / `PyTorch`):** Hidden state cuối của `Candle` (`.safetensors`) khớp **`cosine = 1.000000`**; bản nén 1 file **`GGUF Q8_0`** vẫn đạt **`cosine = 0.999826`**.
+> - **Acoustic Decoder 16 tầng RVQ (Vì sao `v0.2.0 Candle` vượt trội bản `onnx_update` cũ):** Ở gói `onnx_update/` thượng nguồn (`vieneu_acoustic_cached.onnx`), 5 ma trận chiếu của Acoustic Decoder bị lượng tử hoá động sang `INT8` (`DynamicQuantizeLinear` + `MatMulInteger`), đôi khi tạo khác biệt nhẹ về sắc thái ở tầng RVQ cao so với PyTorch `BF16`. Từ `v0.2.0`, **Pure-Rust `Candle`** nạp trực tiếp `.safetensors` gốc nên chạy nguyên vẹn cả Backbone lẫn Acoustic Decoder ở **`BF16`/`FP32` chuẩn PyTorch** mà không bị suy hao `INT8`.
+> - *Lưu ý khi dùng `--backend onnx` hoặc `clone`:* Không nên dùng thư mục `onnx_int8` trên CPU thiếu tập lệnh `VNNI` (dễ bão hoà `MatMulInteger` gây méo tiếng); với Voice Cloning từ đoạn mẫu thu âm sẵn sạch, nên thử thêm `--no-denoise` để giữ nguyên 100% âm sắc gốc.
 
 ---
 
@@ -578,9 +604,11 @@ VieNeu-TTS-Rust/
 │   ├── vieneu-tts/                # Thư viện suy luận, Voice Cloning & trình tải HuggingFace/ORT
 │   └── vieneu-cli/                # Binary CLI (`vieneu`) + HTTP API Server (`vieneu serve`)
 ├── docs/
+│   ├── index.html                 # Studio Web Audio Player (GitHub Pages) phát trực tiếp 9 mẫu so sánh A/B
+│   ├── compare/                   # 9 mẫu WAV đối chiếu mọi loại Model & Backend (Candle / Enhanced / Nano / ONNX / Python)
 │   └── images/                    # Ảnh bìa Hero 4K & bảng so sánh hiệu năng 4K
 ├── examples/
-│   └── compare/                   # 4 mẫu WAV 48 kHz đối chiếu trực tiếp Rust ONNX vs Python PyTorch
+│   └── compare/                   # 4 mẫu WAV gốc (v0.1.x) giữ tương thích ngược link cũ
 ├── Dockerfile                     # Multi-stage Docker image (amd64 & arm64, hỗ trợ CPU & NVIDIA CUDA 12/13)
 ├── docker-compose.yml             # Khởi chạy nhanh 1 lệnh cho CPU & GPU NVIDIA (--profile gpu)
 ├── Cargo.toml

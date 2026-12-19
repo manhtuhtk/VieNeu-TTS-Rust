@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VieNeu-TTS-Rust v0.2.0 — Studio Nghe So Sánh Trực Tiếp 9 Chế Độ</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #131a2a;
+      --surface-2: #1b253b;
+      --border: #26334d;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.16);
+      --cyan: #22d3ee;
+      --green: #10b981;
+      --purple: #a78bfa;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at top right, #17203a 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 18px 64px;
+    }
+
+    header {
+      background: linear-gradient(135deg, rgba(249, 115, 22, 0.14), rgba(34, 211, 238, 0.1));
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px 26px;
+      box-shadow: var(--shadow);
+      margin-bottom: 22px;
+    }
+
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 1.35rem;
+      letter-spacing: -0.02em;
+    }
+
+    .badge-ver {
+      background: var(--accent);
+      color: #0b0f19;
+      font-size: 0.78rem;
+      font-weight: 800;
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+
+    .repo-link {
+      color: var(--cyan);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.92rem;
+      padding: 7px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      background: rgba(34, 211, 238, 0.08);
+      transition: background 0.15s ease;
+    }
+
+    .repo-link:hover {
+      background: rgba(34, 211, 238, 0.18);
+    }
+
+    .subtitle {
+      color: var(--muted);
+      margin: 6px 0 14px;
+      font-size: 0.96rem;
+    }
+
+    .quote-box {
+      background: rgba(11, 15, 25, 0.65);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 0.98rem;
+      color: #f8fafc;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .meta-chip {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+
+    .controls-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .filter-btn {
+      background: var(--surface);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .filter-btn:hover {
+      border-color: var(--cyan);
+      color: var(--text);
+    }
+
+    .filter-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0f19;
+    }
+
+    .hint-text {
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: transform 0.16s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+      scroll-margin-top: 24px;
+    }
+
+    .card:hover {
+      border-color: #3b4f78;
+      transform: translateY(-1px);
+    }
+
+    .card.playing {
+      border-color: var(--green);
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.28), var(--shadow);
+    }
+
+    .card.targeted {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.35), var(--shadow);
+    }
+
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .card-num {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .card-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      margin: 2px 0 0;
+      color: #fff;
+    }
+
+    .tag {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .tag-candle { background: rgba(249, 115, 22, 0.18); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
+    .tag-variant { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.38); }
+    .tag-onnx { background: rgba(34, 211, 238, 0.14); color: #67e8f9; border: 1px solid rgba(34, 211, 238, 0.35); }
+    .tag-python { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.38); }
+
+    .card-desc {
+      margin: 0;
+      font-size: 0.87rem;
+      color: var(--muted);
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      background: var(--surface-2);
+      border-radius: 10px;
+      padding: 9px 10px;
+      text-align: center;
+    }
+
+    .metric-label {
+      display: block;
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .metric-val {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .metric-val.good { color: #34d399; }
+
+    .player-row {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: auto;
+    }
+
+    audio {
+      width: 100%;
+      height: 40px;
+      border-radius: 8px;
+      outline: none;
+    }
+
+    .action-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .play-btn {
+      flex: 1;
+      background: linear-gradient(135deg, #f97316, #ea580c);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      cursor: pointer;
+      transition: filter 0.15s ease;
+    }
+
+    .play-btn:hover { filter: brightness(1.1); }
+    .play-btn.active { background: linear-gradient(135deg, #10b981, #059669); }
+
+    .wav-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.8rem;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .wav-link:hover {
+      color: var(--text);
+      border-color: var(--cyan);
+    }
+
+    footer {
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.85rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    footer a { color: var(--cyan); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="top-bar">
+        <div class="brand">
+          <span>🎧 VieNeu-TTS-Rust</span>
+          <span class="badge-ver">v0.2.0 Live A/B Audio</span>
+        </div>
+        <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust#readme">
+          ← Quay lại README &amp; Bảng Benchmark
+        </a>
+      </div>
+      <p class="subtitle">
+        Nghe đối chiếu trực tiếp <strong>9 biến thể Model &amp; Backend</strong> ngay trên trình duyệt (phát thẳng <code>audio/wav</code> chuẩn, không cần tải file về máy).
+        Bấm <strong>▶ Phát ngay</strong> ở bất kỳ thẻ nào — mẫu đang phát trước đó sẽ tự động dừng để so sánh A/B tức thì.
+      </p>
+      <div class="quote-box">
+        <strong>Câu mẫu chung (seed = 42):</strong>
+        “Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy.”
+      </div>
+      <div class="meta-strip">
+        <span class="meta-chip">🖥️ Intel Core Gen 13 (6 luồng) + RTX 3060 12 GB</span>
+        <span class="meta-chip">🎙️ Giọng: Hải Đăng (v3-Turbo) / Minh Quân (v3-Nano)</span>
+        <span class="meta-chip">🎛️ temp = 0.8 · top_k = 25 · top_p = 0.95 · rep = 1.2</span>
+      </div>
+    </header>
+
+    <div class="controls-bar">
+      <div class="filters" role="tablist" aria-label="Lọc theo nhóm backend">
+        <button class="filter-btn active" data-filter="all">Tất cả (9)</button>
+        <button class="filter-btn" data-filter="candle">Pure-Rust Candle (3)</button>
+        <button class="filter-btn" data-filter="variant">Enhanced &amp; v3-Nano (2)</button>
+        <button class="filter-btn" data-filter="onnx-py">ONNX &amp; Python Gốc (4)</button>
+      </div>
+      <span class="hint-text" id="statusText">Sẵn sàng — chọn 1 mẫu để phát trực tiếp</span>
+    </div>
+
+    <main class="grid" id="cardsGrid"></main>
+
+    <footer>
+      <span>*Riêng bản <strong>VieNeu-TTS-v3-Nano</strong> xuất ở tần số gốc 24 kHz với giọng preset <em>Minh Quân</em> (tương đương Hải Đăng ở v3-Turbo), nên điểm SECS đo theo vector Hải Đăng 48 kHz chỉ mang tính tham khảo.</span>
+      <span>Mã nguồn Apache-2.0 · <a href="https://github.com/vuisme/VieNeu-TTS-Rust">github.com/vuisme/VieNeu-TTS-Rust</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const TRACKS = [
+      {
+        id: "candle-cuda",
+        num: "01",
+        group: "candle",
+        tagText: "Pure-Rust Candle · GPU",
+        tagClass: "tag-candle",
+        title: "VieNeu-Rust v0.2.0 — Candle CUDA (BF16)",
+        desc: "Trọng số gốc .safetensors (Backbone BF16 + Acoustic BF16 + MOSS 48 kHz) chạy native trên RTX 3060 — 0 cần ONNX Runtime, 0 suy hao INT8.",
+        file: "./compare/01_candle_cuda_bf16.wav",
+        sr: "48 kHz · BF16",
+        dur: "6.64 s (623 KB)",
+        secs: "0.853",
+        rtf: "0.337 (Load 0.42s)"
+      },
+      {
+        id: "candle-cpu",
+        num: "02",
+        group: "candle",
+        tagText: "Pure-Rust Candle · CPU",
+        tagClass: "tag-candle",
+        title: "VieNeu-Rust v0.2.0 — Candle CPU Base (FP32)",
+        desc: "Chạy 100% thuần Rust từ .safetensors (FP32 đầy đủ cả Backbone lẫn Acoustic Decoder + MOSS 48 kHz), không cần cài ORT hay GPU.",
+        file: "./compare/02_candle_cpu_base.wav",
+        sr: "48 kHz · FP32",
+        dur: "6.56 s (615 KB)",
+        secs: "0.874",
+        rtf: "0.636 (Load 0.69s)"
+      },
+      {
+        id: "candle-q8",
+        num: "03",
+        group: "candle",
+        tagText: "Pure-Rust GGUF · 179 MB",
+        tagClass: "tag-candle",
+        title: "VieNeu-Rust v0.2.0 — Candle CPU Q8_0 GGUF",
+        desc: "1 tệp .gguf duy nhất 179 MB tích hợp sẵn cả model Q8_0 + MOSS F16 + tokenizer. Khởi động 0.21s, tốn chỉ ~625 MB RAM, 0 cần ORT.",
+        file: "./compare/03_candle_cpu_q8_gguf.wav",
+        sr: "48 kHz · Q8_0",
+        dur: "6.48 s (608 KB)",
+        secs: "0.849",
+        rtf: "0.338 (Load 0.21s)"
+      },
+      {
+        id: "enhanced",
+        num: "04",
+        group: "variant",
+        tagText: "Model Variant · Gated",
+        tagClass: "tag-variant",
+        title: "VieNeu-Rust v0.2.0 — v3-Turbo Enhanced (48 kHz)",
+        desc: "Checkpoint fine-tune nâng cao (blaze-voice-ai/vienue-v3-turbo-enhanced) cải thiện sắc thái tự nhiên và ngữ điệu câu dài.",
+        file: "./compare/04_enhanced_48k.wav",
+        sr: "48 kHz · Enhanced",
+        dur: "6.40 s (600 KB)",
+        secs: "0.874",
+        rtf: "0.365"
+      },
+      {
+        id: "nano-24k",
+        num: "05",
+        group: "variant",
+        tagText: "Siêu Nhẹ VPS · 48M",
+        tagClass: "tag-variant",
+        title: "VieNeu-Rust v0.2.0 — VieNeu-TTS-v3-Nano (24 kHz CPU)",
+        desc: "Kiến trúc Flow-Matching Euler ODE 48M tham số tối ưu cho VPS 1–2 vCPU: nhanh gấp 9× thời gian thực trên CPU, chỉ ~357 MB RAM.",
+        file: "./compare/05_v3_nano_24k_cpu.wav",
+        sr: "24 kHz · 48M ODE",
+        dur: "6.91 s (324 KB)",
+        secs: "0.676*",
+        rtf: "0.109 (Load 0.68s)"
+      },
+      {
+        id: "onnx-cuda",
+        num: "06",
+        group: "onnx-py",
+        tagText: "Rust Dynamic ORT · GPU",
+        tagClass: "tag-onnx",
+        title: "VieNeu-Rust — ONNX Runtime CUDA",
+        desc: "Đồ thị onnx_update (Backbone FP32 + Acoustic INT8 + MOSS ONNX) chạy trên CUDAExecutionProvider; TTFA siêu thấp 154 ms.",
+        file: "./compare/06_rust_onnx_cuda.wav",
+        sr: "48 kHz · ORT CUDA",
+        dur: "6.24 s (585 KB)",
+        secs: "0.884",
+        rtf: "0.292 (TTFA 154ms)"
+      },
+      {
+        id: "onnx-cpu",
+        num: "07",
+        group: "onnx-py",
+        tagText: "Rust Dynamic ORT · CPU",
+        tagClass: "tag-onnx",
+        title: "VieNeu-Rust — ONNX Runtime CPU",
+        desc: "Đồ thị onnx_update chạy đa luồng AVX2/NEON bằng ONNX Runtime động, tương thích ngược hoàn toàn qua --backend onnx.",
+        file: "./compare/07_rust_onnx_cpu.wav",
+        sr: "48 kHz · ORT CPU",
+        dur: "5.68 s (533 KB)",
+        secs: "0.832",
+        rtf: "0.336 (TTFA 180ms)"
+      },
+      {
+        id: "python-pytorch",
+        num: "08",
+        group: "onnx-py",
+        tagText: "Đối Chiếu Gốc · PyTorch",
+        tagClass: "tag-python",
+        title: "Python vieneu 3.8.3 — PyTorch CUDA (BF16)",
+        desc: "Bản tham chiếu thượng nguồn chạy Python + PyTorch CUDA BF16 (~5.5 GB venv, cold start 7.20s, ~2.4–3.2 GB RAM).",
+        file: "./compare/08_python_pytorch_cuda.wav",
+        sr: "48 kHz · PT BF16",
+        dur: "6.24 s (585 KB)",
+        secs: "0.843",
+        rtf: "0.108 (Load 7.20s)"
+      },
+      {
+        id: "python-onnx",
+        num: "09",
+        group: "onnx-py",
+        tagText: "Đối Chiếu Gốc · Python",
+        tagClass: "tag-python",
+        title: "Python vieneu 3.8.3 — ONNX CPU",
+        desc: "Bản tham chiếu thượng nguồn chạy Python + onnxruntime CPU (cold start 4.66s, RTF 0.599).",
+        file: "./compare/09_python_onnx_cpu.wav",
+        sr: "48 kHz · Py ONNX",
+        dur: "6.72 s (630 KB)",
+        secs: "0.860",
+        rtf: "0.599 (Load 4.66s)"
+      }
+    ];
+
+    const grid = document.getElementById("cardsGrid");
+    const statusText = document.getElementById("statusText");
+    const audioMap = new Map();
+    const btnMap = new Map();
+    const cardMap = new Map();
+
+    function stopOthers(activeId) {
+      for (const [id, audio] of audioMap.entries()) {
+        if (id !== activeId && !audio.paused) {
+          audio.pause();
+          audio.currentTime = 0;
+        }
+      }
+    }
+
+    function renderCards() {
+      grid.innerHTML = "";
+      for (const t of TRACKS) {
+        const card = document.createElement("article");
+        card.className = "card";
+        card.id = t.id;
+        card.dataset.group = t.group;
+        card.innerHTML = `
+          <div class="card-head">
+            <div>
+              <div class="card-num">Mẫu #${t.num} · ${t.sr}</div>
+              <h2 class="card-title">${t.title}</h2>
+            </div>
+            <span class="tag ${t.tagClass}">${t.tagText}</span>
+          </div>
+          <p class="card-desc">${t.desc}</p>
+          <div class="metrics">
+            <div><span class="metric-label">Thời lượng</span><span class="metric-val">${t.dur.split(" ")[0]} s</span></div>
+            <div><span class="metric-label">Tốc độ (RTF)</span><span class="metric-val">${t.rtf.split(" ")[0]}</span></div>
+            <div><span class="metric-label">Giống giọng (SECS)</span><span class="metric-val good">${t.secs}</span></div>
+          </div>
+          <div class="player-row">
+            <audio controls preload="metadata" src="${t.file}"></audio>
+            <div class="action-row">
+              <button class="play-btn" type="button">▶ Phát ngay</button>
+              <a class="wav-link" href="${t.file}" target="_blank" rel="noopener">Mở WAV</a>
+            </div>
+          </div>
+        `;
+
+        const audio = card.querySelector("audio");
+        const btn = card.querySelector(".play-btn");
+
+        audio.addEventListener("play", () => {
+          stopOthers(t.id);
+          card.classList.add("playing");
+          btn.classList.add("active");
+          btn.textContent = "⏸ Đang phát — Bấm để dừng";
+          statusText.textContent = `Đang phát Mẫu #${t.num}: ${t.title}`;
+        });
+
+        const resetUi = () => {
+          card.classList.remove("playing");
+          btn.classList.remove("active");
+          btn.textContent = "▶ Phát ngay";
+        };
+        audio.addEventListener("pause", resetUi);
+        audio.addEventListener("ended", () => {
+          resetUi();
+          statusText.textContent = `Đã phát xong Mẫu #${t.num} — chọn mẫu khác để so sánh A/B`;
+        });
+
+        btn.addEventListener("click", () => {
+          if (audio.paused) {
+            stopOthers(t.id);
+            audio.play().catch(() => {});
+          } else {
+            audio.pause();
+          }
+        });
+
+        audioMap.set(t.id, audio);
+        btnMap.set(t.id, btn);
+        cardMap.set(t.id, card);
+        grid.appendChild(card);
+      }
+    }
+
+    document.querySelectorAll(".filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const filter = btn.dataset.filter;
+        for (const card of cardMap.values()) {
+          card.style.display = (filter === "all" || card.dataset.group === filter) ? "flex" : "none";
+        }
+      });
+    });
+
+    function focusHashTrack() {
+      const hash = (window.location.hash || "").replace(/^#/, "").trim();
+      for (const card of cardMap.values()) card.classList.remove("targeted");
+      if (!hash || !cardMap.has(hash)) return;
+
+      // Ensure visible even if filtered
+      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
+      for (const card of cardMap.values()) card.style.display = "flex";
+
+      const targetCard = cardMap.get(hash);
+      const targetAudio = audioMap.get(hash);
+      targetCard.classList.add("targeted");
+      targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (targetAudio) {
+        stopOthers(hash);
+        targetAudio.play().catch(() => {
+          statusText.textContent = "Đã trỏ đúng mẫu bạn chọn — bấm nút ▶ Phát ngay để nghe!";
+        });
+      }
+    }
+
+    renderCards();
+    window.addEventListener("hashchange", focusHashTrack);
+    window.addEventListener("DOMContentLoaded", focusHashTrack);
+    focusHashTrack();
+  </script>
+</body>
+</html>
