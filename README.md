@@ -51,28 +51,105 @@ Thư viện Rust (`vieneu-tts`), CLI dòng lệnh (`vieneu`) và **HTTP API chu�
 > - Trên VPS giá rẻ `1–2 vCPU` / `1 GB RAM`, **`VieNeu-TTS-v3-Nano` (`24 kHz`)** đạt **`RTF = 0.109`** (**nhanh gấp 9.2× thời gian thực trên CPU**) và chỉ dùng **`~357 MB` RAM**.
 > - Ở chế độ Batch không stream trên GPU, Python PyTorch tận dụng kernel hợp nhất `BF16` nên đạt `0.53 s` (`RTF = 0.108`), đổi lại nặng ~`5.5 GB` môi trường, khởi động lạnh `7.20 s` và Streaming TTFA chậm hơn **2.6×–3.9×**.
 
-### 🎧 Nghe đối chiếu trực tiếp 9 mẫu âm thanh ở mọi loại Model & Backend (Play trực tiếp trên Web)
-
-[![Mở Studio Nghe So Sánh Trực Tiếp 9 Mẫu Audio — Không cần tải về](https://img.shields.io/badge/%E2%96%B6%EF%B8%8F_M%E1%BB%9E_STUDIO_NGHE_SO_S%C3%81NH_9_M%E1%BA%AAU_AUDIO-Play_tr%E1%BB%B1c_ti%E1%BA%BFp_tr%C3%AAn_Web-f97316?style=for-the-badge)](https://vuisme.github.io/VieNeu-TTS-Rust/)
-
-> **Mẹo nghe nhanh:** GitHub tự động gỡ thẻ `<audio>` bên trong `README.md` và ép tải file khi bấm link `raw`, vì vậy toàn bộ **9 mẫu đối chiếu** đã được phát hành qua **GitHub Pages (`Content-Type: audio/wav`, không ép tải về)**. Bấm **[▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/)** để mở trình phát A/B ngay trên trình duyệt (tự dừng mẫu cũ khi chuyển mẫu mới) hoặc bấm **[🔊 WAV]** để nghe thẳng trên tab trình duyệt.
+### 🎧 Nghe đối chiếu trực tiếp 9 mẫu âm thanh ngay trên README
 
 Cả **9 mẫu** dưới đây đều được tổng hợp trên cùng máy (**RTX 3060 12 GB + Intel Core Gen 13**), cùng giọng **Hải Đăng** (`v3-Turbo` 48 kHz) / **Minh Quân** (`v3-Nano` 24 kHz — cùng giọng nam miền Bắc mặc định), `seed = 42`, `temperature = 0.8, top_k = 25, top_p = 0.95, repetition_penalty = 1.2`, cho cùng một câu tiếng Việt:
 > *"Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy."*
 
-| # | Loại Model & Backend | Play trực tiếp (Không cần tải về) | Độ chính xác & Tần số | Thời lượng | Độ giống giọng (`SECS`) |
-| :-: | :--- | :--- | :--- | :---: | :---: |
-| 1 | **VieNeu-Rust `v0.2.0` — `Candle CUDA BF16`** *(Base)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-cuda) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/01_candle_cuda_bf16.wav) | **48 kHz** · Backbone `BF16` + Acoustic `BF16` + MOSS *(0 ORT)* | `6.64 s` (`623 KB`) | **`0.853`** |
-| 2 | **VieNeu-Rust `v0.2.0` — `Candle CPU FP32`** *(Base)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-cpu) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/02_candle_cpu_base.wav) | **48 kHz** · Backbone `FP32` + Acoustic `FP32` + MOSS *(0 ORT)* | `6.56 s` (`615 KB`) | **`0.874`** |
-| 3 | **VieNeu-Rust `v0.2.0` — `Candle CPU Q8_0 GGUF`** *(179 MB)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#candle-q8) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/03_candle_cpu_q8_gguf.wav) | **48 kHz** · 1 file `.gguf` `Q8_0` + MOSS `F16` *(0 ORT)* | `6.48 s` (`608 KB`) | **`0.849`** |
-| 4 | **VieNeu-Rust `v0.2.0` — `v3-Turbo Enhanced`** *(Gated)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#enhanced) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/04_enhanced_48k.wav) | **48 kHz** · Checkpoint nâng cao `enhanced` | `6.40 s` (`600 KB`) | **`0.874`** |
-| 5 | **VieNeu-Rust `v0.2.0` — `VieNeu-TTS-v3-Nano`** *(VPS nhẹ)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#nano-24k) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/05_v3_nano_24k_cpu.wav) | **24 kHz** · Flow-Matching `48M` (giọng `Minh Quân`) | `6.91 s` (`324 KB`) | `0.676`\* |
-| 6 | **VieNeu-Rust — `ONNX CUDA`** *(Dynamic ORT)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#onnx-cuda) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/06_rust_onnx_cuda.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.24 s` (`585 KB`) | **`0.884`** |
-| 7 | **VieNeu-Rust — `ONNX CPU`** *(Dynamic ORT)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#onnx-cpu) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/07_rust_onnx_cpu.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `5.68 s` (`533 KB`) | `0.832` |
-| 8 | **Python `vieneu 3.8.3` — `PyTorch CUDA BF16`** *(Gốc)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#python-pytorch) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/08_python_pytorch_cuda.wav) | **48 kHz** · Backbone `BF16` + Acoustic `BF16` + MOSS PyTorch | `6.24 s` (`585 KB`) | `0.843` |
-| 9 | **Python `vieneu 3.8.3` — `ONNX CPU`** *(Gốc)* | [▶️ Play trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/#python-onnx) · [🔊 WAV](https://vuisme.github.io/VieNeu-TTS-Rust/compare/09_python_onnx_cpu.wav) | **48 kHz** · Backbone `FP32` + Acoustic `INT8` + MOSS ONNX | `6.72 s` (`630 KB`) | `0.860` |
+> 💡 **Bấm `▶` trên từng khung bên dưới để nghe trực tiếp ngay tại trang `README.md` này** *(khung phát mặc định của GitHub bật chế độ tắt tiếng ở lần phát đầu — bấm biểu tượng loa `🔊` góc dưới bên phải khung phát nếu chưa nghe tiếng; hoặc mở [Studio so sánh A/B toàn màn hình](https://vuisme.github.io/VieNeu-TTS-Rust/) để nghe bản `.wav` gốc không nén)*.
 
-*\*Lưu ý cho mẫu #5 (`v3-Nano`): `VieNeu-TTS-v3-Nano` xuất âm thanh gốc `24 kHz` dùng bộ giọng preset riêng (`Minh Quân` trong `voices_v3_nano.json`), nên chỉ số `SECS = 0.676` khi so chéo với vector `Hải Đăng` `48 kHz` của `v3-Turbo` chỉ mang tính tham khảo.*
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**1. VieNeu-Rust `v0.2.0` — `Candle CUDA BF16`** *(Base)*<br>
+`48 kHz` · Backbone `BF16` + Acoustic `BF16` · `0 ORT` · `6.64 s` · `RTF 0.337` · **SECS `0.853`**
+
+https://github.com/user-attachments/assets/34f8348d-7f44-419b-8578-5c27cac0a4b9
+
+</td>
+<td width="50%" valign="top">
+
+**2. VieNeu-Rust `v0.2.0` — `Candle CPU FP32`** *(Base)*<br>
+`48 kHz` · Backbone `FP32` + Acoustic `FP32` · `0 ORT` · `6.56 s` · `RTF 0.636` · **SECS `0.874`**
+
+https://github.com/user-attachments/assets/4754af2a-8cdf-4131-ac6f-dea9cb68c42c
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**3. VieNeu-Rust `v0.2.0` — `Candle CPU Q8_0 GGUF`** *(179 MB)*<br>
+`48 kHz` · 1 file `.gguf` `Q8_0` + MOSS `F16` · `0 ORT` · `6.48 s` · `RTF 0.338` · **SECS `0.849`**
+
+https://github.com/user-attachments/assets/78dbf8fd-39fc-40fc-9831-71a126a76c15
+
+</td>
+<td width="50%" valign="top">
+
+**4. VieNeu-Rust `v0.2.0` — `v3-Turbo Enhanced`** *(Gated)*<br>
+`48 kHz` · Checkpoint fine-tune nâng cao `enhanced` · `6.40 s` · `RTF 0.365` · **SECS `0.874`**
+
+https://github.com/user-attachments/assets/248b5e8c-3bb0-4850-8948-209fc9ad848b
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**5. VieNeu-Rust `v0.2.0` — `VieNeu-TTS-v3-Nano`** *(VPS nhẹ)*<br>
+`24 kHz` · Flow-Matching `48M` · `6.91 s` · **`RTF 0.109`** · `357 MB RAM` · Giọng `Minh Quân`\*
+
+https://github.com/user-attachments/assets/ecfb7a4a-5202-457b-ab79-2517f87cd6ca
+
+</td>
+<td width="50%" valign="top">
+
+**6. VieNeu-Rust — `ONNX Runtime CUDA`** *(Dynamic ORT)*<br>
+`48 kHz` · Backbone `FP32` + Acoustic `INT8` · `6.24 s` · `TTFA 154 ms` · **SECS `0.884`**
+
+https://github.com/user-attachments/assets/efeee924-8a04-4819-bf2a-4d98256fe384
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**7. VieNeu-Rust — `ONNX Runtime CPU`** *(Dynamic ORT)*<br>
+`48 kHz` · Backbone `FP32` + Acoustic `INT8` · `5.68 s` · `TTFA 180 ms` · SECS `0.832`
+
+https://github.com/user-attachments/assets/f43ab772-e463-4eb0-bd5d-20ee306fa3e9
+
+</td>
+<td width="50%" valign="top">
+
+**8. Python `vieneu 3.8.3` — `PyTorch CUDA BF16`** *(Gốc)*<br>
+`48 kHz` · Backbone `BF16` + Acoustic `BF16` · `6.24 s` · `Load 7.20 s` · SECS `0.843`
+
+https://github.com/user-attachments/assets/cf491b07-d8b6-4aed-8e5d-91dcfdda8ae9
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**9. Python `vieneu 3.8.3` — `ONNX CPU`** *(Gốc)*<br>
+`48 kHz` · Backbone `FP32` + Acoustic `INT8` · `6.72 s` · `Load 4.66 s` · SECS `0.860`
+
+https://github.com/user-attachments/assets/80b3b26e-b5cd-45af-99fe-4842d2fe68fd
+
+</td>
+<td width="50%" valign="middle">
+
+**🎧 Studio nghe file `.wav` gốc không nén (48 kHz / 24 kHz)**<br><br>
+Muốn chuyển nhanh A/B giữa cả 9 bản thu WAV PCM16 gốc không nén AAC (tự dừng mẫu cũ khi chuyển mẫu mới)?<br><br>
+👉 [**Mở Studio A/B Trực Tuyến (GitHub Pages)**](https://vuisme.github.io/VieNeu-TTS-Rust/)<br><br>
+<sub>*Ghi chú mẫu #5 (`v3-Nano`): xuất ở tần số gốc `24 kHz` dùng bộ giọng preset riêng (`Minh Quân` trong `voices_v3_nano.json`), đo chéo `SECS = 0.676` so với vector `Hải Đăng` 48 kHz.*</sub>
+
+</td>
+</tr>
+</table>
 
 > **Kiểm chứng độ khớp số học từng tầng — Pure-Rust `Candle` (`v0.2.0`) vs `PyTorch` / `ONNX`:**
 > - **MOSS Audio Codec 48 kHz thuần Rust (`Candle`) vs `ONNX` / `PyTorch`:** Giải mã `.safetensors` đạt tương quan **`r = 1.000000`** (`GGUF F16` đạt **`r = 0.999999`**), sai số giữa `decode_full` và streaming `decode_step` chỉ **`1.79×10⁻⁶`**, mã hoá RVQ 16 tầng (`encode_wav_48k`) khớp tuyệt đối **`100.00%` (`320/320`)**.
