@@ -842,6 +842,7 @@ VieNeu-TTS-Rust/
 ├── Dockerfile                     # Multi-stage Docker image (amd64 & arm64, hỗ trợ CPU & NVIDIA CUDA 12/13)
 ├── docker-compose.yml             # Khởi chạy nhanh 1 lệnh cho CPU & GPU NVIDIA (--profile gpu)
 ├── Cargo.toml
+├── CHANGELOG.md                   # Lịch sử thay đổi chi tiết qua từng phiên bản
 ├── LICENSE                        # Apache License 2.0
 └── README.md
 ```
