@@ -159,22 +159,53 @@ Muốn chuyển nhanh A/B giữa cả 9 bản thu WAV PCM16 gốc không nén AA
 
 ---
 
-## 2. Các Model & Backend Hỗ Trợ (`v0.2.0` Multi-Backend)
+## 2. Các Model & Backend Hỗ Trợ — Hướng Dẫn Tải & Chọn Model Chi Tiết
 
 | Model (`--model`) | Định dạng & Backend | Kho HuggingFace | Tần số & Giọng | Dung lượng tải | Khuyến nghị sử dụng |
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **`base` *(Mặc định)*** | **Pure-Rust `Candle`** (`.safetensors` + MOSS `.safetensors`) — hoặc `--backend onnx` | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) | **48 kHz** · 25 giọng | **~343 MB** *(0 cần ORT)* | Mặc định cho chất lượng gốc chuẩn PyTorch (`BF16` CUDA / `FP16` Metal / `FP32` CPU). |
-| **`q8` *(GGUF 1 file)*** | **Pure-Rust `Candle`** (`audiocpp` `.gguf` `Q8_0` tích hợp sẵn MOSS codec + tokenizer) | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (`gguf/vieneu-v3-turbo-q8_0.gguf`) | **48 kHz** · 25 giọng | **~186 MB** *(1 file duy nhất, 0 cần ORT)* | Tải nhanh nhất, tiết kiệm RAM tối đa (chỉ ~250–350 MB RAM) mà vẫn giữ âm thanh 48 kHz. |
-| **`nano` *(Siêu nhẹ VPS)*** | **Dynamic `ORT`** (Flow-matching 48M tham số, Euler ODE) | [`pnnbao-ump/VieNeu-TTS-v3-Nano`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) | **24 kHz** · 11 giọng | **~285 MB** + ORT CPU | Tối ưu riêng cho VPS giá rẻ 1–2 vCPU / máy cấu hình yếu không có GPU; hỗ trợ `--steps 8 --sway -1` để tăng tốc 2×. |
+| **`q8` *(GGUF 1 file)*** | **Pure-Rust `Candle`** (`audiocpp` `.gguf` `Q8_0` tích hợp sẵn MOSS codec + tokenizer) | [`pnnbao-ump/VieNeu-TTS-v3-Turbo`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) (`gguf/vieneu-v3-turbo-q8_0.gguf`) | **48 kHz** · 25 giọng | **~186 MB** *(1 file duy nhất, 0 cần ORT)* | Tải nhanh nhất, tiết kiệm RAM (`~625 MB`), load `0.21 s` mà vẫn giữ âm thanh 48 kHz. |
+| **`nano` *(Siêu nhẹ VPS)*** | **Dynamic `ORT`** (Flow-matching 48M tham số, Euler ODE) | [`pnnbao-ump/VieNeu-TTS-v3-Nano`](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) | **24 kHz** · 11 giọng | **~285 MB** + ORT CPU | Tối ưu riêng cho VPS giá rẻ 1–2 vCPU / 1 GB RAM (`RTF = 0.109`, ~`357 MB` RAM). |
 | **`enhanced` *(Gated)*** | **Pure-Rust `Candle`** (`.safetensors`) — hoặc `--backend onnx` | [`blaze-voice-ai/vienue-v3-turbo-enhanced`](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced) | **48 kHz** · 25 giọng | **~585 MB** *(cần Accept + `HF_TOKEN`)* | Bản tinh chỉnh nâng cao (cải thiện độ tự nhiên & sắc thái giọng). |
-| **`--hf-repo <owner/repo>`** | **Tự nhận diện** (`.safetensors` / `.gguf` / `onnx_update/` / `onnx_int8/` / Nano) | Bất kỳ repo fine-tune VieNeu nào trên HuggingFace | 48 kHz / 24 kHz | Tự động | Chạy thẳng mọi checkpoint cộng đồng fine-tune mà không cần viết lại code hay convert sang ONNX! |
-| **Codec 48 kHz *(tự tải kèm)*** | **Pure-Rust `Candle`** (`.safetensors`) / ONNX | [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano) | **48 kHz** (full, stream, encode) | ~88 MB | Tự động dùng chung cho `base`, `enhanced` và các model fine-tune `.safetensors` (bản `q8` đã nhúng sẵn bên trong `.gguf`). |
+| **`--hf-repo <owner/repo>`** | **Tự nhận diện** (`.safetensors` / `.gguf` / `onnx_update/` / `onnx_int8/` / Nano) | Bất kỳ repo fine-tune VieNeu nào trên HuggingFace | 48 kHz / 24 kHz | Tự động | Chạy thẳng mọi checkpoint cộng đồng fine-tune mà không cần viết lại code hay convert ONNX. |
+| **Codec 48 kHz *(tự tải kèm)*** | **Pure-Rust `Candle`** (`.safetensors`) / ONNX | [`OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano`](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano) | **48 kHz** (full, stream, encode) | ~88 MB | Tự động dùng chung cho `base`, `enhanced` và model custom `.safetensors` (bản `q8` đã nhúng sẵn bên trong `.gguf`). |
 
-> **Chọn Backend thủ công (`--backend` hoặc `VIENEU_BACKEND`):**
-> - `--backend auto` *(mặc định)*: Ưu tiên chạy **Pure-Rust `Candle`** (`.safetensors` hoặc `.gguf`), tự động chuyển sang `ORT` nếu thư mục checkpoint chỉ có `onnx_update/` hoặc khi dùng `--model nano`.
-> - `--backend candle`: Ép chạy 100% thuần Rust trên Candle (không đụng tới `onnxruntime`).
-> - `--backend onnx`: Ép chạy đồ thị ONNX Runtime (`onnx_update/` / `onnx_int8/`).
-> - Khi dùng `vieneu download` ở chế độ mặc định (`Candle`), công cụ **không tải `onnxruntime`**. Nếu bạn cần thêm tính năng **Nhân bản giọng mẫu mới (`vieneu clone`)**, hãy thêm cờ `--with-clone` (`./vieneu download --model base --with-clone`) — các gói phát hành GitHub Releases & Docker image đã đóng gói sẵn `runtime/` ONNX Runtime nên dùng `clone` được ngay sau khi tải `speaker_encoder.onnx`!
+### 2.1. Mặc định `./vieneu download` tải gì & Cách đổi sang tải model khác
+
+Khi gõ **`./vieneu download`** không truyền thêm cờ nào, công cụ mặc định tải gói **`base` (Pure-Rust Candle)** gồm 4 thành phần vào thư mục `./models/` (tổng **~343 MB**, **không tải `onnxruntime`**):
+1. Trọng số `pnnbao-ump/VieNeu-TTS-v3-Turbo` (`.safetensors` + `config.json` + `tokenizer.json`) → `models/vieneu-tts-v3-turbo/update/`
+2. Codec 48 kHz `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano` (`.safetensors`) → `models/moss-audio-tokenizer-nano/`
+3. Từ điển phát âm tiếng Việt `sea_g2p.bin` → `models/sea_g2p.bin`
+4. Danh mục 25 giọng preset → `models/voices_v3_turbo.json`
+
+Để **đổi sang tải model khác** (hoặc tải thêm nhiều bản song song trong cùng thư mục `models/`), chỉ cần truyền cờ `--model`:
+
+```bash
+# 1. Mặc định: tải bản gốc `base` (.safetensors thuần Rust Candle, 48 kHz, ~343 MB, 0 tải ORT)
+./vieneu download
+# (tương đương: ./vieneu download --model base)
+
+# 2. Đổi sang tải bản nén gọn 1 file duy nhất `q8` (GGUF Q8_0 chỉ 179 MB — đã nhúng sẵn MOSS 48 kHz, 0 tải ORT)
+./vieneu download --model q8
+
+# 3. Đổi sang tải bản siêu nhẹ `nano` (24 kHz, 48M tham số cho VPS 1-2 vCPU; tự kèm `voices_v3_nano.json` & ORT CPU)
+./vieneu download --model nano
+
+# 4. Tải bản nâng cao `enhanced` (Gated repo — cần Accept & HF_TOKEN, xem hướng dẫn bên dưới)
+./vieneu download --model enhanced --hf-token hf_xxxxxxxxxxxxx
+
+# 5. Tải cả 2 bản `base` và `enhanced` cùng lúc
+./vieneu download --model all --hf-token hf_xxxxxxxxxxxxx
+
+# 6. Tải kèm tài nguyên Nhân bản giọng mẫu mới (`speaker_encoder.onnx` + `denoiser.onnx` + ORT)
+#    Thêm `--with-clone` vào bất kỳ lệnh tải nào (bản phát hành GitHub Releases đã có sẵn ORT trong `runtime/`):
+./vieneu download --model base --with-clone
+./vieneu download --model q8 --with-clone
+
+# 7. Tải đồ thị ONNX cũ (`onnx_update/`) thay vì `.safetensors` (và tuỳ chọn ORT CUDA trên Windows/Linux)
+./vieneu download --model base --backend onnx
+./vieneu download --model base --backend onnx --ort cuda      # tự dò CUDA 12 / CUDA 13
+```
 
 > [!IMPORTANT]
 > **Hướng dẫn tải bản `enhanced` (Gated Repository trên HuggingFace):**
@@ -192,7 +223,129 @@ Muốn chuyển nhanh A/B giữa cả 9 bản thu WAV PCM16 gốc không nén AA
 >    # Windows PowerShell:
 >    $env:HF_TOKEN = "hf_xxxxxxxxxxxxx"; .\vieneu.exe download --model enhanced
 >    ```
-> Sau khi tải xong, truyền `--model enhanced` khi chạy (`./vieneu speak --model enhanced ...` / `./vieneu serve --model enhanced`) hoặc đặt biến môi trường `VIENEU_MODEL=enhanced`.
+
+### 2.2. Tải nhiều Model Custom (HuggingFace Fine-tune hoặc tệp `.gguf` / `.safetensors` riêng)
+
+Bạn có thể tải **nhiều model custom khác nhau** cùng lúc mà không sợ ghi đè lên model gốc hay ghi đè lẫn nhau. Khi dùng `--hf-repo <owner>/<repo>`, công cụ tự động quét cấu trúc repo trên HuggingFace (nhận diện `.safetensors`, `.gguf`, `onnx_update/`, `onnx_int8/` hoặc `v3-Nano`) và lưu vào thư mục riêng theo quy tắc **đổi dấu `/` thành `--`**: `models/<owner>--<repo>/`:
+
+```bash
+# Tải model custom #1 từ HuggingFace -> tự lưu vào ./models/user-a--vieneu-podcast-v3/
+./vieneu download --hf-repo user-a/vieneu-podcast-v3
+
+# Tải thêm model custom #2 (chỉ định nhánh/tag cụ thể) -> tự lưu vào ./models/team-b--vieneu-cskh-nam/
+./vieneu download --hf-repo team-b/vieneu-cskh-nam --hf-rev v1.2
+
+# Nếu repo custom là private / gated -> truyền thêm --hf-token (hoặc đặt biến môi trường HF_TOKEN):
+./vieneu download --hf-repo team-b/vieneu-private --hf-token hf_xxxxxxxxxxxxx
+```
+
+Sau khi tải nhiều model chuẩn và model custom, thư mục `models/` của bạn được tổ chức tách biệt gọn gàng như sau:
+
+```text
+models/
+├── vieneu-tts-v3-turbo/                  # Model `base` (update/) và `q8` (gguf/vieneu-v3-turbo-q8_0.gguf)
+├── vieneu-tts-v3-nano/                   # Model `nano` (24 kHz)
+├── vienue-v3-turbo-enhanced/             # Model `enhanced`
+├── user-a--vieneu-podcast-v3/            # Model custom #1 tải từ `--hf-repo user-a/vieneu-podcast-v3`
+├── team-b--vieneu-cskh-nam/              # Model custom #2 tải từ `--hf-repo team-b/vieneu-cskh-nam`
+├── moss-audio-tokenizer-nano/            # Codec 48 kHz dùng chung cho mọi model v3-Turbo .safetensors
+├── sea_g2p.bin                           # Từ điển phát âm G2P dùng chung
+├── voices_v3_turbo.json                  # 25 giọng preset v3-Turbo
+└── voices_v3_nano.json                   # 11 giọng preset v3-Nano
+```
+
+> Ngoài `--hf-repo`, bạn cũng có thể chép thủ công bất kỳ thư mục checkpoint tự train nào (chứa `model.safetensors`, `update/model.safetensors`, `onnx_update/`, `vector_estimator.onnx`) hoặc tệp `.gguf` đơn lẻ vào bất kỳ vị trí nào trên ổ cứng (ví dụ `./my_models/giong_sach_q8.gguf`) để chạy trực tiếp.
+
+### 2.3. Cách chọn & chuyển đổi Model khi chạy (`speak`, `stream`, `serve`, Docker)
+
+Mọi lệnh (`speak`, `stream`, `serve`, `worker`, `voices`, `clone`) đều dùng chung cờ **`--model`** (viết tắt **`-m`**) hoặc **`--checkpoint`** để chỉ định model sẽ chạy:
+
+#### A. Chọn giữa 4 model tích hợp sẵn (`base` · `q8` · `nano` · `enhanced`)
+```bash
+# 1. Mặc định (không truyền --model): chạy `base` (48 kHz, Candle .safetensors)
+./vieneu speak -v hai_dang -t "Xin chào từ model gốc mặc định." -o base.wav
+
+# 2. Chuyển sang bản nén 1 file `q8` (GGUF 179 MB, 48 kHz, load 0.21s)
+./vieneu speak  --model q8 -v hai_dang -t "Xin chào từ bản GGUF siêu gọn." -o q8.wav
+./vieneu stream --model q8 -v hai_dang -t "Streaming độ trễ thấp với GGUF." -o q8_stream.wav
+./vieneu serve  --model q8 --host 0.0.0.0 --port 8080
+
+# 3. Chuyển sang bản siêu nhẹ `nano` (24 kHz cho VPS 1-2 vCPU)
+./vieneu voices --model nano                                       # Xem 11 giọng riêng của Nano
+./vieneu speak  --model nano -v minh_quan -t "Đọc cực nhanh bằng v3-Nano." -o nano.wav
+#    Tuỳ chỉnh tốc độ / số bước ODE cho Nano (--steps 8 tăng tốc ~2×):
+./vieneu speak  --model nano -v minh_quan --steps 8 --sway -1.0 --speed 1.05 -t "Đọc nhanh hơn." -o nano_fast.wav
+./vieneu serve  --model nano --host 0.0.0.0 --port 8080
+
+# 4. Chuyển sang bản `enhanced` (sau khi đã tải bằng HF_TOKEN)
+./vieneu speak  --model enhanced -v hai_dang -t "Đọc bằng bản nâng cao Enhanced." -o enh.wav
+./vieneu serve  --model enhanced --host 0.0.0.0 --port 8080
+```
+
+#### B. Gọi đúng từng Model Custom khi trong máy đã tải nhiều model custom
+Chỉ cần truyền **đường dẫn thư mục `models/<owner>--<repo>`** (hoặc **đường dẫn tới tệp `.gguf` bất kỳ**) vào `--model` (hoặc `--checkpoint`, hai cờ hoạt động giống nhau cho model custom):
+
+```bash
+# Gọi Model Custom #1 (đã tải từ `--hf-repo user-a/vieneu-podcast-v3`):
+./vieneu speak --model ./models/user-a--vieneu-podcast-v3 -v hai_dang -t "Thử giọng model podcast." -o pod.wav
+
+# Đổi sang Model Custom #2 (đã tải từ `--hf-repo team-b/vieneu-cskh-nam`):
+./vieneu speak --model ./models/team-b--vieneu-cskh-nam -v thuy_dung -t "Chào mừng quý khách gọi tới tổng đài." -o cskh.wav
+
+# Chạy thẳng từ 1 tệp `.gguf` rời bất kỳ trên máy:
+./vieneu speak --model ./my_models/giong_sach_q8.gguf -v hai_dang -t "Chạy trực tiếp từ file GGUF rời." -o custom_gguf.wav
+
+# Mở HTTP API Server phục vụ bằng đúng Model Custom bạn muốn:
+./vieneu serve --model ./models/user-a--vieneu-podcast-v3 --host 0.0.0.0 --port 8080
+# (Hoặc dùng cờ `--checkpoint` tương đương:)
+./vieneu serve --checkpoint ./models/team-b--vieneu-cskh-nam --host 0.0.0.0 --port 8080
+```
+
+#### C. Đặt Model mặc định bằng biến môi trường `VIENEU_MODEL` (không cần gõ `--model` lặp lại)
+```bash
+# Linux / macOS:
+export VIENEU_MODEL=./models/user-a--vieneu-podcast-v3    # hoặc: base | q8 | nano | enhanced | /path/to/model.gguf
+./vieneu speak -v hai_dang -t "Tự dùng model trong VIENEU_MODEL!" -o out.wav
+./vieneu serve --host 0.0.0.0 --port 8080
+
+# Windows PowerShell:
+$env:VIENEU_MODEL = ".\models\user-a--vieneu-podcast-v3"
+.\vieneu.exe speak -v hai_dang -t "Tự dùng model trong VIENEU_MODEL!" -o out.wav
+
+# Docker Compose (thư mục ./models trên máy chủ được gắn vào /app/models trong container):
+VIENEU_MODEL=q8 docker compose up -d
+VIENEU_MODEL=/app/models/user-a--vieneu-podcast-v3 docker compose up -d
+```
+
+#### D. Chạy song song nhiều Model khác nhau trên nhiều cổng API (tự giải phóng RAM khi nhàn rỗi)
+Vì mặc định `--idle-timeout 20` tự giải phóng RAM về `~42 MB` sau 20 giây không có request, bạn có thể chạy song song nhiều server cho các model khác nhau trên cùng 1 VPS mà không tốn RAM cố định:
+
+```bash
+./vieneu serve --model q8 --port 8080 --idle-timeout 20 &
+./vieneu serve --model ./models/team-b--vieneu-cskh-nam --port 8081 --idle-timeout 20 &
+./vieneu serve --model nano --port 8082 --idle-timeout 20 &
+```
+
+### 2.4. Chọn Backend (`Candle` vs `ONNX`), Thiết bị (`GPU` vs `--cpu`) & Kiểm tra bằng `vieneu info`
+
+Khi trong cùng một thư mục checkpoint có cả `.safetensors` lẫn `onnx_update/`, bạn có thể kiểm soát backend và thiết bị qua `--backend` (`VIENEU_BACKEND`) và `--cpu`:
+
+```bash
+# Kiểm tra toàn bộ model đã tải, tăng tốc Candle (CPU/CUDA/Metal/Accelerate) & trạng thái ONNX Runtime:
+./vieneu info
+
+# --backend auto (mặc định): ưu tiên Pure-Rust Candle; tự dùng ORT nếu chỉ có onnx_update/ hoặc dùng --model nano
+./vieneu speak --model base -v hai_dang -t "Chạy mặc định auto." -o a.wav
+
+# Ép chạy 100% thuần Rust Candle (không đụng tới ONNX Runtime):
+./vieneu speak --backend candle --model base -v hai_dang -t "Chạy thuần Candle." -o c.wav
+
+# Ép chạy đồ thị ONNX Runtime (tương thích ngược v0.1.x):
+./vieneu speak --backend onnx --model base -v hai_dang -t "Chạy bằng ONNX Runtime." -o o.wav
+
+# Ép chạy CPU dù máy có GPU CUDA / Apple Metal:
+./vieneu speak --model base --cpu -v hai_dang -t "Chạy thuần CPU." -o cpu.wav
+```
 
 ---
 
