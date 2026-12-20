@@ -503,10 +503,18 @@ pub fn configure_candle_threads(threads: usize) {
     set_default("CANDLE_BARRIER_POOL_SPIN_LIMIT", "0".to_string());
 }
 
+/// Default ONNX Runtime intra-op thread count: the physical cores among the CPUs this
+/// process may use (affinity / cgroup quota), clamped to 1..=8.
+///
+/// Python vieneu 3.8.7 uses `cpu_count() // 2`, which equals the physical cores on SMT
+/// machines (e.g. i7-1185G7: 8 logical → 4) but halves the threads on VMs without SMT;
+/// measured on a 4-vCPU Xeon VM, 2 threads were ~20% slower than 4. Using too many
+/// threads, on the other hand, only adds sync cost for the per-token decode GEMVs.
 pub fn cpu_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(6))
-        .unwrap_or(4)
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    avail.min(num_cpus::get_physical().max(1)).clamp(1, 8)
 }
 
 pub fn get_ort_env(home: &Path) -> Result<&'static Environment, String> {

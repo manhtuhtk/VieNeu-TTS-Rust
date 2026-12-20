@@ -69,6 +69,10 @@ pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 pub const CODEC_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX";
 pub const CODEC_CANDLE_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano";
 pub const CODEC_REVISION: &str = "ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
+/// Frames per streaming-codec call when the ONNX backend decodes a whole utterance
+/// (same window as Python vieneu 3.8.7, `_DECODE_WINDOW`).
+const ONNX_DECODE_WINDOW_FRAMES: usize = 25;
+
 pub const GGUF_Q8_REL_PATH: &str = "gguf/vieneu-v3-turbo-q8_0.gguf";
 pub const CODEC_SAMPLES_PER_FRAME: usize = 3840;
 pub const ENCODER_PAD_CODE: i64 = 455;
@@ -4009,6 +4013,26 @@ impl VieNeuEngine {
         let t = frames.len();
         if t == 0 {
             return Ok(Vec::new());
+        }
+        // ONNX: decode through the streaming codec in fixed windows, as Python vieneu
+        // 3.8.7 does (#241). It is bit-exact to `decode_full`, but `decode_full`'s memory
+        // grows much faster than the audio and ONNX Runtime keeps it after the call
+        // (30 s of audio: 9.4 GB vs 1.45 GB, and slower).
+        let onnx_streaming = matches!(
+            &self.core,
+            EngineCore::OnnxTurbo {
+                sess_codec_step: Some(_),
+                codec_stream_spec: Some(_),
+                ..
+            }
+        );
+        if onnx_streaming {
+            let mut state = self.init_stream_codec_state()?;
+            let mut wav = Vec::new();
+            for window in frames.chunks(ONNX_DECODE_WINDOW_FRAMES) {
+                wav.extend(self.decode_codes_stream_step(window, &mut state)?);
+            }
+            return Ok(wav);
         }
         match &mut self.core {
             EngineCore::CandleTurbo { codec, .. } => {
