@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VieNeu-TTS-Rust v0.2.0 — Studio Nghe So Sánh Trực Tiếp 9 Chế Độ</title>
+  <title>VieNeu-TTS-Rust v0.2.2 — Studio Nghe So Sánh Trực Tiếp (Ngắn &amp; Dài · 11 Chế Độ)</title>
   <style>
     :root {
       --bg: #0b0f19;
@@ -32,7 +32,7 @@
     }
 
     .container {
-      max-width: 1120px;
+      max-width: 1160px;
       margin: 0 auto;
       padding: 28px 18px 64px;
     }
@@ -43,7 +43,7 @@
       border-radius: 18px;
       padding: 24px 26px;
       box-shadow: var(--shadow);
-      margin-bottom: 22px;
+      margin-bottom: 20px;
     }
 
     .top-bar {
@@ -60,7 +60,7 @@
       align-items: center;
       gap: 10px;
       font-weight: 800;
-      font-size: 1.35rem;
+      font-size: 1.38rem;
       letter-spacing: -0.02em;
     }
 
@@ -69,30 +69,65 @@
       color: #0b0f19;
       font-size: 0.78rem;
       font-weight: 800;
-      padding: 3px 9px;
+      padding: 3px 10px;
       border-radius: 999px;
+    }
+
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
     }
 
     .repo-link {
       color: var(--cyan);
       text-decoration: none;
       font-weight: 600;
-      font-size: 0.92rem;
-      padding: 7px 14px;
+      font-size: 0.88rem;
+      padding: 7px 13px;
       border-radius: 10px;
       border: 1px solid rgba(34, 211, 238, 0.35);
       background: rgba(34, 211, 238, 0.08);
       transition: background 0.15s ease;
     }
 
-    .repo-link:hover {
-      background: rgba(34, 211, 238, 0.18);
-    }
+    .repo-link:hover { background: rgba(34, 211, 238, 0.18); }
 
     .subtitle {
       color: var(--muted);
       margin: 6px 0 14px;
-      font-size: 0.96rem;
+      font-size: 0.95rem;
+    }
+
+    .dataset-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 14px 0 16px;
+    }
+
+    .dataset-tab {
+      background: rgba(11, 15, 25, 0.75);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .dataset-tab:hover {
+      border-color: var(--cyan);
+      color: var(--text);
+    }
+
+    .dataset-tab.active {
+      background: linear-gradient(135deg, #f97316, #ea580c);
+      border-color: #fb923c;
+      color: #fff;
+      box-shadow: 0 0 18px rgba(249, 115, 22, 0.32);
     }
 
     .quote-box {
@@ -100,16 +135,16 @@
       border-left: 3px solid var(--accent);
       border-radius: 10px;
       padding: 12px 16px;
-      font-size: 0.98rem;
+      font-size: 0.95rem;
       color: #f8fafc;
     }
 
     .meta-strip {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
+      gap: 8px;
       margin-top: 14px;
-      font-size: 0.84rem;
+      font-size: 0.83rem;
       color: var(--muted);
     }
 
@@ -139,9 +174,9 @@
       background: var(--surface);
       color: var(--muted);
       border: 1px solid var(--border);
-      padding: 8px 14px;
+      padding: 7px 14px;
       border-radius: 999px;
-      font-size: 0.88rem;
+      font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
       transition: all 0.15s ease;
@@ -153,8 +188,8 @@
     }
 
     .filter-btn.active {
-      background: var(--accent);
-      border-color: var(--accent);
+      background: var(--cyan);
+      border-color: var(--cyan);
       color: #0b0f19;
     }
 
@@ -165,7 +200,7 @@
 
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(345px, 1fr));
       gap: 16px;
     }
 
@@ -204,7 +239,7 @@
     }
 
     .card-num {
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       font-weight: 700;
       color: var(--muted);
       text-transform: uppercase;
@@ -212,14 +247,14 @@
     }
 
     .card-title {
-      font-size: 1.05rem;
+      font-size: 1.03rem;
       font-weight: 700;
       margin: 2px 0 0;
       color: #fff;
     }
 
     .tag {
-      font-size: 0.72rem;
+      font-size: 0.71rem;
       font-weight: 700;
       padding: 3px 9px;
       border-radius: 999px;
@@ -233,30 +268,35 @@
 
     .card-desc {
       margin: 0;
-      font-size: 0.87rem;
+      font-size: 0.86rem;
       color: var(--muted);
     }
 
     .metrics {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
       background: var(--surface-2);
       border-radius: 10px;
-      padding: 9px 10px;
+      padding: 9px 8px;
       text-align: center;
+    }
+
+    .metrics.cols-3 {
+      grid-template-columns: repeat(3, 1fr);
     }
 
     .metric-label {
       display: block;
-      font-size: 0.72rem;
+      font-size: 0.69rem;
       color: var(--muted);
     }
 
     .metric-val {
-      font-size: 0.92rem;
+      font-size: 0.84rem;
       font-weight: 700;
       color: #fff;
+      font-variant-numeric: tabular-nums;
     }
 
     .metric-val.good { color: #34d399; }
@@ -270,7 +310,7 @@
 
     audio {
       width: 100%;
-      height: 40px;
+      height: 38px;
       border-radius: 8px;
       outline: none;
     }
@@ -290,7 +330,7 @@
       border-radius: 10px;
       padding: 9px 14px;
       font-weight: 700;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       cursor: pointer;
       transition: filter 0.15s ease;
     }
@@ -301,11 +341,12 @@
     .wav-link {
       color: var(--muted);
       text-decoration: none;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       padding: 8px 10px;
       border-radius: 9px;
       border: 1px solid var(--border);
       transition: color 0.15s ease, border-color 0.15s ease;
+      white-space: nowrap;
     }
 
     .wav-link:hover {
@@ -318,7 +359,7 @@
       padding-top: 18px;
       border-top: 1px solid var(--border);
       color: var(--muted);
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
@@ -335,180 +376,299 @@
       <div class="top-bar">
         <div class="brand">
           <span>🎧 VieNeu-TTS-Rust</span>
-          <span class="badge-ver">v0.2.0 Live A/B Audio</span>
+          <span class="badge-ver">v0.2.2 Live A/B Studio</span>
         </div>
-        <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust#readme">
-          ← Quay lại README &amp; Bảng Benchmark
-        </a>
+        <div class="nav-links">
+          <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust/blob/main/docs/BENCHMARK-v0.2.2.md">
+            📊 Báo cáo v0.2.2
+          </a>
+          <a class="repo-link" href="bench/">
+            🌍 Benchmark đa OS (CI)
+          </a>
+          <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust#readme">
+            ← README
+          </a>
+        </div>
       </div>
+
       <p class="subtitle">
-        Nghe đối chiếu trực tiếp <strong>9 biến thể Model &amp; Backend</strong> ngay trên trình duyệt (phát thẳng <code>audio/wav</code> chuẩn, không cần tải file về máy).
-        Bấm <strong>▶ Phát ngay</strong> ở bất kỳ thẻ nào — mẫu đang phát trước đó sẽ tự động dừng để so sánh A/B tức thì.
+        Nghe so sánh trực tiếp <strong>11 chế độ chạy trên bản phát hành v0.2.2</strong> (phát thẳng <code>audio/wav</code> chuẩn không nén cho cả <strong>Văn bản ngắn</strong> và <strong>Đoạn văn dài</strong>). Bấm <strong>▶ Phát ngay</strong> ở bất kỳ thẻ nào — mẫu cũ tự dừng để đối chiếu A/B tức thì.
       </p>
-      <div class="quote-box">
-        <strong>Câu mẫu chung (seed = 42):</strong>
-        “Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy.”
+
+      <div class="dataset-tabs" role="tablist" aria-label="Chọn bộ mẫu">
+        <button class="dataset-tab active" data-dataset="short">⚡ v0.2.2 · Văn bản ngắn (~5.4s · WAV gốc)</button>
+        <button class="dataset-tab" data-dataset="long">📖 v0.2.2 · Đoạn văn dài (~35.5s · WAV gốc)</button>
+        <button class="dataset-tab" data-dataset="v020">🗂️ Lưu trữ v0.2.0 (9 mẫu câu cũ)</button>
       </div>
-      <div class="meta-strip">
-        <span class="meta-chip">🖥️ Intel Core Gen 13 (6 luồng) + RTX 3060 12 GB</span>
-        <span class="meta-chip">🎙️ Giọng: Hải Đăng (v3-Turbo) / Minh Quân (v3-Nano)</span>
-        <span class="meta-chip">🎛️ temp = 0.8 · top_k = 25 · top_p = 0.95 · rep = 1.2</span>
-      </div>
+
+      <div class="quote-box" id="quoteBox"></div>
+      <div class="meta-strip" id="metaStrip"></div>
     </header>
 
     <div class="controls-bar">
-      <div class="filters" role="tablist" aria-label="Lọc theo nhóm backend">
-        <button class="filter-btn active" data-filter="all">Tất cả (9)</button>
-        <button class="filter-btn" data-filter="candle">Pure-Rust Candle (3)</button>
-        <button class="filter-btn" data-filter="variant">Enhanced &amp; v3-Nano (2)</button>
-        <button class="filter-btn" data-filter="onnx-py">ONNX &amp; Python Gốc (4)</button>
-      </div>
+      <div class="filters" id="filtersBar" role="tablist" aria-label="Lọc theo nhóm"></div>
       <span class="hint-text" id="statusText">Sẵn sàng — chọn 1 mẫu để phát trực tiếp</span>
     </div>
 
     <main class="grid" id="cardsGrid"></main>
 
     <footer>
-      <span>*Riêng bản <strong>VieNeu-TTS-v3-Nano</strong> xuất ở tần số gốc 24 kHz với giọng preset <em>Minh Quân</em> (tương đương Hải Đăng ở v3-Turbo), nên điểm SECS đo theo vector Hải Đăng 48 kHz chỉ mang tính tham khảo.</span>
-      <span>Số đo mới nhất trên Windows / Linux / macOS kèm audio mẫu: <a href="bench/">Benchmark &amp; audio mẫu</a></span>
+      <span>*Riêng <strong>v3-Nano (24 kHz)</strong> dùng giọng preset <em>Minh Quân</em> (voices_v3_nano.json). Bản <code>Candle CUDA</code> đo qua container chính thức <code>:0.2.2-cuda12</code> trên Docker WSL2 (nạp lạnh gồm ~5.5s JIT CUDA).</span>
       <span>Mã nguồn Apache-2.0 · <a href="https://github.com/vuisme/VieNeu-TTS-Rust">github.com/vuisme/VieNeu-TTS-Rust</a></span>
     </footer>
   </div>
 
   <script>
-    const TRACKS = [
-      {
-        id: "candle-cuda",
-        num: "01",
-        group: "candle",
-        tagText: "Pure-Rust Candle · GPU",
-        tagClass: "tag-candle",
-        title: "VieNeu-Rust v0.2.0 — Candle CUDA (BF16)",
-        desc: "Trọng số gốc .safetensors (Backbone BF16 + Acoustic BF16 + MOSS 48 kHz) chạy native trên RTX 3060 — 0 cần ONNX Runtime, 0 suy hao INT8.",
-        file: "./compare/01_candle_cuda_bf16.wav",
-        sr: "48 kHz · BF16",
-        dur: "6.64 s (623 KB)",
-        secs: "0.853",
-        rtf: "0.337 (Load 0.42s)"
+    const DATASETS = {
+      short: {
+        quoteLabel: "Văn bản ngắn v0.2.2 (1 câu · 23 từ · seed = 42):",
+        quote: "“Hôm nay trời Hà Nội mát mẻ khoảng 22 độ, rất thích hợp để dạo phố và thưởng thức một tách cà phê sáng.”",
+        meta: [
+          "🖥️ Intel Core i7-14700F (20C/28T) · 64 GB RAM · RTX 3060 12 GB",
+          "🎙️ Giọng: Hải Đăng (48 kHz) / Minh Quân (v3-Nano 24 kHz)",
+          "📀 Lossless PCM16 WAV · Trung vị 3 lượt tiến trình mới"
+        ],
+        filters: [
+          { id: "all", label: "Tất cả (11)" },
+          { id: "cpu", label: "Thuần CPU (6)" },
+          { id: "gpu", label: "GPU RTX 3060 (5)" },
+          { id: "candle", label: "Pure-Rust Candle (4)" },
+          { id: "python", label: "Python Đối Chiếu (2)" }
+        ],
+        tracks: [
+          {
+            id: "05_candle_cpu_q8", num: "05", tags: ["cpu", "candle"],
+            tagText: "Pure-Rust GGUF · CPU ★", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CPU Q8_0 GGUF",
+            desc: "1 file .gguf duy nhất 179 MB (0 GPU, 0 ORT). Kernel AVX2 Q8_0 đạt ~5.8× realtime trên CPU, khởi động 178 ms, chỉ ~496 MB RAM.",
+            file: "./bench-v0.2.2/short/05_candle_cpu_q8.wav", ext: "WAV", sr: "48 kHz · 5.36 s",
+            m: [["Cold Load", "178 ms", true], ["Batch (RTF)", "0.93s (0.173)", true], ["Stream TTFA", "253 ms", true], ["Peak RAM", "496 MB", true]]
+          },
+          {
+            id: "06_candle_cpu_base", num: "06", tags: ["cpu", "candle"],
+            tagText: "Pure-Rust FP32 · CPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CPU Base FP32",
+            desc: "Trọng số gốc .safetensors FP32 không lượng tử hoá (0 ORT). Kernel SIMD mới nhanh hơn Python ONNX CPU và nhẹ RAM gấp đôi.",
+            file: "./bench-v0.2.2/short/06_candle_cpu_base.wav", ext: "WAV", sr: "48 kHz · 5.60 s",
+            m: [["Cold Load", "236 ms", true], ["Batch (RTF)", "1.64s (0.294)", true], ["Stream TTFA", "296 ms", false], ["Peak RAM", "719 MB", true]]
+          },
+          {
+            id: "09_nano_cpu_24k", num: "09", tags: ["cpu"],
+            tagText: "Siêu Nhẹ 24 kHz · CPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — v3-Nano 24 kHz CPU (Minh Quân)",
+            desc: "Flow-Matching 48M tham số cho VPS giá rẻ: đạt ~18× thời gian thực trên CPU với chỉ 365 MB RAM.",
+            file: "./bench-v0.2.2/short/09_nano_cpu_24k.wav", ext: "WAV", sr: "24 kHz · 5.85 s",
+            m: [["Cold Load", "692 ms", false], ["Batch (RTF)", "0.33s (0.056)", true], ["Stream TTFA", "321 ms", false], ["Peak RAM", "365 MB", true]]
+          },
+          {
+            id: "07_onnx_cpu_base", num: "07", tags: ["cpu"],
+            tagText: "Rust Dynamic ORT · CPU", tagClass: "tag-onnx",
+            title: "Rust v0.2.2 — ONNX Runtime CPU (base)",
+            desc: "Giải mã cửa sổ decode_step + nạp lazy decode_full mới của v0.2.2; TTFA streaming chỉ 220 ms trên CPU.",
+            file: "./bench-v0.2.2/short/07_onnx_cpu_base.wav", ext: "WAV", sr: "48 kHz · 5.44 s",
+            m: [["Cold Load", "1,725 ms", false], ["Batch (RTF)", "1.67s (0.307)", false], ["Stream TTFA", "220 ms", true], ["Peak RAM", "1,265 MB", false]]
+          },
+          {
+            id: "08_onnx_cpu_enhanced", num: "08", tags: ["cpu"],
+            tagText: "Enhanced Gated · CPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — ONNX Runtime CPU (enhanced)",
+            desc: "Checkpoint fine-tune nâng cao (blaze-voice-ai/vienue-v3-turbo-enhanced) chạy thuần CPU đa luồng.",
+            file: "./bench-v0.2.2/short/08_onnx_cpu_enhanced.wav", ext: "WAV", sr: "48 kHz · 5.52 s",
+            m: [["Cold Load", "1,732 ms", false], ["Batch (RTF)", "1.70s (0.308)", false], ["Stream TTFA", "223 ms", true], ["Peak RAM", "1,264 MB", false]]
+          },
+          {
+            id: "01_candle_cuda_base", num: "01", tags: ["gpu", "candle"],
+            tagText: "Pure-Rust BF16 · GPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CUDA BF16 (base)",
+            desc: "Backbone BF16 + Acoustic BF16 + MOSS 48 kHz thuần Rust chạy qua container :0.2.2-cuda12 (0 ORT, 0 suy hao INT8).",
+            file: "./bench-v0.2.2/short/01_candle_cuda_base.wav", ext: "WAV", sr: "48 kHz · 5.52 s",
+            m: [["Cold Load*", "6,082 ms", false], ["Batch (RTF)", "3.26s (0.590)", false], ["Stream TTFA*", "1,620 ms", false], ["RAM / VRAM", "782 / 453M", true]]
+          },
+          {
+            id: "02_candle_cuda_q8", num: "02", tags: ["gpu", "candle"],
+            tagText: "Pure-Rust Q8 · GPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CUDA Q8_0 GGUF (q8)",
+            desc: "Bản nén 1 file .gguf chạy trên CUDA qua container :0.2.2-cuda12, chỉ tiêu tốn 392 MB VRAM trên RTX 3060.",
+            file: "./bench-v0.2.2/short/02_candle_cuda_q8.wav", ext: "WAV", sr: "48 kHz · 5.44 s",
+            m: [["Cold Load*", "6,083 ms", false], ["Batch (RTF)", "3.10s (0.569)", false], ["Stream TTFA*", "1,232 ms", false], ["RAM / VRAM", "834 / 392M", true]]
+          },
+          {
+            id: "03_onnx_cuda_base", num: "03", tags: ["gpu"],
+            tagText: "Rust Dynamic ORT · GPU", tagClass: "tag-onnx",
+            title: "Rust v0.2.2 — ONNX Runtime CUDA (base)",
+            desc: "Chạy native Windows với ORT CUDAExecutionProvider trên RTX 3060; nạp model dưới 2 giây.",
+            file: "./bench-v0.2.2/short/03_onnx_cuda_base.wav", ext: "WAV", sr: "48 kHz · 5.36 s",
+            m: [["Cold Load", "1,921 ms", false], ["Batch (RTF)", "2.11s (0.394)", false], ["Stream TTFA", "444 ms", false], ["RAM / VRAM", "997 / 1.46G", false]]
+          },
+          {
+            id: "04_onnx_cuda_enhanced", num: "04", tags: ["gpu"],
+            tagText: "Enhanced Gated · GPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — ONNX Runtime CUDA (enhanced)",
+            desc: "Checkpoint fine-tune enhanced chạy native Windows trên RTX 3060 qua ONNX Runtime CUDA.",
+            file: "./bench-v0.2.2/short/04_onnx_cuda_enhanced.wav", ext: "WAV", sr: "48 kHz · 5.52 s",
+            m: [["Cold Load", "1,937 ms", false], ["Batch (RTF)", "2.17s (0.392)", false], ["Stream TTFA", "438 ms", false], ["RAM / VRAM", "996 / 1.34G", false]]
+          },
+          {
+            id: "10_python_pytorch_cuda", num: "10", tags: ["gpu", "python"],
+            tagText: "Đối Chiếu · PyTorch GPU", tagClass: "tag-python",
+            title: "Python vieneu 3.8.3 — PyTorch CUDA BF16",
+            desc: "Bản Python gốc chạy PyTorch 2.8 CUDA BF16 trên RTX 3060 (nặng ~5.5 GB venv, khởi động lạnh 17.4 s, 2.36 GB RAM).",
+            file: "./bench-v0.2.2/short/10_python_pytorch_cuda.wav", ext: "WAV", sr: "48 kHz · 5.12 s",
+            m: [["Cold Load", "17.42 s", false], ["Batch (RTF)", "1.25s (0.243)", true], ["Stream TTFA", "340 ms", false], ["RAM / VRAM", "2.36 / 1.58G", false]]
+          },
+          {
+            id: "11_python_onnx_cpu", num: "11", tags: ["cpu", "python"],
+            tagText: "Đối Chiếu · Python CPU", tagClass: "tag-python",
+            title: "Python vieneu 3.8.3 — ONNX CPU FP32",
+            desc: "Bản Python gốc chạy ONNX CPU FP32 trên cùng i7-14700F (khởi động lạnh 32.4 s, tiêu tốn 1.40 GB RAM).",
+            file: "./bench-v0.2.2/short/11_python_onnx_cpu.wav", ext: "WAV", sr: "48 kHz · 5.20 s",
+            m: [["Cold Load", "32.42 s", false], ["Batch (RTF)", "1.69s (0.326)", false], ["Stream TTFA", "169 ms", true], ["Peak RAM", "1,403 MB", false]]
+          }
+        ]
       },
-      {
-        id: "candle-cpu",
-        num: "02",
-        group: "candle",
-        tagText: "Pure-Rust Candle · CPU",
-        tagClass: "tag-candle",
-        title: "VieNeu-Rust v0.2.0 — Candle CPU Base (FP32)",
-        desc: "Chạy 100% thuần Rust từ .safetensors (FP32 đầy đủ cả Backbone lẫn Acoustic Decoder + MOSS 48 kHz), không cần cài ORT hay GPU.",
-        file: "./compare/02_candle_cpu_base.wav",
-        sr: "48 kHz · FP32",
-        dur: "6.56 s (615 KB)",
-        secs: "0.874",
-        rtf: "0.636 (Load 0.69s)"
+      long: {
+        quoteLabel: "Đoạn văn dài v0.2.2 (3 câu · 134 từ · số liệu & viết tắt Anh–Việt · seed = 42):",
+        quote: "“Hệ thống tổng hợp tiếng nói VieNeu phiên bản 0.2.2 được viết hoàn toàn bằng ngôn ngữ Rust, mang lại tốc độ khởi động chỉ hơn 200 mili giây và tiết kiệm gần một nửa bộ nhớ RAM so với trước đây. Nhờ bộ nhân tính toán SIMD tối ưu sâu cho cả kiến trúc x86 và ARM, ứng dụng có thể đọc mượt mà những đoạn văn bản dài hàng trăm từ ngay trên máy chủ CPU phổ thông mà không cần card đồ họa rời. Bên cạnh chất lượng âm thanh phòng thu 48 kHz sắc nét với 33 giọng đọc ba miền Bắc, Trung, Nam, hệ thống còn tích hợp sẵn máy chủ HTTP tương thích chuẩn OpenAI và tự động giải phóng bộ nhớ sau 20 giây nhàn rỗi.”",
+        meta: [
+          "🖥️ Intel Core i7-14700F (20C/28T) · 64 GB RAM · RTX 3060 12 GB",
+          "🎙️ Giọng: Hải Đăng (48 kHz) / Minh Quân (v3-Nano 24 kHz)",
+          "📀 Lossless PCM16 WAV gốc không nén (48 kHz / 24 kHz) · ~35.5 giây audio"
+        ],
+        filters: [
+          { id: "all", label: "Tất cả (11)" },
+          { id: "cpu", label: "Thuần CPU (6)" },
+          { id: "gpu", label: "GPU RTX 3060 (5)" },
+          { id: "candle", label: "Pure-Rust Candle (4)" },
+          { id: "python", label: "Python Đối Chiếu (2)" }
+        ],
+        tracks: [
+          {
+            id: "05_candle_cpu_q8", num: "05", tags: ["cpu", "candle"],
+            tagText: "Pure-Rust GGUF · CPU ★", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CPU Q8_0 GGUF",
+            desc: "Đọc đoạn dài 36s chỉ trong 6.10s (RTF 0.170 — nhanh hơn cả GPU single-stream & nhanh gấp 2.23× Python CPU), TTFA chỉ 245 ms, RAM 511 MB.",
+            file: "./bench-v0.2.2/long/05_candle_cpu_q8.wav", ext: "WAV", sr: "48 kHz · 35.98 s",
+            m: [["Cold Load", "176 ms", true], ["Batch (RTF)", "6.10s (0.170)", true], ["Stream TTFA", "245 ms", true], ["Peak RAM", "511 MB", true]]
+          },
+          {
+            id: "06_candle_cpu_base", num: "06", tags: ["cpu", "candle"],
+            tagText: "Pure-Rust FP32 · CPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CPU Base FP32",
+            desc: "FP32 nguyên bản ổn định đường dài (RTF 0.291), nhanh hơn Python ONNX CPU 30% và tốn chưa tới 1/3 RAM (725 MB vs 2.36 GB).",
+            file: "./bench-v0.2.2/long/06_candle_cpu_base.wav", ext: "WAV", sr: "48 kHz · 35.53 s",
+            m: [["Cold Load", "239 ms", true], ["Batch (RTF)", "10.52s (0.291)", true], ["Stream TTFA", "310 ms", false], ["Peak RAM", "725 MB", true]]
+          },
+          {
+            id: "09_nano_cpu_24k", num: "09", tags: ["cpu"],
+            tagText: "Siêu Nhẹ 24 kHz · CPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — v3-Nano 24 kHz CPU (Minh Quân)",
+            desc: "Đọc xong 39 giây audio chỉ trong 2.12 giây trên thuần CPU (RTF 0.054 — ~18.5× realtime) với vỏn vẹn 390 MB RAM.",
+            file: "./bench-v0.2.2/long/09_nano_cpu_24k.wav", ext: "WAV", sr: "24 kHz · 39.04 s",
+            m: [["Cold Load", "684 ms", false], ["Batch (RTF)", "2.12s (0.054)", true], ["Stream TTFA", "326 ms", false], ["Peak RAM", "390 MB", true]]
+          },
+          {
+            id: "07_onnx_cpu_base", num: "07", tags: ["cpu"],
+            tagText: "Rust Dynamic ORT · CPU", tagClass: "tag-onnx",
+            title: "Rust v0.2.2 — ONNX Runtime CPU (base)",
+            desc: "Streaming 48 chunks mượt mà (TTFA 248 ms), nhanh hơn Python ONNX CPU và tiết kiệm >1 GB RAM ở văn bản dài.",
+            file: "./bench-v0.2.2/long/07_onnx_cpu_base.wav", ext: "WAV", sr: "48 kHz · 36.40 s",
+            m: [["Cold Load", "1,766 ms", false], ["Batch (RTF)", "12.24s (0.336)", false], ["Stream TTFA", "248 ms", true], ["Peak RAM", "1,299 MB", false]]
+          },
+          {
+            id: "08_onnx_cpu_enhanced", num: "08", tags: ["cpu"],
+            tagText: "Enhanced Gated · CPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — ONNX Runtime CPU (enhanced)",
+            desc: "Nghe rõ sắc thái ngắt nghỉ tự nhiên của bản fine-tune Enhanced trên đoạn văn dài đa câu pha tiếng Anh.",
+            file: "./bench-v0.2.2/long/08_onnx_cpu_enhanced.wav", ext: "WAV", sr: "48 kHz · 35.66 s",
+            m: [["Cold Load", "1,766 ms", false], ["Batch (RTF)", "12.16s (0.341)", false], ["Stream TTFA", "248 ms", true], ["Peak RAM", "1,301 MB", false]]
+          },
+          {
+            id: "01_candle_cuda_base", num: "01", tags: ["gpu", "candle"],
+            tagText: "Pure-Rust BF16 · GPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CUDA BF16 (base)",
+            desc: "Trọng số BF16 nguyên bản chạy trên RTX 3060 (:0.2.2-cuda12): Streaming toàn bài 12.87s (nhanh hơn Python PyTorch Streaming 15.04s), chỉ 717 MB VRAM.",
+            file: "./bench-v0.2.2/long/01_candle_cuda_base.wav", ext: "WAV", sr: "48 kHz · 35.14 s",
+            m: [["Cold Load*", "6,075 ms", false], ["Batch (RTF)", "12.86s (0.366)", false], ["Stream Total", "12.87 s", true], ["RAM / VRAM", "798 / 717M", true]]
+          },
+          {
+            id: "02_candle_cuda_q8", num: "02", tags: ["gpu", "candle"],
+            tagText: "Pure-Rust Q8 · GPU", tagClass: "tag-candle",
+            title: "Rust v0.2.2 — Candle CUDA Q8_0 GGUF (q8)",
+            desc: "GGUF Q8_0 chạy trên CUDA RTX 3060, dùng ít VRAM nhất trong các chế độ GPU (chỉ 648 MB VRAM cho đoạn 35.3s).",
+            file: "./bench-v0.2.2/long/02_candle_cuda_q8.wav", ext: "WAV", sr: "48 kHz · 35.30 s",
+            m: [["Cold Load*", "5,926 ms", false], ["Batch (RTF)", "13.62s (0.386)", false], ["Stream Total", "13.77 s", false], ["RAM / VRAM", "836 / 648M", true]]
+          },
+          {
+            id: "03_onnx_cuda_base", num: "03", tags: ["gpu"],
+            tagText: "Rust Dynamic ORT · GPU", tagClass: "tag-onnx",
+            title: "Rust v0.2.2 — ONNX Runtime CUDA (base)",
+            desc: "Native Windows ORT CUDA trên RTX 3060: nạp <2s, tổng hợp 35.2s audio trong 12.24s (TTFA 428 ms).",
+            file: "./bench-v0.2.2/long/03_onnx_cuda_base.wav", ext: "WAV", sr: "48 kHz · 35.16 s",
+            m: [["Cold Load", "1,996 ms", false], ["Batch (RTF)", "12.24s (0.348)", false], ["Stream TTFA", "428 ms", false], ["RAM / VRAM", "1.08 / 1.47G", false]]
+          },
+          {
+            id: "04_onnx_cuda_enhanced", num: "04", tags: ["gpu"],
+            tagText: "Enhanced Gated · GPU", tagClass: "tag-variant",
+            title: "Rust v0.2.2 — ONNX Runtime CUDA (enhanced)",
+            desc: "Checkpoint fine-tune Enhanced trên RTX 3060 native Windows: giữ tốc độ ổn định RTF 0.351 suốt 34.9s audio.",
+            file: "./bench-v0.2.2/long/04_onnx_cuda_enhanced.wav", ext: "WAV", sr: "48 kHz · 34.86 s",
+            m: [["Cold Load", "1,838 ms", false], ["Batch (RTF)", "12.24s (0.351)", false], ["Stream TTFA", "430 ms", false], ["RAM / VRAM", "1.05 / 1.47G", false]]
+          },
+          {
+            id: "10_python_pytorch_cuda", num: "10", tags: ["gpu", "python"],
+            tagText: "Đối Chiếu · PyTorch GPU", tagClass: "tag-python",
+            title: "Python vieneu 3.8.3 — PyTorch CUDA BF16",
+            desc: "Batch đa chunk GPU cực nhanh (2.03s nhờ static batching), nhưng Streaming toàn bài mất 15.04s và nạp lạnh 11.56s (2.39 GB RAM).",
+            file: "./bench-v0.2.2/long/10_python_pytorch_cuda.wav", ext: "WAV", sr: "48 kHz · 34.41 s",
+            m: [["Cold Load", "11.56 s", false], ["Batch (RTF)", "2.03s (0.059)", true], ["Stream Total", "15.04 s", false], ["RAM / VRAM", "2.39 / 1.54G", false]]
+          },
+          {
+            id: "11_python_onnx_cpu", num: "11", tags: ["cpu", "python"],
+            tagText: "Đối Chiếu · Python CPU", tagClass: "tag-python",
+            title: "Python vieneu 3.8.3 — ONNX CPU FP32",
+            desc: "Bản Python CPU gốc: chậm hơn Rust Candle Q8_0 tới 2.23× (13.61s vs 6.10s) và phình RAM lên 2.36 GB khi đọc đoạn dài.",
+            file: "./bench-v0.2.2/long/11_python_onnx_cpu.wav", ext: "WAV", sr: "48 kHz · 35.83 s",
+            m: [["Cold Load", "8.86 s", false], ["Batch (RTF)", "13.61s (0.380)", false], ["Stream TTFA", "255 ms", false], ["Peak RAM", "2,365 MB", false]]
+          }
+        ]
       },
-      {
-        id: "candle-q8",
-        num: "03",
-        group: "candle",
-        tagText: "Pure-Rust GGUF · 179 MB",
-        tagClass: "tag-candle",
-        title: "VieNeu-Rust v0.2.0 — Candle CPU Q8_0 GGUF",
-        desc: "1 tệp .gguf duy nhất 179 MB tích hợp sẵn cả model Q8_0 + MOSS F16 + tokenizer. Khởi động 0.21s, tốn chỉ ~625 MB RAM, 0 cần ORT.",
-        file: "./compare/03_candle_cpu_q8_gguf.wav",
-        sr: "48 kHz · Q8_0",
-        dur: "6.48 s (608 KB)",
-        secs: "0.849",
-        rtf: "0.338 (Load 0.21s)"
-      },
-      {
-        id: "enhanced",
-        num: "04",
-        group: "variant",
-        tagText: "Model Variant · Gated",
-        tagClass: "tag-variant",
-        title: "VieNeu-Rust v0.2.0 — v3-Turbo Enhanced (48 kHz)",
-        desc: "Checkpoint fine-tune nâng cao (blaze-voice-ai/vienue-v3-turbo-enhanced) cải thiện sắc thái tự nhiên và ngữ điệu câu dài.",
-        file: "./compare/04_enhanced_48k.wav",
-        sr: "48 kHz · Enhanced",
-        dur: "6.40 s (600 KB)",
-        secs: "0.874",
-        rtf: "0.365"
-      },
-      {
-        id: "nano-24k",
-        num: "05",
-        group: "variant",
-        tagText: "Siêu Nhẹ VPS · 48M",
-        tagClass: "tag-variant",
-        title: "VieNeu-Rust v0.2.0 — VieNeu-TTS-v3-Nano (24 kHz CPU)",
-        desc: "Kiến trúc Flow-Matching Euler ODE 48M tham số tối ưu cho VPS 1–2 vCPU: nhanh gấp 9× thời gian thực trên CPU, chỉ ~357 MB RAM.",
-        file: "./compare/05_v3_nano_24k_cpu.wav",
-        sr: "24 kHz · 48M ODE",
-        dur: "6.91 s (324 KB)",
-        secs: "0.676*",
-        rtf: "0.109 (Load 0.68s)"
-      },
-      {
-        id: "onnx-cuda",
-        num: "06",
-        group: "onnx-py",
-        tagText: "Rust Dynamic ORT · GPU",
-        tagClass: "tag-onnx",
-        title: "VieNeu-Rust — ONNX Runtime CUDA",
-        desc: "Đồ thị onnx_update (Backbone FP32 + Acoustic INT8 + MOSS ONNX) chạy trên CUDAExecutionProvider; TTFA siêu thấp 154 ms.",
-        file: "./compare/06_rust_onnx_cuda.wav",
-        sr: "48 kHz · ORT CUDA",
-        dur: "6.24 s (585 KB)",
-        secs: "0.884",
-        rtf: "0.292 (TTFA 154ms)"
-      },
-      {
-        id: "onnx-cpu",
-        num: "07",
-        group: "onnx-py",
-        tagText: "Rust Dynamic ORT · CPU",
-        tagClass: "tag-onnx",
-        title: "VieNeu-Rust — ONNX Runtime CPU",
-        desc: "Đồ thị onnx_update chạy đa luồng AVX2/NEON bằng ONNX Runtime động, tương thích ngược hoàn toàn qua --backend onnx.",
-        file: "./compare/07_rust_onnx_cpu.wav",
-        sr: "48 kHz · ORT CPU",
-        dur: "5.68 s (533 KB)",
-        secs: "0.832",
-        rtf: "0.336 (TTFA 180ms)"
-      },
-      {
-        id: "python-pytorch",
-        num: "08",
-        group: "onnx-py",
-        tagText: "Đối Chiếu Gốc · PyTorch",
-        tagClass: "tag-python",
-        title: "Python vieneu 3.8.3 — PyTorch CUDA (BF16)",
-        desc: "Bản tham chiếu thượng nguồn chạy Python + PyTorch CUDA BF16 (~5.5 GB venv, cold start 7.20s, ~2.4–3.2 GB RAM).",
-        file: "./compare/08_python_pytorch_cuda.wav",
-        sr: "48 kHz · PT BF16",
-        dur: "6.24 s (585 KB)",
-        secs: "0.843",
-        rtf: "0.108 (Load 7.20s)"
-      },
-      {
-        id: "python-onnx",
-        num: "09",
-        group: "onnx-py",
-        tagText: "Đối Chiếu Gốc · Python",
-        tagClass: "tag-python",
-        title: "Python vieneu 3.8.3 — ONNX CPU",
-        desc: "Bản tham chiếu thượng nguồn chạy Python + onnxruntime CPU (cold start 4.66s, RTF 0.599).",
-        file: "./compare/09_python_onnx_cpu.wav",
-        sr: "48 kHz · Py ONNX",
-        dur: "6.72 s (630 KB)",
-        secs: "0.860",
-        rtf: "0.599 (Load 4.66s)"
+      v020: {
+        quoteLabel: "Lưu trữ câu mẫu v0.2.0 (seed = 42):",
+        quote: "“Xin chào các bạn, đây là bản thu tiếng Việt bốn mươi tám kilôhéc để so sánh trực tiếp chất lượng âm thanh giữa bốn chế độ chạy.”",
+        meta: [
+          "🖥️ Intel Core Gen 13 (6 luồng) + RTX 3060 12 GB",
+          "🎙️ Giọng: Hải Đăng (v3-Turbo) / Minh Quân (v3-Nano)",
+          "🗂️ Lưu trữ đối chiếu lịch sử v0.2.0"
+        ],
+        filters: [
+          { id: "all", label: "Tất cả (9)" },
+          { id: "candle", label: "Pure-Rust Candle (3)" },
+          { id: "variant", label: "Enhanced & v3-Nano (2)" },
+          { id: "onnx-py", label: "ONNX & Python (4)" }
+        ],
+        tracks: [
+          { id: "candle-cuda", num: "01", tags: ["candle"], tagText: "Pure-Rust Candle · GPU", tagClass: "tag-candle", title: "v0.2.0 — Candle CUDA (BF16)", desc: "Backbone BF16 + Acoustic BF16 + MOSS 48 kHz trên RTX 3060.", file: "./compare/01_candle_cuda_bf16.wav", ext: "WAV", sr: "48 kHz · 6.64 s", cols3: true, m: [["Thời lượng", "6.64 s", false], ["RTF", "0.337", false], ["SECS", "0.853", true]] },
+          { id: "candle-cpu", num: "02", tags: ["candle"], tagText: "Pure-Rust Candle · CPU", tagClass: "tag-candle", title: "v0.2.0 — Candle CPU Base (FP32)", desc: "Thuần Rust .safetensors FP32 trên CPU (trước kernel SIMD v0.2.2).", file: "./compare/02_candle_cpu_base.wav", ext: "WAV", sr: "48 kHz · 6.56 s", cols3: true, m: [["Thời lượng", "6.56 s", false], ["RTF", "0.636", false], ["SECS", "0.874", true]] },
+          { id: "candle-q8", num: "03", tags: ["candle"], tagText: "Pure-Rust GGUF · 179 MB", tagClass: "tag-candle", title: "v0.2.0 — Candle CPU Q8_0 GGUF", desc: "1 file .gguf 179 MB tích hợp model Q8_0 + MOSS F16.", file: "./compare/03_candle_cpu_q8_gguf.wav", ext: "WAV", sr: "48 kHz · 6.48 s", cols3: true, m: [["Thời lượng", "6.48 s", false], ["RTF", "0.338", false], ["SECS", "0.849", true]] },
+          { id: "enhanced", num: "04", tags: ["variant"], tagText: "Model Variant · Gated", tagClass: "tag-variant", title: "v0.2.0 — v3-Turbo Enhanced (48 kHz)", desc: "Checkpoint fine-tune nâng cao blaze-voice-ai/vienue-v3-turbo-enhanced.", file: "./compare/04_enhanced_48k.wav", ext: "WAV", sr: "48 kHz · 6.40 s", cols3: true, m: [["Thời lượng", "6.40 s", false], ["RTF", "0.365", false], ["SECS", "0.874", true]] },
+          { id: "nano-24k", num: "05", tags: ["variant"], tagText: "Siêu Nhẹ VPS · 48M", tagClass: "tag-variant", title: "v0.2.0 — v3-Nano (24 kHz CPU)", desc: "Flow-Matching 48M tối ưu cho VPS 1–2 vCPU (~357 MB RAM).", file: "./compare/05_v3_nano_24k_cpu.wav", ext: "WAV", sr: "24 kHz · 6.91 s", cols3: true, m: [["Thời lượng", "6.91 s", false], ["RTF", "0.109", true], ["SECS", "0.676*", false]] },
+          { id: "onnx-cuda", num: "06", tags: ["onnx-py"], tagText: "Rust Dynamic ORT · GPU", tagClass: "tag-onnx", title: "v0.2.0 — ONNX Runtime CUDA", desc: "Đồ thị onnx_update trên CUDAExecutionProvider; TTFA 154 ms.", file: "./compare/06_rust_onnx_cuda.wav", ext: "WAV", sr: "48 kHz · 6.24 s", cols3: true, m: [["Thời lượng", "6.24 s", false], ["RTF", "0.292", false], ["SECS", "0.884", true]] },
+          { id: "onnx-cpu", num: "07", tags: ["onnx-py"], tagText: "Rust Dynamic ORT · CPU", tagClass: "tag-onnx", title: "v0.2.0 — ONNX Runtime CPU", desc: "Đồ thị onnx_update đa luồng AVX2/NEON bằng ONNX Runtime động.", file: "./compare/07_rust_onnx_cpu.wav", ext: "WAV", sr: "48 kHz · 5.68 s", cols3: true, m: [["Thời lượng", "5.68 s", false], ["RTF", "0.336", false], ["SECS", "0.832", true]] },
+          { id: "python-pytorch", num: "08", tags: ["onnx-py"], tagText: "Đối Chiếu Gốc · PyTorch", tagClass: "tag-python", title: "Python 3.8.3 — PyTorch CUDA (BF16)", desc: "Bản tham chiếu thượng nguồn Python + PyTorch CUDA BF16.", file: "./compare/08_python_pytorch_cuda.wav", ext: "WAV", sr: "48 kHz · 6.24 s", cols3: true, m: [["Thời lượng", "6.24 s", false], ["RTF", "0.108", true], ["SECS", "0.843", true]] },
+          { id: "python-onnx", num: "09", tags: ["onnx-py"], tagText: "Đối Chiếu Gốc · Python", tagClass: "tag-python", title: "Python 3.8.3 — ONNX CPU", desc: "Bản tham chiếu thượng nguồn Python + onnxruntime CPU.", file: "./compare/09_python_onnx_cpu.wav", ext: "WAV", sr: "48 kHz · 6.72 s", cols3: true, m: [["Thời lượng", "6.72 s", false], ["RTF", "0.599", false], ["SECS", "0.860", true]] }
+        ]
       }
-    ];
+    };
 
     const grid = document.getElementById("cardsGrid");
+    const quoteBox = document.getElementById("quoteBox");
+    const metaStrip = document.getElementById("metaStrip");
+    const filtersBar = document.getElementById("filtersBar");
     const statusText = document.getElementById("statusText");
+
+    let currentDataset = "short";
+    let currentFilter = "all";
     const audioMap = new Map();
-    const btnMap = new Map();
     const cardMap = new Map();
 
     function stopOthers(activeId) {
@@ -520,13 +680,50 @@
       }
     }
 
-    function renderCards() {
+    function applyFilter(filterId) {
+      currentFilter = filterId;
+      filtersBar.querySelectorAll(".filter-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.filter === filterId);
+      });
+      for (const card of cardMap.values()) {
+        const tags = (card.dataset.tags || "").split(",");
+        card.style.display = (filterId === "all" || tags.includes(filterId)) ? "flex" : "none";
+      }
+    }
+
+    function renderDataset(dsKey) {
+      stopOthers(null);
+      currentDataset = dsKey;
+      currentFilter = "all";
+      audioMap.clear();
+      cardMap.clear();
+
+      document.querySelectorAll(".dataset-tab").forEach((tab) => {
+        tab.classList.toggle("active", tab.dataset.dataset === dsKey);
+      });
+
+      const ds = DATASETS[dsKey];
+      quoteBox.innerHTML = `<strong>${ds.quoteLabel}</strong> ${ds.quote}`;
+      metaStrip.innerHTML = ds.meta.map((m) => `<span class="meta-chip">${m}</span>`).join("");
+
+      filtersBar.innerHTML = ds.filters.map((f, idx) =>
+        `<button class="filter-btn ${idx === 0 ? "active" : ""}" data-filter="${f.id}">${f.label}</button>`
+      ).join("");
+      filtersBar.querySelectorAll(".filter-btn").forEach((btn) => {
+        btn.addEventListener("click", () => applyFilter(btn.dataset.filter));
+      });
+
       grid.innerHTML = "";
-      for (const t of TRACKS) {
+      for (const t of ds.tracks) {
         const card = document.createElement("article");
         card.className = "card";
         card.id = t.id;
-        card.dataset.group = t.group;
+        card.dataset.tags = t.tags.join(",");
+
+        const metricsHtml = t.m.map(([lbl, val, isGood]) =>
+          `<div><span class="metric-label">${lbl}</span><span class="metric-val ${isGood ? "good" : ""}">${val}</span></div>`
+        ).join("");
+
         card.innerHTML = `
           <div class="card-head">
             <div>
@@ -536,16 +733,12 @@
             <span class="tag ${t.tagClass}">${t.tagText}</span>
           </div>
           <p class="card-desc">${t.desc}</p>
-          <div class="metrics">
-            <div><span class="metric-label">Thời lượng</span><span class="metric-val">${t.dur.split(" ")[0]} s</span></div>
-            <div><span class="metric-label">Tốc độ (RTF)</span><span class="metric-val">${t.rtf.split(" ")[0]}</span></div>
-            <div><span class="metric-label">Giống giọng (SECS)</span><span class="metric-val good">${t.secs}</span></div>
-          </div>
+          <div class="metrics ${t.cols3 ? "cols-3" : ""}">${metricsHtml}</div>
           <div class="player-row">
-            <audio controls preload="metadata" src="${t.file}"></audio>
+            <audio controls preload="none" src="${t.file}"></audio>
             <div class="action-row">
               <button class="play-btn" type="button">▶ Phát ngay</button>
-              <a class="wav-link" href="${t.file}" target="_blank" rel="noopener">Mở WAV</a>
+              <a class="wav-link" href="${t.file}" target="_blank" rel="noopener">Mở ${t.ext}</a>
             </div>
           </div>
         `;
@@ -582,48 +775,59 @@
         });
 
         audioMap.set(t.id, audio);
-        btnMap.set(t.id, btn);
         cardMap.set(t.id, card);
         grid.appendChild(card);
       }
+
+      statusText.textContent = "Sẵn sàng — chọn 1 mẫu để phát trực tiếp";
     }
 
-    document.querySelectorAll(".filter-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".filter-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        const filter = btn.dataset.filter;
-        for (const card of cardMap.values()) {
-          card.style.display = (filter === "all" || card.dataset.group === filter) ? "flex" : "none";
-        }
+    document.querySelectorAll(".dataset-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const key = tab.dataset.dataset;
+        history.replaceState(null, "", `#${key}`);
+        renderDataset(key);
       });
     });
 
-    function focusHashTrack() {
-      const hash = (window.location.hash || "").replace(/^#/, "").trim();
-      for (const card of cardMap.values()) card.classList.remove("targeted");
-      if (!hash || !cardMap.has(hash)) return;
-
-      // Ensure visible even if filtered
-      document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
-      for (const card of cardMap.values()) card.style.display = "flex";
-
-      const targetCard = cardMap.get(hash);
-      const targetAudio = audioMap.get(hash);
-      targetCard.classList.add("targeted");
-      targetCard.scrollIntoView({ behavior: "smooth", block: "center" });
-      if (targetAudio) {
-        stopOthers(hash);
-        targetAudio.play().catch(() => {
-          statusText.textContent = "Đã trỏ đúng mẫu bạn chọn — bấm nút ▶ Phát ngay để nghe!";
-        });
+    function handleHash() {
+      const raw = (window.location.hash || "").replace(/^#/, "").trim();
+      if (!raw) {
+        renderDataset("short");
+        return;
+      }
+      if (DATASETS[raw]) {
+        renderDataset(raw);
+        return;
+      }
+      // Support legacy v0.2.0 track hashes (e.g. #candle-cuda) or dataset:track (#long:05_candle_cpu_q8)
+      let targetDs = currentDataset;
+      let trackId = raw;
+      if (raw.includes(":")) {
+        const parts = raw.split(":");
+        if (DATASETS[parts[0]]) {
+          targetDs = parts[0];
+          trackId = parts[1];
+        }
+      } else {
+        for (const [k, ds] of Object.entries(DATASETS)) {
+          if (ds.tracks.some((t) => t.id === raw)) {
+            targetDs = k;
+            break;
+          }
+        }
+      }
+      renderDataset(targetDs);
+      if (cardMap.has(trackId)) {
+        applyFilter("all");
+        const c = cardMap.get(trackId);
+        c.classList.add("targeted");
+        c.scrollIntoView({ behavior: "smooth", block: "center" });
       }
     }
 
-    renderCards();
-    window.addEventListener("hashchange", focusHashTrack);
-    window.addEventListener("DOMContentLoaded", focusHashTrack);
-    focusHashTrack();
+    window.addEventListener("hashchange", handleHash);
+    handleHash();
   </script>
 </body>
 </html>

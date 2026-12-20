@@ -86,7 +86,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 - Ghim vào 1 core (VPS bị giới hạn CPU, issue #2): q8 trên Windows `110 s → 2.9 s`, trên Linux x64 `43 s → 7.4 s`.
 - Máy ảo dùng chung nên số đo dao động giữa các lần chạy (macOS từng chênh gần 2×); hãy so tỉ lệ cũ / mới / Python trong cùng một lần chạy.
 - **Nghe audio mẫu và xem số liệu đầy đủ** (từng nền tảng, Rust cũ/mới/Python, chạy ghim 1 core): [docs/bench](docs/bench/README.md) · [trang nghe trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/bench/).
-- Số đo trên GPU RTX 3060 và 9 mẫu âm thanh so sánh chất lượng của `v0.2.0`: [docs/BENCHMARK-v0.2.0.md](docs/BENCHMARK-v0.2.0.md) · [Studio nghe A/B](https://vuisme.github.io/VieNeu-TTS-Rust/).
+- **Số đo thực chiến `v0.2.2` (văn bản ngắn ~5.4s & đoạn dài ~35.5s trên i7-14700F + RTX 3060, đủ 11 chế độ):** [docs/BENCHMARK-v0.2.2.md](docs/BENCHMARK-v0.2.2.md) · [🎧 Studio nghe so sánh trực tiếp A/B](https://vuisme.github.io/VieNeu-TTS-Rust/) *(lưu trữ v0.2.0: [docs/BENCHMARK-v0.2.0.md](docs/BENCHMARK-v0.2.0.md))*.
 
 ---
 
