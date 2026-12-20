@@ -307,8 +307,27 @@
 
     .t-desc { grid-area: desc; margin: 0; font-size: 0.86rem; color: var(--muted); }
 
+    .t-actions { grid-area: wav; display: flex; align-items: center; gap: 8px; }
+
+    .t-pick {
+      background: none;
+      color: var(--cyan);
+      border: 1px solid rgba(34, 211, 238, 0.4);
+      border-radius: 9px;
+      padding: 8px 10px;
+      min-width: 76px;
+      font: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .t-pick:hover { background: rgba(34, 211, 238, 0.12); }
+    .t-pick.active { background: var(--cyan); border-color: var(--cyan); color: #0b0f19; }
+    .t-pick:disabled { opacity: 0.35; cursor: not-allowed; }
+
     .wav-link {
-      grid-area: wav;
       color: var(--muted);
       text-decoration: none;
       font-size: 0.78rem;
@@ -363,15 +382,133 @@
     .view-grid .track.playing { border-color: var(--green); }
     .view-grid .track.targeted { border-color: var(--accent); }
 
-    .player {
+    .dock {
       position: fixed;
       inset: auto 0 0;
       z-index: 10;
       background: var(--surface-2);
-      border-top: 1px solid var(--border);
       box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
-      padding: 10px 18px calc(10px + env(safe-area-inset-bottom));
+      padding-bottom: env(safe-area-inset-bottom);
     }
+
+    .player, .tray { border-top: 1px solid var(--border); padding: 10px 18px; }
+    .tray[hidden] { display: none; }
+
+    .tray-inner {
+      max-width: 1124px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      font-size: 0.88rem;
+    }
+
+    .tray-text { flex: 1 1 180px; }
+
+    .primary-btn {
+      background: var(--accent);
+      color: #0b0f19;
+      border: 0;
+      border-radius: 10px;
+      padding: 11px 18px;
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .primary-btn:hover { filter: brightness(1.1); }
+    .primary-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .compare {
+      width: min(860px, calc(100vw - 32px));
+      max-height: calc(100dvh - 40px);
+      padding: 0;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+    }
+
+    .compare::backdrop { background: rgba(4, 7, 14, 0.75); }
+    body:has(.compare[open]) { overflow: hidden; }
+
+    .cmp-top {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+    }
+
+    .cmp-head { display: flex; justify-content: space-between; align-items: center; }
+    .cmp-head h2 { margin: 0; font-size: 1.1rem; }
+
+    .cmp-switch { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; margin: 8px 0 10px; }
+
+    .cmp-switch button {
+      min-height: 48px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font: inherit;
+      font-size: 1.1rem;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .cmp-switch button:hover { border-color: var(--green); }
+    .cmp-switch button.active { background: var(--green); border-color: var(--green); color: #0b0f19; }
+
+    .cmp-transport { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+    .cmp-transport .t-play { grid-area: auto; }
+    .cmp-transport.playing .t-play { background: var(--green); }
+    .cmp-transport.playing .i-pause { display: block; }
+    .cmp-transport.playing .i-play { display: none; }
+    .cmp-transport input { width: 100%; height: 28px; margin: 0; accent-color: var(--green); cursor: pointer; }
+    .cmp-time { font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .cmp-hint { margin: 8px 0 0; font-size: 0.82rem; color: var(--muted); }
+
+    .cmp-body { padding: 8px 20px 22px; }
+
+    .cmp-item {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr) 40px;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 0;
+    }
+
+    .cmp-item .player-close { grid-area: auto; }
+    .cmp-item + .cmp-item { border-top: 1px solid var(--border); }
+    .cmp-item strong { display: block; font-size: 0.93rem; line-height: 1.35; }
+    .cmp-item span { font-size: 0.8rem; color: var(--muted); }
+    .cmp-letter { font-size: 1.05rem; font-weight: 800; text-align: center; }
+    .cmp-item.on .cmp-letter { color: var(--green); }
+
+    .cmp-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 20px 32px; margin-top: 14px; }
+    .cmp-metric h3 { margin: 0 0 6px; font-size: 0.9rem; }
+    .cmp-metric h3 small { font-weight: 500; color: var(--muted); }
+
+    .cmp-row {
+      display: grid;
+      grid-template-columns: 18px minmax(0, 1fr) 112px;
+      align-items: center;
+      gap: 10px;
+      min-height: 26px;
+      font-size: 0.84rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cmp-row b { color: var(--muted); }
+    .cmp-row .t-bar { margin: 0; }
+    .cmp-row.best .t-bar i { background: var(--green); }
+    .cmp-row.best .cmp-val { color: #34d399; font-weight: 700; }
+    .cmp-val small { color: var(--muted); font-weight: 500; }
+    .cmp-note { margin: 18px 0 0; font-size: 0.8rem; color: var(--muted); }
 
     .player[hidden] { display: none; }
 
@@ -402,7 +539,6 @@
     }
 
     .player-close:hover { color: var(--text); background: rgba(255, 255, 255, 0.07); }
-    body.has-player { padding-bottom: 110px; }
 
     @media (max-width: 960px) {
       .view-list .track {
@@ -431,7 +567,13 @@
       .view-switch button { flex: 1; padding: 11px; }
       .player { padding-left: 12px; padding-right: 12px; }
       .player-inner { grid-template: "info close" auto "audio audio" auto / minmax(0, 1fr) 40px; }
-      body.has-player { padding-bottom: 150px; }
+      .tray { padding-left: 12px; padding-right: 12px; }
+      .tray-text { flex-basis: 100%; }
+      .tray .primary-btn { flex: 1; }
+      .t-actions { flex-direction: column; align-items: stretch; gap: 6px; }
+      .compare { width: 100vw; max-width: none; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
+      .cmp-top { padding: 10px 14px; }
+      .cmp-body { padding: 6px 14px 24px; }
     }
 
     footer {
@@ -472,7 +614,7 @@
       </div>
 
       <p class="subtitle">
-        Nghe và so sánh các chế độ chạy của VieNeu-TTS-Rust (WAV gốc không nén). Chọn máy đo và độ dài văn bản để lọc; bấm lại để bỏ chọn. Không chọn gì thì hiện toàn bộ mẫu.
+        Nghe và so sánh các chế độ chạy của VieNeu-TTS-Rust (WAV gốc không nén). Chọn máy đo và độ dài văn bản để lọc; bấm lại để bỏ chọn. Không chọn gì thì hiện toàn bộ mẫu. Bấm <strong>So sánh</strong> ở 2–4 mẫu để nghe đối chiếu.
       </p>
 
       <div class="picker">
@@ -496,7 +638,7 @@
       </div>
     </div>
     <span class="group-count" id="countText" role="status"></span>
-    <button class="clear-btn" id="clearBtn" type="button" hidden>Bỏ chọn tất cả</button>
+    <button class="clear-btn" id="clearBtn" type="button" hidden>Bỏ bộ lọc</button>
 
     <main id="groups" class="view-list"></main>
 
@@ -506,12 +648,42 @@
     </footer>
   </div>
 
+  <dialog class="compare" id="compare" aria-labelledby="cmpTitle">
+    <div class="cmp-top">
+      <div class="cmp-head">
+        <h2 id="cmpTitle">So sánh mẫu</h2>
+        <button class="player-close" id="cmpClose" type="button" aria-label="Đóng so sánh">✕</button>
+      </div>
+      <div class="cmp-switch" id="cmpSwitch" role="group" aria-label="Chọn mẫu đang nghe"></div>
+      <div class="cmp-transport" id="cmpTransport">
+        <button class="t-play" id="cmpPlay" type="button" aria-label="Phát">
+          <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>
+        </button>
+        <input id="cmpSeek" type="range" min="0" max="1000" value="0" aria-label="Vị trí phát" />
+        <span class="cmp-time" id="cmpTime"></span>
+      </div>
+      <p class="cmp-hint" id="cmpHint" role="status"></p>
+    </div>
+    <div class="cmp-body" id="cmpBody"></div>
+  </dialog>
+
+  <div class="dock" id="dock">
+  <div class="tray" id="tray" role="region" aria-label="Mẫu đã chọn để so sánh" hidden>
+    <div class="tray-inner">
+      <span class="tray-text" id="trayText" role="status"></span>
+      <button class="clear-btn" id="trayClear" type="button">Xoá chọn</button>
+      <button class="primary-btn" id="trayOpen" type="button">Mở so sánh</button>
+    </div>
+  </div>
   <div class="player" id="player" role="region" aria-label="Trình phát" hidden>
     <div class="player-inner">
       <div class="player-info"><strong id="playerTitle"></strong><span id="playerSub"></span></div>
       <audio id="audio" controls preload="none"></audio>
       <button class="player-close" id="playerClose" type="button" aria-label="Đóng trình phát">✕</button>
     </div>
+  </div>
+
   </div>
 
   <script>
@@ -927,7 +1099,10 @@
             <div class="t-bar"><i style="width:${(speed / maxSpeed * 100).toFixed(1)}%"></i></div>
           </div>
           <div class="t-metrics">${metrics}</div>
-          <a class="wav-link" href="${t.file}" target="_blank" rel="noopener" aria-label="Mở file WAV: ${t.name}">WAV</a>
+          <div class="t-actions">
+            <button class="t-pick" type="button" aria-label="Chọn để so sánh: ${t.name}">So sánh</button>
+            <a class="wav-link" href="${t.file}" target="_blank" rel="noopener" aria-label="Mở file WAV: ${t.name}">WAV</a>
+          </div>
         </article>`;
     }
 
@@ -970,6 +1145,7 @@
           </section>`;
       }).join("");
       markPlaying();
+      markPicks();
     }
 
     function markPlaying() {
@@ -992,7 +1168,6 @@
       $("playerTitle").textContent = current.name;
       $("playerSub").textContent = [MACHINES[current.machine].name, TEXTS[current.text]].filter(Boolean).join(" · ");
       player.hidden = false;
-      document.body.classList.add("has-player");
       audio.play().catch(() => {});
     }
 
@@ -1006,7 +1181,6 @@
       current = null;
       audio.removeAttribute("src");
       player.hidden = true;
-      document.body.classList.remove("has-player");
       markPlaying();
     });
 
@@ -1018,7 +1192,7 @@
 
     document.addEventListener("click", (e) => {
       const btn = e.target.closest("button");
-      if (!btn) return;
+      if (!btn || compare.contains(btn)) return;
       const { machine, text, cat, view } = btn.dataset;
       if (btn.classList.contains("t-play")) {
         toggleTrack(btn.closest(".track").id);
@@ -1043,11 +1217,208 @@
       render();
     });
 
-    // "#i7", "#all-long", "#laptop-short", "#long:05_candle_cpu_q8" and the old v0.2.0 track hashes ("#candle-cuda").
+    // ---- Compare: pick 2-4 tracks, switch between them at the same point, read metrics side by side ----
+    const MAX_PICKS = 4;
+    const LETTERS = "ABCD";
+    const compare = $("compare");
+    let picks = [];
+    let cmp = null; // { tracks, audios, active, sameText } while the dialog is open
+
+    const num = (s) => Number(s.replace(/[^\d.]/g, ""));
+    const toMs = (s) => num(s) * (/ms/.test(s) ? 1 : 1000);
+    const field = (t, re) => t.m.find(([label]) => re.test(label))?.[1];
+    // "997 / 1.46G" is RAM / VRAM; RAM has no unit there, so small numbers are GB.
+    const ramVram = (t) => field(t, /^RAM \/ VRAM/)?.split(" / ");
+    const METRICS = [
+      { name: "Tốc độ sinh", higher: true, get: (t) => [1 / t.rtf, `${(1 / t.rtf).toFixed(1)}× realtime`] },
+      { name: "Nạp model", get: (t) => { const v = field(t, /^Cold Load/); return v && [toMs(v), v, /^Cold Load\*/]; } },
+      { name: "Ra tiếng đầu tiên (TTFA)", get: (t) => { const v = field(t, /^Stream TTFA/); return v && [toMs(v), v, /^Stream TTFA\*/]; } },
+      {
+        name: "RAM cao nhất",
+        get: (t) => {
+          const v = field(t, /^Peak RAM/);
+          if (v) return [num(v), v];
+          const ram = ramVram(t)?.[0];
+          return ram && (num(ram) < 100 ? [num(ram) * 1024, `${ram} GB`] : [num(ram), `${ram} MB`]);
+        }
+      },
+      {
+        name: "VRAM",
+        get: (t) => {
+          const v = ramVram(t)?.[1];
+          return v && [num(v) * (/G/.test(v) ? 1024 : 1), v.replace(/([GM])$/, " $1B")];
+        }
+      },
+      { name: "SECS", higher: true, get: (t) => { const v = field(t, /^SECS/); return v && [num(v), v]; } }
+    ];
+
+    function markPicks() {
+      document.querySelectorAll(".track").forEach((el) => {
+        const i = picks.indexOf(el.id);
+        const btn = el.querySelector(".t-pick");
+        mark(btn, i >= 0);
+        btn.textContent = i >= 0 ? `✓ Mẫu ${LETTERS[i]}` : "So sánh";
+        btn.disabled = i < 0 && picks.length >= MAX_PICKS;
+      });
+      $("tray").hidden = !picks.length;
+      $("trayOpen").disabled = picks.length < 2;
+      $("trayText").textContent = picks.length < 2
+        ? "Đã chọn 1 mẫu. Chọn thêm ít nhất 1 mẫu nữa để so sánh."
+        : `Đã chọn ${picks.length}/${MAX_PICKS} mẫu.`;
+    }
+
+    const place = (t) => [MACHINES[t.machine].name, TEXTS[t.text]].filter(Boolean).join(" · ");
+    const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+    function metricHtml({ name, higher, get }) {
+      const vals = cmp.tracks.map((t) => {
+        const v = get(t);
+        return v && { n: v[0], text: v[1] + (v[2] && t.m.some(([label]) => v[2].test(label)) ? "*" : "") };
+      });
+      const known = vals.filter(Boolean).map((v) => v.n);
+      if (!known.length) return "";
+      const best = higher ? Math.max(...known) : Math.min(...known);
+      const max = Math.max(...known);
+      const rows = vals.map((v, i) => {
+        if (!v) return `<div class="cmp-row"><b>${LETTERS[i]}</b><span></span><span class="cmp-val"><small>không có</small></span></div>`;
+        const isBest = known.length > 1 && v.n === best;
+        return `
+          <div class="cmp-row ${isBest ? "best" : ""}">
+            <b>${LETTERS[i]}</b>
+            <div class="t-bar"><i style="width:${(v.n / max * 100).toFixed(1)}%"></i></div>
+            <span class="cmp-val">${v.text}</span>
+          </div>`;
+      }).join("");
+      return `<section class="cmp-metric"><h3>${name} <small>· ${higher ? "cao hơn là tốt hơn" : "thấp hơn là tốt hơn"}</small></h3>${rows}</section>`;
+    }
+
+    function openCompare() {
+      audio.pause();
+      stopCompare();
+      const tracks = picks.map((uid) => TRACKS.find((t) => t.uid === uid));
+      const self = cmp = {
+        tracks,
+        active: 0,
+        sameText: new Set(tracks.map((t) => t.text)).size === 1,
+        audios: tracks.map((t) => Object.assign(new Audio(), { preload: "auto", src: t.file }))
+      };
+      self.audios.forEach((a, i) => {
+        ["play", "pause", "ended", "timeupdate", "loadedmetadata"].forEach((e) =>
+          a.addEventListener(e, () => { if (cmp === self && cmp.active === i) syncCompare(); }));
+        a.addEventListener("error", () => {
+          if (cmp === self) $("cmpHint").textContent = `Không tải được âm thanh của mẫu ${LETTERS[i]}.`;
+        });
+      });
+      $("cmpHint").textContent = self.sameText
+        ? "Bấm chữ cái để đổi mẫu, vẫn nghe tiếp đúng đoạn đang phát. Trên máy tính có thể bấm phím 1–4."
+        : "Các mẫu này đọc văn bản khác nhau nên mỗi lần đổi sẽ phát lại từ đầu.";
+      $("cmpSwitch").innerHTML = tracks.map((t, i) =>
+        `<button type="button" data-to="${i}" aria-label="Nghe mẫu ${LETTERS[i]}: ${t.name}">${LETTERS[i]}</button>`).join("");
+      const metrics = METRICS.map(metricHtml).join("");
+      $("cmpBody").innerHTML = `
+        ${tracks.map((t, i) => `
+          <div class="cmp-item">
+            <div class="cmp-letter">${LETTERS[i]}</div>
+            <div><strong>${t.name}</strong><span>${place(t)} · ${t.sr}</span></div>
+            <button class="player-close" type="button" data-drop="${t.uid}" aria-label="Bỏ mẫu ${LETTERS[i]}">✕</button>
+          </div>`).join("")}
+        <div class="cmp-metrics">${metrics}</div>
+        ${metrics.includes("*") ? '<p class="cmp-note">* Xem ghi chú điều kiện đo ở cuối trang và trong báo cáo.</p>' : ""}`;
+      if (!compare.open) compare.showModal();
+      history.replaceState(null, "", `#compare=${picks.join(",")}`);
+      syncCompare();
+    }
+
+    function syncCompare() {
+      const a = cmp.audios[cmp.active];
+      const dur = a.duration || 0;
+      $("cmpTransport").classList.toggle("playing", !a.paused);
+      $("cmpPlay").setAttribute("aria-label", a.paused ? "Phát" : "Dừng");
+      $("cmpSeek").value = dur ? a.currentTime / dur * 1000 : 0;
+      $("cmpTime").textContent = `${clock(a.currentTime)} / ${clock(dur)}`;
+      $("cmpSwitch").querySelectorAll("button").forEach((b, i) => mark(b, i === cmp.active));
+      $("cmpBody").querySelectorAll(".cmp-item").forEach((el, i) => el.classList.toggle("on", i === cmp.active));
+    }
+
+    function switchTo(i) {
+      if (!cmp || i === cmp.active || !cmp.audios[i]) return;
+      const self = cmp, from = cmp.audios[cmp.active], to = cmp.audios[i];
+      // "pending" survives switching again before a slow sample has loaded.
+      const wasPlaying = self.pending?.play ?? !from.paused;
+      // Same text but different lengths, so line the samples up by fraction rather than by seconds.
+      const at = !self.sameText ? 0
+        : self.pending?.at ?? (from.duration && !from.ended ? from.currentTime / from.duration : 0);
+      from.pause();
+      self.active = i;
+      self.pending = { at, play: wasPlaying };
+      const start = () => {
+        if (cmp !== self || self.active !== i || !self.pending) return;
+        self.pending = null;
+        to.currentTime = at * to.duration;
+        if (wasPlaying) to.play().catch(() => {});
+        syncCompare();
+      };
+      if (to.readyState >= 1) start(); else to.addEventListener("loadedmetadata", start, { once: true });
+      syncCompare();
+    }
+
+    function stopCompare() {
+      const old = cmp;
+      cmp = null;
+      old?.audios.forEach((a) => { a.pause(); a.removeAttribute("src"); a.load(); });
+    }
+
+    groups.addEventListener("click", (e) => {
+      const btn = e.target.closest(".t-pick");
+      if (!btn) return;
+      const uid = btn.closest(".track").id;
+      picks = picks.includes(uid) ? picks.filter((x) => x !== uid) : [...picks, uid];
+      markPicks();
+    });
+    $("trayClear").addEventListener("click", () => { picks = []; markPicks(); });
+    $("trayOpen").addEventListener("click", openCompare);
+    $("cmpClose").addEventListener("click", () => compare.close());
+    $("cmpPlay").addEventListener("click", () => {
+      const a = cmp.audios[cmp.active];
+      if (a.paused) a.play().catch(() => {}); else a.pause();
+    });
+    $("cmpSeek").addEventListener("input", (e) => {
+      const a = cmp.audios[cmp.active];
+      if (a.duration) a.currentTime = e.target.value / 1000 * a.duration;
+    });
+    compare.addEventListener("click", (e) => {
+      if (e.target === compare) return compare.close();
+      const btn = e.target.closest("[data-to], [data-drop]");
+      if (!btn) return;
+      if (btn.dataset.to) return switchTo(Number(btn.dataset.to));
+      picks = picks.filter((x) => x !== btn.dataset.drop);
+      markPicks();
+      if (picks.length < 2) compare.close(); else openCompare();
+    });
+    compare.addEventListener("keydown", (e) => {
+      if (/^[1-4]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) switchTo(Number(e.key) - 1);
+    });
+    compare.addEventListener("close", () => {
+      stopCompare();
+      if (location.hash.startsWith("#compare=")) writeHash();
+    });
+
+    // Keep the last rows reachable above the fixed dock, whatever it currently shows.
+    new ResizeObserver(() => { document.body.style.paddingBottom = `${$("dock").offsetHeight}px`; }).observe($("dock"));
+
+    // "#i7", "#all-long", "#laptop-short", "#long:05_candle_cpu_q8", "#compare=<uid>,<uid>"
+    // and the old v0.2.0 track hashes ("#candle-cuda").
     function readHash() {
       let raw = location.hash.slice(1);
       try { raw = decodeURIComponent(raw); } catch {}
+      if (compare.open) compare.close();
       state.machine = state.text = state.cat = null;
+      if (raw.startsWith("compare=")) {
+        picks = [...new Set(raw.slice(8).split(","))].filter((uid) => TRACKS.some((t) => t.uid === uid)).slice(0, MAX_PICKS);
+        render();
+        if (picks.length > 1) openCompare();
+        return;
+      }
       const track = TRACKS.find((t) => t.uid === raw) || TRACKS.find((t) => t.id === raw);
       const set = track || TRACKS.find((t) => t.ds === raw);
       if (set) {
