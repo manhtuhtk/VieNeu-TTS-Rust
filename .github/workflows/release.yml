@@ -181,3 +181,6 @@ jobs:
         with:
           generate_release_notes: true
           files: release-assets/*
+          # Tags with a pre-release suffix (e.g. v0.2.2-beta.1) stay off "Latest".
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}

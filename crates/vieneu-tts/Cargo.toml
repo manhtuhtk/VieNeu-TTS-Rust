@@ -1,6 +1,6 @@
 [package]
 name = "vieneu-tts"
-version = "0.2.1"
+version = "0.2.2-beta.1"
 edition = "2024"
 description = "Standalone pure-Rust VieNeu-TTS multi-backend inference & zero-shot voice cloning library (Candle safetensors/GGUF + dynamic ONNX Runtime for v3-Turbo 48 kHz & v3-Nano 24 kHz)"
 
