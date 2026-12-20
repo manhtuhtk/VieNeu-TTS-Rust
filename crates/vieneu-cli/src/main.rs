@@ -10,14 +10,14 @@ use std::{
 };
 use vieneu_tts::{
     BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant,
-    OrtDownloadFlavor, SeaG2pPipeline, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
+    OrtDownloadFlavor, SeaG2pPipeline, SynthOverrides, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
     candle_compiled_accelerators, configure_candle_threads, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
     default_enhanced_checkpoint_dir, default_nano_checkpoint_dir, default_q8_gguf_path,
     download_models_with_options, has_cuda_onnx_provider, is_variant_ready,
     load_preset_voice_catalog, load_preset_voice_catalog_for_variant, max_expected_frames,
     normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, preclean_models_dir,
     resolve_ffmpeg, resolve_home, resolve_nano_voices_json, resolve_onnxruntime_lib,
-    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio_with_options,
+    resolve_preset_voices_json, resolve_sea_g2p_dict,
     syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
@@ -50,8 +50,25 @@ TUỲ CHỌN CHUNG:
                               tệp tải về cho Windows/Linux chạy Candle trên CPU — xem `vieneu info`)
   --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo số CPU thực được cấp, tôn trọng taskset/cgroup)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
+  --gpu                       Dùng GPU nếu bản build hỗ trợ (mặc định)
+  -b, -m                      Viết tắt của --backend, --model
+
+THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị mặc định, request ghi đè được):
   --seed <u64>                Hạt giống ngẫu nhiên để tái lập kết quả
-  --steps <N> --cfg <f> --sway <f> --speed <f>  Tuỳ chỉnh flow-matching cho `--model nano`
+  --temp <0–1.5>              Nhiệt độ lấy mẫu (mặc định 0.8)
+  --top-k <0–100>             Top-k (mặc định 25)
+  --top-p <0.1–1>             Top-p (mặc định 0.95)
+  --rep-penalty <1–2>         Phạt lặp (mặc định 1.2)
+  --rep-window <0–256>        Số frame xét phạt lặp (mặc định 64)
+  --max-new-frames <50–1200>  Trần số frame mỗi đoạn (mặc định 300)
+  --max-chars <60–400>        Độ dài tối đa mỗi đoạn văn bản (mặc định 180)
+  --babble-retries <0–3>      Số lần thử lại khi phát hiện lảm nhảm (mặc định 2)
+  --no-denoise                Tắt khử nhiễu giọng mẫu khi nhân bản
+  --no-ref-codes              Không dùng mã tham chiếu của giọng
+  --steps <1–64> --cfg <0–10> --sway <-2–2> --speed <0.5–2>  Flow-matching cho `--model nano`
+  Giá trị ngoài khoảng được tự kẹp về biên; giá trị sai kiểu báo lỗi.
+
+Xem tuỳ chọn riêng của từng lệnh: vieneu <lệnh> --help
 
 VÍ DỤ NHANH:
   # 1. Tải model mặc định Pure-Rust Candle (.safetensors — KHÔNG cần tải ONNX Runtime):
@@ -89,6 +106,8 @@ struct CommonOpts {
     idle_timeout_secs: u64,
     seed: Option<u64>,
     params: SynthParams,
+    /// Synthesis knobs given on the command line (also the defaults of `serve` / `worker`).
+    overrides: SynthOverrides,
 }
 
 impl Default for CommonOpts {
@@ -116,8 +135,63 @@ impl Default for CommonOpts {
             idle_timeout_secs,
             seed: None,
             params: SynthParams::default(),
+            overrides: SynthOverrides::default(),
         }
     }
+}
+
+/// Options specific to one command, shown by `vieneu <command> --help`.
+fn print_command_help(cmd: &str) -> bool {
+    let body = match cmd {
+        "speak" => r#"vieneu speak [tuỳ chọn]  — Tổng hợp giọng đọc ra tệp WAV
+  -t, --text <văn bản>        Văn bản cần đọc
+  -f, --file <tệp.txt>        Đọc văn bản từ tệp
+  -o, --out <tệp.wav>         Tệp ra (mặc định: output.wav)
+  -v, --voice <tên>           Giọng: tên/slug có sẵn, tên OpenAI (alloy, nova…), id giọng clone đã lưu,
+                              hoặc đường dẫn hồ sơ .json
+  --voice-file <hồ_sơ.json>   Hồ sơ giọng tạo bằng `vieneu clone --save-voice`"#,
+        "stream" => r#"vieneu stream [tuỳ chọn]  — Tổng hợp cuốn chiếu (độ trễ thấp)
+  -t, --text / -f, --file     Văn bản hoặc tệp văn bản
+  -o, --out <tệp.wav>         Tệp ra (mặc định: stream.wav)
+  --raw-stdout                Ghi PCM 16-bit mono ra stdout (không ghi tệp trừ khi có -o)
+  -v, --voice / --voice-file  Như `vieneu speak --help`"#,
+        "clone" => r#"vieneu clone [tuỳ chọn]  — Nhân bản giọng từ tệp mẫu 3.5–5 giây
+  -r, --ref <mẫu.wav|mp3|m4a> Tệp giọng mẫu (bắt buộc)
+  --id <voice_id>             Lưu vào thư viện voices/<id>.json (dùng lại bằng -v <id>)
+  --name <tên>                Tên hiển thị của giọng
+  --save-voice <hồ_sơ.json>   Lưu hồ sơ giọng ra tệp rời
+  -t, --text / -f, --file     Đọc thử văn bản bằng giọng vừa nhân bản (in điểm SECS)
+  -o, --out <tệp.wav>         Tệp ra khi đọc thử (mặc định: cloned.wav)"#,
+        "serve" => r#"vieneu serve [tuỳ chọn]  — HTTP API chuẩn OpenAI
+  -H, --host <địa chỉ>        Mặc định 127.0.0.1 (0.0.0.0 để mở ra mạng)
+  -p, --port <cổng>           Mặc định 8080
+  --api-key <khoá>            Bắt buộc header Authorization: Bearer <khoá> (hoặc VIENEU_API_KEY)
+  Tham số tổng hợp (--temp, --seed, --no-denoise…) trở thành mặc định của server."#,
+        "worker" => r#"vieneu worker [tuỳ chọn]  — Daemon JSON-lines qua stdin/stdout
+  Mỗi dòng stdin là một request JSON; mỗi dòng stdout là một sự kiện JSON. Xem README mục `worker`.
+  --threads, tham số tổng hợp: giá trị mặc định; `options` của từng request ghi đè được."#,
+        "download" => r#"vieneu download [tuỳ chọn]  — Tải model từ HuggingFace
+  -m, --model <base|q8|nano|enhanced|all>  Gói cần tải (mặc định: base)
+  -b, --backend <auto|candle|onnx>         onnx = tải đồ thị ONNX cũ
+  --with-clone                Thêm tài nguyên nhân bản giọng (+ ONNX Runtime)
+  --ort <auto|cpu|cuda|cuda12|cuda13|none>  Bản ONNX Runtime cần tải
+  --hf-repo <owner/repo>      Model fine-tune bất kỳ; --hf-rev <nhánh|commit>
+  --hf-endpoint <url>         Mirror HuggingFace (hoặc HF_ENDPOINT)
+  --hf-token <token>          Token cho repo gated (hoặc HF_TOKEN)
+  --home <thư mục>            Thư mục chứa models/"#,
+        "voices" => r#"vieneu voices [tuỳ chọn]  — Liệt kê giọng
+  --region <Bắc|Trung|Nam>  --gender <nam|nu>  --style <tu_nhien|tin_tuc|…>   Lọc
+  --json                      Xuất JSON
+  --delete <voice_id>         Xoá giọng clone đã lưu
+  -m, --model nano            Giọng của model nano"#,
+        "g2p" => r#"vieneu g2p [tuỳ chọn] <văn bản>  — Chuẩn hoá, chia đoạn, phiên âm IPA, token
+  -t, --text <văn bản>        Văn bản (hoặc truyền trực tiếp sau lệnh)
+  --max-chars <60–400>        Độ dài tối đa mỗi đoạn"#,
+        "info" => "vieneu info [--home <thư mục>]  — Kiểm tra tăng tốc, ONNX Runtime và model đã tải",
+        _ => return false,
+    };
+    println!("{body}\n\nTuỳ chọn chung (--home, --model, --backend, --cpu, --threads…): vieneu --help");
+    true
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -182,89 +256,24 @@ fn try_parse_common(
             common.idle_timeout_secs = v;
             Ok(true)
         }
-        "--seed" => {
-            let v: u64 = next_val(args, i, "--seed")?
-                .parse()
-                .map_err(|_| "--seed phải là số nguyên không âm.".to_string())?;
-            common.seed = Some(v);
-            Ok(true)
-        }
-        "--temp" | "--temperature" => {
-            let v: f32 = next_val(args, i, "--temp")?
-                .parse()
-                .map_err(|_| "--temp phải là số thực (0.0 - 1.5).".to_string())?;
-            common.params.temperature = v.clamp(0.0, 1.5);
-            Ok(true)
-        }
-        "--top-k" => {
-            let v: usize = next_val(args, i, "--top-k")?
-                .parse()
-                .map_err(|_| "--top-k phải là số nguyên.".to_string())?;
-            common.params.top_k = v.min(100);
-            Ok(true)
-        }
-        "--top-p" => {
-            let v: f32 = next_val(args, i, "--top-p")?
-                .parse()
-                .map_err(|_| "--top-p phải là số thực (0.1 - 1.0).".to_string())?;
-            common.params.top_p = v.clamp(0.1, 1.0);
-            Ok(true)
-        }
-        "--rep-penalty" => {
-            let v: f32 = next_val(args, i, "--rep-penalty")?
-                .parse()
-                .map_err(|_| "--rep-penalty phải là số thực (1.0 - 2.0).".to_string())?;
-            common.params.repetition_penalty = v.clamp(1.0, 2.0);
-            Ok(true)
-        }
-        "--max-chars" => {
-            let v: usize = next_val(args, i, "--max-chars")?
-                .parse()
-                .map_err(|_| "--max-chars phải là số nguyên.".to_string())?;
-            common.params.max_chars = v.clamp(60, 400);
-            Ok(true)
-        }
-        "--babble-retries" => {
-            let v: usize = next_val(args, i, "--babble-retries")?
-                .parse()
-                .map_err(|_| "--babble-retries phải là số nguyên (0-3).".to_string())?;
-            common.params.babble_retries = v.min(3);
-            Ok(true)
-        }
         "--no-denoise" => {
-            common.params.denoise = false;
+            common.overrides.denoise = Some(false);
+            common.params = common.overrides.apply(&SynthParams::default());
             Ok(true)
         }
         "--no-ref-codes" => {
-            common.params.use_ref_codes = false;
+            common.overrides.use_ref_codes = Some(false);
+            common.params = common.overrides.apply(&SynthParams::default());
             Ok(true)
         }
-        "--steps" => {
-            let v: usize = next_val(args, i, "--steps")?
-                .parse()
-                .map_err(|_| "--steps phải là số nguyên (1 - 64).".to_string())?;
-            common.params.nano_steps = v.clamp(1, 64);
-            Ok(true)
-        }
-        "--cfg" => {
-            let v: f32 = next_val(args, i, "--cfg")?
-                .parse()
-                .map_err(|_| "--cfg phải là số thực (0.0 - 10.0).".to_string())?;
-            common.params.nano_cfg = v.clamp(0.0, 10.0);
-            Ok(true)
-        }
-        "--sway" => {
-            let v: f32 = next_val(args, i, "--sway")?
-                .parse()
-                .map_err(|_| "--sway phải là số thực (-2.0 - 2.0).".to_string())?;
-            common.params.nano_sway = v.clamp(-2.0, 2.0);
-            Ok(true)
-        }
-        "--speed" => {
-            let v: f32 = next_val(args, i, "--speed")?
-                .parse()
-                .map_err(|_| "--speed phải là số thực (0.5 - 2.0).".to_string())?;
-            common.params.nano_speed = v.clamp(0.5, 2.0);
+        flag @ ("--seed" | "--temp" | "--temperature" | "--top-k" | "--top-p" | "--rep-penalty"
+        | "--rep-window" | "--max-new-frames" | "--max-chars" | "--babble-retries" | "--steps"
+        | "--cfg" | "--sway" | "--speed") => {
+            let flag = flag.to_string();
+            let raw = next_val(args, i, &flag)?;
+            common.overrides.set_from_str(&flag, raw)?;
+            common.params = common.overrides.apply(&SynthParams::default());
+            common.seed = common.overrides.seed;
             Ok(true)
         }
         _ => Ok(false),
@@ -359,7 +368,9 @@ fn resolve_voice_inputs(
             format!("profile:{}", profile.name),
         ));
     }
-    if let Some(raw_voice) = voice_name.map(str::trim).filter(|s| !s.is_empty()) {
+    // OpenAI voice names (`alloy`, `nova`, ...) map to built-in voices, like the HTTP API.
+    let voice_name = voice_name.map(|v| vieneu_tts::map_openai_voice_alias(v.trim()));
+    if let Some(raw_voice) = voice_name.filter(|s| !s.is_empty()) {
         // 1. Direct path to a `.json` VoiceProfile
         let cand_path = Path::new(raw_voice);
         if raw_voice.ends_with(".json") && cand_path.is_file() {
@@ -1127,6 +1138,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         threads: common.threads,
         api_key,
         idle_timeout_secs: common.idle_timeout_secs,
+        defaults: common.overrides,
     }))
 }
 
@@ -1141,12 +1153,16 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
     }
     let home = resolve_home(common.home_override.as_deref());
     ensure_models_if_requested(&home, &common)?;
-    Ok(run_worker_stdio_with_options(
+    Ok(vieneu_tts::run_worker_stdio_with_config(
         &home,
-        common.variant,
-        common.backend,
-        common.want_cuda,
-        common.idle_timeout_secs,
+        vieneu_tts::WorkerOptions {
+            variant: common.variant,
+            backend: common.backend,
+            want_cuda: common.want_cuda,
+            idle_timeout_secs: common.idle_timeout_secs,
+            threads: common.threads,
+            defaults: common.overrides,
+        },
     ))
 }
 
@@ -1268,13 +1284,16 @@ fn main() -> ExitCode {
     }
     let cmd = args[0].as_str();
     let rest = &args[1..];
+    if rest.iter().any(|a| a == "-h" || a == "--help") && print_command_help(cmd) {
+        return ExitCode::SUCCESS;
+    }
     match cmd {
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
         }
         "-V" | "--version" | "version" => {
-            println!("vieneu-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("VieNeu-TTS-Rust v{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         "serve" => finish(cmd_serve(rest)),

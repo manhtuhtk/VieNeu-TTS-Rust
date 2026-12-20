@@ -4,6 +4,17 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Chưa phát hành]
+
+### Đồng bộ tham số CLI / HTTP API / worker
+- **Một bộ tham số tổng hợp dùng chung** cho CLI, HTTP API và `worker`, cùng tên, cùng khoảng giá trị; giá trị ngoài khoảng được kẹp về biên, giá trị sai kiểu bị từ chối (bảng đầy đủ trong README mục 5).
+- **`vieneu serve` / `vieneu worker` nay dùng các cờ `--temp`, `--top-k`, `--seed`, `--no-denoise`, `--steps`…** làm giá trị mặc định (trước đây nhận rồi bỏ qua); request ghi đè được. `worker` dùng `--threads` khi request không đặt `options.threads`.
+- **HTTP API:** thêm `speed` (chuẩn OpenAI) và `steps` / `cfg` / `sway` cho model `nano`, cùng `babble_retries`, `repetition_window`, `max_new_frames`. Header `X-VieNeu-Warning` khi `speed` không có tác dụng (model Turbo), `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac`.
+- `/v1/audio/clone` và `/v1/voices/clone` nhận cùng một bộ trường ở cả JSON lẫn multipart; tệp mẫu ở trường `audio`, `file` hoặc `ref`.
+- **worker:** nhận cả tên trường snake_case (như HTTP API) lẫn camelCase cũ; `maxChars` 60–400 như nơi khác; `seed` nhận mọi số nguyên ≥ 0; dùng được giọng clone đã lưu (`voices/<id>.json`) và tên giọng OpenAI.
+- **CLI:** `-v alloy` / `nova`… như HTTP API; thêm `--rep-window`, `--max-new-frames`; `vieneu <lệnh> --help` in tuỳ chọn riêng từng lệnh; `--help` liệt kê đủ tham số; `--version` in `VieNeu-TTS-Rust v…`.
+- Thư viện: thêm `vieneu_tts::synth_opts` (`SynthOverrides`, ánh xạ giọng OpenAI, đọc giọng đã lưu) và `run_worker_stdio_with_config`.
+
 ## [0.2.2] - 2026-12-20
 
 Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bên dưới).

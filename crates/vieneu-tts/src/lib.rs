@@ -18,8 +18,13 @@ pub mod fast_f32;
 pub mod nano_ort;
 pub mod ort_runtime;
 pub mod prof;
+pub mod synth_opts;
 
 pub use candle_v3_turbo::candle_compiled_accelerators;
+pub use synth_opts::{
+    OPENAI_VOICE_ALIASES, SynthOverrides, load_saved_voice, map_openai_voice_alias, sanitize_voice_id,
+    voices_dir,
+};
 pub use engine::{
     AdaptiveDenoiseAction, BackendPreference, CODEC_CANDLE_REPO, CODEC_REPO, CODEC_REVISION,
     CODEC_SAMPLES_PER_FRAME, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE,
@@ -35,7 +40,7 @@ pub use engine::{
     load_preset_voice_infos_from_file, max_expected_frames, normalize_to_chunks_v3_with_gaps,
     pack_sentences_into_chunks, pad_to_codec_frame, phonemize_text_with_emotions,
     read_wav_any_mono_f32, resample_sinc_mono, resolve_nano_voices_json,
-    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio,
+    resolve_preset_voices_json, resolve_sea_g2p_dict, run_worker_stdio, run_worker_stdio_with_config, WorkerOptions,
     run_worker_stdio_with_idle_timeout, run_worker_stdio_with_options, split_into_sentences,
     strip_encoder_pad_frame, syllable_count, variant_sample_rate, vietnamese_to_slug,
     write_wav_pcm16_mono,

@@ -48,14 +48,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_BODY_BYTES: usize = 25 * 1024 * 1024; // 25 MB for audio uploads
 
-const OPENAI_VOICE_ALIASES: &[(&str, &str)] = &[
-    ("alloy", "Hải Đăng"),
-    ("echo", "Minh Đức"),
-    ("fable", "Thanh Bình"),
-    ("onyx", "Đức Trí"),
-    ("nova", "Ngọc Huyền"),
-    ("shimmer", "Mai Anh"),
-];
+use vieneu_tts::synth_opts::{OPENAI_VOICE_ALIASES, SynthOverrides, map_openai_voice_alias as map_openai_alias};
 
 pub struct ServerConfig {
     pub home: PathBuf,
@@ -67,6 +60,8 @@ pub struct ServerConfig {
     pub threads: usize,
     pub api_key: Option<String>,
     pub idle_timeout_secs: u64,
+    /// Synthesis knobs from the command line; each request's own fields override them.
+    pub defaults: SynthOverrides,
 }
 
 struct ServerMeta {
@@ -77,6 +72,10 @@ struct ServerMeta {
     preset_infos: Vec<PresetVoiceInfo>,
     idle_timeout_secs: u64,
     model_loaded: Arc<AtomicBool>,
+    /// Server-wide synthesis defaults (from `vieneu serve` flags).
+    defaults: SynthOverrides,
+    /// v3-Nano honours `speed`; v3-Turbo has no speaking-rate control.
+    is_nano: bool,
 }
 
 struct EngineReloadConfig {
@@ -409,15 +408,6 @@ fn spawn_engine_worker(
     tx
 }
 
-fn map_openai_alias(voice: &str) -> &str {
-    for &(alias, mapped) in OPENAI_VOICE_ALIASES {
-        if voice.eq_ignore_ascii_case(alias) {
-            return mapped;
-        }
-    }
-    voice
-}
-
 fn resolve_emb_and_codes(
     engine: &VieNeuEngine,
     voice: &str,
@@ -709,23 +699,7 @@ fn handle_oneshot_clone_stream(
 // Custom Voice Profile Storage (`<home>/voices/<slug>.json`)
 // ============================================================================
 
-pub fn voices_dir(home: &Path) -> PathBuf {
-    home.join("voices")
-}
-
-pub fn sanitize_voice_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err("`id` giọng phải có độ dài từ 1–64 ký tự.".to_string());
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("`id` giọng chỉ được chứa chữ cái ASCII, số, `-` và `_`.".to_string());
-    }
-    Ok(trimmed.to_string())
-}
+pub use vieneu_tts::synth_opts::{sanitize_voice_id, voices_dir};
 
 fn slugify_name(name: &str) -> String {
     let mut out = String::new();
@@ -781,12 +755,7 @@ pub fn list_custom_voices(home: &Path) -> Vec<Value> {
 }
 
 pub fn load_custom_voice_if_exists(home: &Path, voice: &str) -> Option<VoiceProfile> {
-    let id = sanitize_voice_id(voice).ok()?;
-    let path = voices_dir(home).join(format!("{id}.json"));
-    if !path.is_file() {
-        return None;
-    }
-    VoiceProfile::load_from_file(&path).ok()
+    vieneu_tts::load_saved_voice(home, voice)
 }
 
 // ============================================================================
@@ -1078,46 +1047,33 @@ struct SpeechRequest {
     voice: Option<String>,
     response_format: Option<String>,
     stream: Option<bool>,
-    temperature: Option<f32>,
-    top_k: Option<usize>,
-    top_p: Option<f32>,
-    repetition_penalty: Option<f32>,
-    max_chars: Option<usize>,
-    seed: Option<u64>,
+    #[serde(flatten)]
+    opts: SynthOverrides,
 }
 
-fn build_params(
-    temperature: Option<f32>,
-    top_k: Option<usize>,
-    top_p: Option<f32>,
-    repetition_penalty: Option<f32>,
-    max_chars: Option<usize>,
-    denoise: Option<bool>,
-    use_ref_codes: Option<bool>,
-) -> SynthParams {
-    let mut p = SynthParams::default();
-    if let Some(v) = temperature {
-        p.temperature = v.clamp(0.0, 1.5);
+/// Request knobs on top of the server defaults: `(params, seed)`.
+fn resolve_params(meta: &ServerMeta, req: &SynthOverrides) -> (SynthParams, Option<u64>) {
+    let mut merged = meta.defaults.clone();
+    merged.merge(req);
+    (merged.apply(&SynthParams::default()), merged.seed)
+}
+
+/// Headers telling a client that part of its request had no effect.
+fn notice_headers(meta: &ServerMeta, req: &SynthOverrides, stream_buffered: bool) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::new();
+    if req.speed.is_some_and(|v| (v - 1.0).abs() > 1e-3) && !meta.is_nano {
+        out.push((
+            HeaderName::from_static("x-vieneu-warning"),
+            HeaderValue::from_static("speed is only supported by the nano model; ignored"),
+        ));
     }
-    if let Some(v) = top_k {
-        p.top_k = v.min(100);
+    if stream_buffered {
+        out.push((
+            HeaderName::from_static("x-vieneu-stream"),
+            HeaderValue::from_static("buffered; only wav and pcm stream"),
+        ));
     }
-    if let Some(v) = top_p {
-        p.top_p = v.clamp(0.1, 1.0);
-    }
-    if let Some(v) = repetition_penalty {
-        p.repetition_penalty = v.clamp(1.0, 2.0);
-    }
-    if let Some(v) = max_chars {
-        p.max_chars = v.clamp(60, 400);
-    }
-    if let Some(v) = denoise {
-        p.denoise = v;
-    }
-    if let Some(v) = use_ref_codes {
-        p.use_ref_codes = v;
-    }
-    p
+    out
 }
 
 async fn handle_audio_speech(
@@ -1142,16 +1098,13 @@ async fn handle_audio_speech(
         .trim()
         .to_ascii_lowercase();
     let custom_profile = load_custom_voice_if_exists(&state.home, &voice);
-    let params = build_params(
-        req.temperature,
-        req.top_k,
-        req.top_p,
-        req.repetition_penalty,
-        req.max_chars,
-        None,
-        None,
-    );
+    let (params, seed) = resolve_params(&state.meta, &req.opts);
     let want_stream = req.stream.unwrap_or(false) || format == "pcm";
+    let notices = notice_headers(
+        &state.meta,
+        &req.opts,
+        want_stream && format != "wav" && format != "pcm",
+    );
 
     if want_stream && (format == "wav" || format == "pcm") {
         let wav_header = format == "wav";
@@ -1161,7 +1114,7 @@ async fn handle_audio_speech(
             voice,
             custom_profile,
             params,
-            seed: req.seed,
+            seed,
             wav_header,
             chunk_tx,
         };
@@ -1189,6 +1142,7 @@ async fn handle_audio_speech(
             resp.headers_mut()
                 .insert(HeaderName::from_static("x-backend"), val);
         }
+        resp.headers_mut().extend(notices);
         return resp;
     }
 
@@ -1200,7 +1154,7 @@ async fn handle_audio_speech(
             voice,
             custom_profile,
             params,
-            seed: req.seed,
+            seed,
             reply: reply_tx,
         })
         .await
@@ -1235,6 +1189,7 @@ async fn handle_audio_speech(
                 .map(|v| h.insert(HeaderName::from_static("x-rtf"), v));
             let _ = HeaderValue::from_str(&state.meta.backend_label)
                 .map(|v| h.insert(HeaderName::from_static("x-backend"), v));
+            h.extend(notices);
             resp
         }
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
@@ -1250,8 +1205,8 @@ struct CloneEnrollJson {
     name: String,
     id: Option<String>,
     audio_base64: String,
-    denoise: Option<bool>,
-    use_ref_codes: Option<bool>,
+    #[serde(flatten)]
+    opts: SynthOverrides,
 }
 
 async fn write_temp_audio(bytes: &[u8], ext_hint: &str) -> Result<PathBuf, String> {
@@ -1284,7 +1239,7 @@ async fn handle_voices_clone(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (name, id_opt, audio_bytes, ext_hint, denoise, use_ref_codes) =
+    let (name, id_opt, audio_bytes, ext_hint, opts) =
         if ct.starts_with("multipart/form-data") {
             let mut mp = match <Multipart as axum::extract::FromRequest<ApiState>>::from_request(
                 req, &state,
@@ -1300,8 +1255,7 @@ async fn handle_voices_clone(
             let mut id_opt = None;
             let mut audio_bytes = Vec::new();
             let mut ext_hint = "wav".to_string();
-            let mut denoise = true;
-            let mut use_ref_codes = true;
+            let mut opts = SynthOverrides::default();
             while let Ok(Some(field)) = mp.next_field().await {
                 let fname = field.name().unwrap_or("").to_string();
                 match fname.as_str() {
@@ -1318,18 +1272,7 @@ async fn handle_voices_clone(
                             }
                         }
                     }
-                    "denoise" => {
-                        if let Ok(t) = field.text().await {
-                            denoise = !matches!(t.trim().to_ascii_lowercase().as_str(), "false" | "0");
-                        }
-                    }
-                    "use_ref_codes" => {
-                        if let Ok(t) = field.text().await {
-                            use_ref_codes =
-                                !matches!(t.trim().to_ascii_lowercase().as_str(), "false" | "0");
-                        }
-                    }
-                    "audio" | "file" => {
+                    "audio" | "file" | "ref" => {
                         if let Some(orig) = field.file_name() {
                             if let Some(ext) = Path::new(orig).extension().and_then(|s| s.to_str()) {
                                 ext_hint = ext.to_string();
@@ -1345,10 +1288,17 @@ async fn handle_voices_clone(
                             }
                         }
                     }
-                    _ => {}
+                    other => {
+                        let other = other.to_string();
+                        if let Ok(t) = field.text().await
+                            && let Err(e) = opts.set_from_str(&other, &t)
+                        {
+                            return err_json(StatusCode::BAD_REQUEST, e);
+                        }
+                    }
                 }
             }
-            (name, id_opt, audio_bytes, ext_hint, denoise, use_ref_codes)
+            (name, id_opt, audio_bytes, ext_hint, opts)
         } else {
             let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
                 Ok(b) => b,
@@ -1376,10 +1326,11 @@ async fn handle_voices_clone(
                 parsed.id,
                 decoded,
                 "wav".to_string(),
-                parsed.denoise.unwrap_or(true),
-                parsed.use_ref_codes.unwrap_or(true),
+                parsed.opts,
             )
         };
+    let (enroll_params, _) = resolve_params(&state.meta, &opts);
+    let (denoise, use_ref_codes) = (enroll_params.denoise, enroll_params.use_ref_codes);
 
     if name.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Thiếu trường `name` cho giọng clone.");
@@ -1463,13 +1414,8 @@ struct OneShotCloneJson {
     audio_base64: String,
     response_format: Option<String>,
     stream: Option<bool>,
-    denoise: Option<bool>,
-    use_ref_codes: Option<bool>,
-    temperature: Option<f32>,
-    top_k: Option<usize>,
-    top_p: Option<f32>,
-    repetition_penalty: Option<f32>,
-    seed: Option<u64>,
+    #[serde(flatten)]
+    opts: SynthOverrides,
 }
 
 async fn handle_audio_clone(
@@ -1483,7 +1429,7 @@ async fn handle_audio_clone(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (text, audio_bytes, ext_hint, format, want_stream, params, seed) =
+    let (text, audio_bytes, ext_hint, format, want_stream, opts) =
         if ct.starts_with("multipart/form-data") {
             let mut mp = match <Multipart as axum::extract::FromRequest<ApiState>>::from_request(
                 req, &state,
@@ -1498,9 +1444,7 @@ async fn handle_audio_clone(
             let mut ext_hint = "wav".to_string();
             let mut format = "wav".to_string();
             let mut stream_flag = false;
-            let mut denoise = None;
-            let mut use_ref_codes = None;
-            let mut seed = None;
+            let mut opts = SynthOverrides::default();
             while let Ok(Some(field)) = mp.next_field().await {
                 let fname = field.name().unwrap_or("").to_string();
                 match fname.as_str() {
@@ -1520,22 +1464,6 @@ async fn handle_audio_clone(
                                 matches!(t.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
                         }
                     }
-                    "denoise" => {
-                        if let Ok(t) = field.text().await {
-                            denoise = Some(!matches!(t.trim().to_ascii_lowercase().as_str(), "false" | "0"));
-                        }
-                    }
-                    "use_ref_codes" => {
-                        if let Ok(t) = field.text().await {
-                            use_ref_codes =
-                                Some(!matches!(t.trim().to_ascii_lowercase().as_str(), "false" | "0"));
-                        }
-                    }
-                    "seed" => {
-                        if let Ok(t) = field.text().await {
-                            seed = t.trim().parse::<u64>().ok();
-                        }
-                    }
                     "audio" | "file" | "ref" => {
                         if let Some(orig) = field.file_name() {
                             if let Some(ext) = Path::new(orig).extension().and_then(|s| s.to_str()) {
@@ -1546,11 +1474,17 @@ async fn handle_audio_clone(
                             audio_bytes = b.to_vec();
                         }
                     }
-                    _ => {}
+                    other => {
+                        let other = other.to_string();
+                        if let Ok(t) = field.text().await
+                            && let Err(e) = opts.set_from_str(&other, &t)
+                        {
+                            return err_json(StatusCode::BAD_REQUEST, e);
+                        }
+                    }
                 }
             }
-            let params = build_params(None, None, None, None, None, denoise, use_ref_codes);
-            (text, audio_bytes, ext_hint, format, stream_flag, params, seed)
+            (text, audio_bytes, ext_hint, format, stream_flag, opts)
         } else {
             let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
                 Ok(b) => b,
@@ -1571,15 +1505,6 @@ async fn handle_audio_clone(
                     );
                 }
             };
-            let params = build_params(
-                parsed.temperature,
-                parsed.top_k,
-                parsed.top_p,
-                parsed.repetition_penalty,
-                None,
-                parsed.denoise,
-                parsed.use_ref_codes,
-            );
             (
                 parsed.input.trim().to_string(),
                 decoded,
@@ -1589,10 +1514,10 @@ async fn handle_audio_clone(
                     .unwrap_or_else(|| "wav".to_string())
                     .to_ascii_lowercase(),
                 parsed.stream.unwrap_or(false),
-                params,
-                parsed.seed,
+                parsed.opts,
             )
         };
+    let (params, seed) = resolve_params(&state.meta, &opts);
 
     if text.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Thiếu trường `input` (văn bản cần đọc).");
@@ -1602,6 +1527,11 @@ async fn handle_audio_clone(
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
     };
 
+    let notices = notice_headers(
+        &state.meta,
+        &opts,
+        want_stream && format != "wav" && format != "pcm",
+    );
     if (want_stream || format == "pcm") && (format == "wav" || format == "pcm") {
         let wav_header = format == "wav";
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, String>>(16);
@@ -1633,6 +1563,7 @@ async fn handle_audio_clone(
         if let Ok(ct) = HeaderValue::from_str(&content_type) {
             resp.headers_mut().insert(header::CONTENT_TYPE, ct);
         }
+        resp.headers_mut().extend(notices);
         return resp;
     }
 
@@ -1680,6 +1611,7 @@ async fn handle_audio_clone(
                 let _ = HeaderValue::from_str(&format!("{secs:.4}"))
                     .map(|v| h.insert(HeaderName::from_static("x-secs"), v));
             }
+            h.extend(notices);
             resp
         }
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
@@ -1703,7 +1635,12 @@ async fn handle_g2p(State(state): State<ApiState>, Json(req): Json<G2pRequest>) 
         .tx
         .send(EngineCmd::G2p {
             text,
-            max_chars: req.max_chars.unwrap_or(180).clamp(60, 400),
+            max_chars: resolve_params(
+                &state.meta,
+                &SynthOverrides { max_chars: req.max_chars, ..Default::default() },
+            )
+            .0
+            .max_chars,
             reply: reply_tx,
         })
         .await
@@ -1797,6 +1734,8 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
         preset_infos: engine.list_preset_voice_infos(),
         idle_timeout_secs: cfg.idle_timeout_secs,
         model_loaded: model_loaded.clone(),
+        defaults: cfg.defaults.clone(),
+        is_nano: engine.is_nano(),
     });
     let tx = spawn_engine_worker(
         engine,
@@ -1905,6 +1844,8 @@ mod tests {
                 }],
                 idle_timeout_secs,
                 model_loaded,
+                defaults: SynthOverrides::default(),
+                is_nano: false,
             }),
             tx,
         }
@@ -1913,6 +1854,28 @@ mod tests {
     fn mock_state(api_key: Option<String>) -> ApiState {
         let (tx, _rx) = mpsc::channel(4);
         mock_state_with_tx(api_key, 20, Arc::new(AtomicBool::new(true)), tx)
+    }
+
+    #[test]
+    fn test_request_knobs_override_server_defaults() {
+        let mut state = mock_state(None);
+        let meta = Arc::get_mut(&mut state.meta).unwrap();
+        meta.defaults = SynthOverrides {
+            temperature: Some(0.5),
+            top_k: Some(40),
+            seed: Some(7),
+            ..Default::default()
+        };
+        let req: SpeechRequest = serde_json::from_str(
+            r#"{"input":"x","voice":"alloy","top_k":10,"speed":1.5,"instructions":"calm"}"#,
+        )
+        .unwrap();
+        let (p, seed) = resolve_params(&state.meta, &req.opts);
+        assert!((p.temperature - 0.5).abs() < 1e-6, "server default kept");
+        assert_eq!(p.top_k, 10, "request wins");
+        assert_eq!(seed, Some(7));
+        let notes = notice_headers(&state.meta, &req.opts, true);
+        assert_eq!(notes.len(), 2, "speed ignored on Turbo + buffered stream");
     }
 
     #[test]

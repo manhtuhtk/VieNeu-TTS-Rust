@@ -1,0 +1,277 @@
+//! Synthesis options shared by every front-end (CLI flags, HTTP API JSON / multipart,
+//! `worker` JSON-lines), so the three accept the same knobs with the same ranges.
+//!
+//! Every numeric knob is clamped into its range (never rejected); a value of the wrong
+//! type (text where a number is expected) is an error.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::engine::{SynthParams, VoiceProfile};
+
+/// OpenAI TTS voice names mapped to built-in Vietnamese voices.
+pub const OPENAI_VOICE_ALIASES: &[(&str, &str)] = &[
+    ("alloy", "Hải Đăng"),
+    ("echo", "Minh Đức"),
+    ("fable", "Thanh Bình"),
+    ("onyx", "Đức Trí"),
+    ("nova", "Ngọc Huyền"),
+    ("shimmer", "Mai Anh"),
+];
+
+/// Map an OpenAI voice name (`alloy`, `nova`, ...) to its built-in voice; any other
+/// name is returned unchanged.
+pub fn map_openai_voice_alias(voice: &str) -> &str {
+    OPENAI_VOICE_ALIASES
+        .iter()
+        .find(|(alias, _)| voice.eq_ignore_ascii_case(alias))
+        .map(|(_, mapped)| *mapped)
+        .unwrap_or(voice)
+}
+
+/// Folder of saved cloned voices (`<home>/voices/<id>.json`).
+pub fn voices_dir(home: &Path) -> PathBuf {
+    home.join("voices")
+}
+
+/// A saved-voice id: 1–64 ASCII letters, digits, `-` or `_`.
+pub fn sanitize_voice_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("`id` giọng phải có độ dài từ 1–64 ký tự.".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("`id` giọng chỉ được chứa chữ cái ASCII, số, `-` và `_`.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Load the saved cloned voice `<home>/voices/<id>.json`, if `voice` is a valid id and
+/// the file exists.
+pub fn load_saved_voice(home: &Path, voice: &str) -> Option<VoiceProfile> {
+    let id = sanitize_voice_id(voice).ok()?;
+    let path = voices_dir(home).join(format!("{id}.json"));
+    if !path.is_file() {
+        return None;
+    }
+    VoiceProfile::load_from_file(&path).ok()
+}
+
+/// Optional overrides of [`SynthParams`] plus the seed. Field names are snake_case
+/// (HTTP API); the `worker` protocol's camelCase names are accepted as aliases.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SynthOverrides {
+    pub temperature: Option<f32>,
+    #[serde(alias = "topK")]
+    pub top_k: Option<usize>,
+    #[serde(alias = "topP")]
+    pub top_p: Option<f32>,
+    #[serde(alias = "repetitionPenalty")]
+    pub repetition_penalty: Option<f32>,
+    #[serde(alias = "repetitionWindow")]
+    pub repetition_window: Option<usize>,
+    #[serde(alias = "maxNewFrames")]
+    pub max_new_frames: Option<usize>,
+    #[serde(alias = "maxChars")]
+    pub max_chars: Option<usize>,
+    #[serde(alias = "babbleRetries")]
+    pub babble_retries: Option<usize>,
+    pub denoise: Option<bool>,
+    #[serde(alias = "useRefCodes")]
+    pub use_ref_codes: Option<bool>,
+    pub seed: Option<u64>,
+    /// Speaking rate (v3-Nano only; OpenAI's 0.25–4.0 is clamped to 0.5–2.0).
+    pub speed: Option<f32>,
+    /// v3-Nano flow-matching steps.
+    pub steps: Option<usize>,
+    /// v3-Nano classifier-free guidance.
+    pub cfg: Option<f32>,
+    /// v3-Nano sway sampling coefficient.
+    pub sway: Option<f32>,
+}
+
+/// Ranges of the numeric knobs (inclusive). Single source for every front-end.
+pub mod range {
+    pub const TEMPERATURE: (f32, f32) = (0.0, 1.5);
+    pub const TOP_K: (usize, usize) = (0, 100);
+    pub const TOP_P: (f32, f32) = (0.1, 1.0);
+    pub const REPETITION_PENALTY: (f32, f32) = (1.0, 2.0);
+    pub const REPETITION_WINDOW: (usize, usize) = (0, 256);
+    pub const MAX_NEW_FRAMES: (usize, usize) = (50, 1200);
+    pub const MAX_CHARS: (usize, usize) = (60, 400);
+    pub const BABBLE_RETRIES: (usize, usize) = (0, 3);
+    pub const SPEED: (f32, f32) = (0.5, 2.0);
+    pub const STEPS: (usize, usize) = (1, 64);
+    pub const CFG: (f32, f32) = (0.0, 10.0);
+    pub const SWAY: (f32, f32) = (-2.0, 2.0);
+}
+
+fn clamp_f(v: f32, (lo, hi): (f32, f32)) -> f32 {
+    if v.is_nan() { lo } else { v.clamp(lo, hi) }
+}
+
+fn clamp_u(v: usize, (lo, hi): (usize, usize)) -> usize {
+    v.clamp(lo, hi)
+}
+
+fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("giá trị `{other}` không phải true/false")),
+    }
+}
+
+impl SynthOverrides {
+    /// `base` with every set override applied (clamped into its range).
+    pub fn apply(&self, base: &SynthParams) -> SynthParams {
+        let mut p = base.clone();
+        if let Some(v) = self.temperature {
+            p.temperature = clamp_f(v, range::TEMPERATURE);
+        }
+        if let Some(v) = self.top_k {
+            p.top_k = clamp_u(v, range::TOP_K);
+        }
+        if let Some(v) = self.top_p {
+            p.top_p = clamp_f(v, range::TOP_P);
+        }
+        if let Some(v) = self.repetition_penalty {
+            p.repetition_penalty = clamp_f(v, range::REPETITION_PENALTY);
+        }
+        if let Some(v) = self.repetition_window {
+            p.repetition_window = clamp_u(v, range::REPETITION_WINDOW);
+        }
+        if let Some(v) = self.max_new_frames {
+            p.max_new_frames = clamp_u(v, range::MAX_NEW_FRAMES);
+        }
+        if let Some(v) = self.max_chars {
+            p.max_chars = clamp_u(v, range::MAX_CHARS);
+        }
+        if let Some(v) = self.babble_retries {
+            p.babble_retries = clamp_u(v, range::BABBLE_RETRIES);
+        }
+        if let Some(v) = self.denoise {
+            p.denoise = v;
+        }
+        if let Some(v) = self.use_ref_codes {
+            p.use_ref_codes = v;
+        }
+        if let Some(v) = self.speed {
+            p.nano_speed = clamp_f(v, range::SPEED);
+        }
+        if let Some(v) = self.steps {
+            p.nano_steps = clamp_u(v, range::STEPS);
+        }
+        if let Some(v) = self.cfg {
+            p.nano_cfg = clamp_f(v, range::CFG);
+        }
+        if let Some(v) = self.sway {
+            p.nano_sway = clamp_f(v, range::SWAY);
+        }
+        p
+    }
+
+    /// Every override set in `other` replaces the one here.
+    pub fn merge(&mut self, other: &SynthOverrides) {
+        macro_rules! take {
+            ($($f:ident),*) => { $( if other.$f.is_some() { self.$f = other.$f; } )* };
+        }
+        take!(
+            temperature, top_k, top_p, repetition_penalty, repetition_window, max_new_frames,
+            max_chars, babble_retries, denoise, use_ref_codes, seed, speed, steps, cfg, sway
+        );
+    }
+
+    /// Set one knob from text (HTTP multipart fields, CLI flags). `name` is the
+    /// snake_case field name, its camelCase alias, or a CLI spelling (`temp`,
+    /// `top-k`, `rep-penalty`, `rep-window`, ...). Returns `Ok(false)` for an unknown name.
+    pub fn set_from_str(&mut self, name: &str, raw: &str) -> Result<bool, String> {
+        let key = name.trim().trim_start_matches('-').replace('-', "_");
+        let v = raw.trim();
+        let num_err = |kind: &str| format!("`{name}` phải là {kind} (nhận `{v}`).");
+        macro_rules! float {
+            ($f:ident) => {
+                self.$f = Some(v.parse::<f32>().map_err(|_| num_err("số thực"))?)
+            };
+        }
+        macro_rules! int {
+            ($f:ident) => {
+                self.$f = Some(v.parse::<usize>().map_err(|_| num_err("số nguyên không âm"))?)
+            };
+        }
+        match key.as_str() {
+            "temperature" | "temp" => float!(temperature),
+            "top_k" | "topK" => int!(top_k),
+            "top_p" | "topP" => float!(top_p),
+            "repetition_penalty" | "repetitionPenalty" | "rep_penalty" => float!(repetition_penalty),
+            "repetition_window" | "repetitionWindow" | "rep_window" => int!(repetition_window),
+            "max_new_frames" | "maxNewFrames" => int!(max_new_frames),
+            "max_chars" | "maxChars" => int!(max_chars),
+            "babble_retries" | "babbleRetries" => int!(babble_retries),
+            "speed" => float!(speed),
+            "steps" => int!(steps),
+            "cfg" => float!(cfg),
+            "sway" => float!(sway),
+            "seed" => {
+                self.seed = Some(v.parse::<u64>().map_err(|_| num_err("số nguyên không âm"))?)
+            }
+            "denoise" => self.denoise = Some(parse_bool(v).map_err(|e| format!("`{name}`: {e}"))?),
+            "use_ref_codes" | "useRefCodes" => {
+                self.use_ref_codes = Some(parse_bool(v).map_err(|e| format!("`{name}`: {e}"))?)
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_snake_and_camel_names_and_clamping() {
+        let snake: SynthOverrides =
+            serde_json::from_str(r#"{"top_k": 500, "max_chars": 10, "temperature": 0.6}"#).unwrap();
+        let camel: SynthOverrides =
+            serde_json::from_str(r#"{"topK": 500, "maxChars": 10, "temperature": 0.6}"#).unwrap();
+        assert_eq!(snake, camel);
+        let p = snake.apply(&SynthParams::default());
+        assert_eq!(p.top_k, 100);
+        assert_eq!(p.max_chars, 60);
+        assert!((p.temperature - 0.6).abs() < 1e-6);
+        // Unknown fields (e.g. OpenAI's `instructions`) are ignored.
+        assert!(serde_json::from_str::<SynthOverrides>(r#"{"instructions": "calm"}"#).is_ok());
+        // Wrong type is an error.
+        assert!(serde_json::from_str::<SynthOverrides>(r#"{"top_k": "many"}"#).is_err());
+    }
+
+    #[test]
+    fn text_setter_and_merge() {
+        let mut o = SynthOverrides::default();
+        assert!(o.set_from_str("--temp", "0.7").unwrap());
+        assert!(o.set_from_str("top-k", "30").unwrap());
+        assert!(o.set_from_str("rep_penalty", "1.3").unwrap());
+        assert!(o.set_from_str("denoise", "false").unwrap());
+        assert!(!o.set_from_str("bogus", "1").unwrap());
+        assert!(o.set_from_str("top_k", "-1").is_err());
+        let mut req = SynthOverrides { top_k: Some(10), ..Default::default() };
+        let mut base = o.clone();
+        base.merge(&req);
+        assert_eq!(base.top_k, Some(10));
+        assert_eq!(base.temperature, Some(0.7));
+        req.merge(&SynthOverrides::default());
+        assert_eq!(req.top_k, Some(10));
+    }
+
+    #[test]
+    fn openai_alias_mapping() {
+        assert_eq!(map_openai_voice_alias("Alloy"), "Hải Đăng");
+        assert_eq!(map_openai_voice_alias("hai_dang"), "hai_dang");
+    }
+}

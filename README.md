@@ -138,7 +138,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 ./vieneu info                                   # GPU, ONNX Runtime, model đã tải
 ```
 
-Tuỳ chọn hay dùng: `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
+Tuỳ chọn hay dùng: `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu, đủ bảng ở [mục 5](#5-http-api-chuẩn-openai)), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). `vieneu <lệnh> --help` liệt kê tuỳ chọn riêng của từng lệnh. Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
 
 **Chuẩn hoá văn bản & cảm xúc:** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Chèn `[cười]`, `[thở dài]`, `[hắng giọng]` vào văn bản để thêm cảm xúc.
 
@@ -159,7 +159,7 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application
 
 | Route | Chức năng |
 | :--- | :--- |
-| `POST /v1/audio/speech` | Đọc văn bản (`wav`, `pcm`; `mp3`/`opus`/`flac` khi có `ffmpeg`; `"stream": true` để stream) |
+| `POST /v1/audio/speech` | Đọc văn bản (`wav`, `pcm`; `mp3`/`opus`/`flac`/`aac` khi có `ffmpeg`; `"stream": true` để stream, chỉ áp dụng cho `wav`/`pcm`) |
 | `POST /v1/audio/clone` | Nhân bản giọng + đọc trong 1 request (trả điểm giống giọng ở header `X-SECS`) |
 | `GET /v1/voices` · `GET /v1/voices/{id}` | Danh sách / chi tiết giọng (cả giọng nhân bản) |
 | `POST /v1/voices/clone` · `DELETE /v1/voices/{id}` | Lưu / xoá giọng nhân bản (`voices/<id>.json`) |
@@ -179,6 +179,36 @@ with client.audio.speech.with_streaming_response.create(
 ```
 
 Chạy dưới `systemd`: `ExecStart=/opt/vieneu/vieneu serve --host 0.0.0.0 --port 8080`, `Restart=on-failure` (server dừng êm khi nhận `SIGTERM`).
+
+**Tham số tổng hợp** — dùng chung cho CLI, HTTP API và `worker`, cùng khoảng giá trị. Giá trị ngoài khoảng được kẹp về biên, giá trị sai kiểu bị từ chối. Cờ truyền cho `vieneu serve` / `vieneu worker` là mặc định; từng request ghi đè được.
+
+| HTTP / worker (JSON) | CLI | Khoảng (mặc định) |
+| :--- | :--- | :--- |
+| `temperature` | `--temp` | 0–1.5 (0.8) |
+| `top_k` · `topK` | `--top-k` | 0–100 (25) |
+| `top_p` · `topP` | `--top-p` | 0.1–1 (0.95) |
+| `repetition_penalty` · `repetitionPenalty` | `--rep-penalty` | 1–2 (1.2) |
+| `repetition_window` · `repetitionWindow` | `--rep-window` | 0–256 (64) |
+| `max_new_frames` · `maxNewFrames` | `--max-new-frames` | 50–1200 (300) |
+| `max_chars` · `maxChars` | `--max-chars` | 60–400 (180) |
+| `babble_retries` · `babbleRetries` | `--babble-retries` | 0–3 (2) |
+| `denoise` · `use_ref_codes` (`useRefCodes`) | `--no-denoise` · `--no-ref-codes` | true/false (true) |
+| `seed` | `--seed` | số nguyên ≥ 0 |
+| `speed` · `steps` · `cfg` · `sway` | `--speed` · `--steps` · `--cfg` · `--sway` | chỉ model `nano`: 0.5–2 (1) · 1–64 (16) · 0–10 (3) · -2–2 (0) |
+
+- Trường `voice` nhận: tên/slug có sẵn, tên giọng OpenAI, hoặc id giọng clone đã lưu (cả CLI `-v` và `worker`).
+- `/v1/audio/clone` và `/v1/voices/clone` nhận các trường trên ở cả JSON lẫn `multipart/form-data`; tệp mẫu đặt ở trường `audio`, `file` hoặc `ref`.
+- Header phản hồi: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`, `X-SECS` (clone). `X-VieNeu-Warning` khi `speed` gửi cho model không phải `nano` (bị bỏ qua); `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac` (trả cả tệp một lần).
+
+**`vieneu worker`** — daemon JSON-lines cho ứng dụng nhúng (mỗi dòng stdin một request, mỗi dòng stdout một sự kiện; tự giải phóng model sau `--idle-timeout` giây):
+
+```bash
+echo '{"id":"1","directory":"/tmp/out","scenes":[{"narration":"Xin chào.","voice":"hai_dang"}],"options":{"seed":7,"top_k":25}}' \
+  | ./vieneu worker --model q8
+```
+
+- Request: `directory` (thư mục ghi `scene-<n>.wav`, phải tồn tại), `scenes` (1–60 phần tử `{narration, voice?}`, mỗi đoạn ≤ 600 ký tự), `voice` mặc định, `outputOffset`, `stream`, `referenceAudio` (đường dẫn mẫu để nhân bản), `voiceProfile` (hồ sơ `.json`), `options` (tham số ở bảng trên, thêm `threads` 0–16 chỉ có tác dụng ở request nạp model). `{"action":"unload"}` giải phóng model ngay.
+- Sự kiện: `loading`, `loaded`, `scene` (xong một đoạn), `audio` (khi `stream`: PCM base64 từng phần), `timing`, `complete`, `error`, `unloaded`.
 
 ---
 
@@ -230,7 +260,10 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 | `CANDLE_NUM_THREADS` | tự động | Số luồng CPU (tương đương `--threads`; `--threads` thắng nếu đặt cả hai); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`) |
 | `VIENEU_KERNEL_THREADS` | số CPU được cấp | Số luồng của kernel giải mã từng token |
 | `VIENEU_HOST_KERNELS` | `1` | `0` = tắt kernel CPU tối ưu, quay về đồ thị Candle gốc (để đối chiếu/gỡ lỗi) |
+| `VIENEU_KERNEL_SPIN_US` | `100` | Số µs luồng kernel chờ quay trước khi ngủ |
 | `VIENEU_PROFILE` | – | `1` = in thời gian từng giai đoạn (prefill, decode, codec…) |
+| `ORT_DYLIB_PATH` · `VIENEU_FFMPEG_PATH` | tự dò | Đường dẫn thư viện ONNX Runtime / `ffmpeg` nếu đặt ở chỗ khác |
+| `VIENEU_VOICES_JSON` · `VIENEU_NANO_VOICES_JSON` | tự dò | Danh mục giọng có sẵn tuỳ chỉnh |
 
 **Mẹo cho VPS:**
 - CPU có **AVX2 + FMA** nhanh hơn nhiều; VPS KVM nên chọn CPU `host-passthrough` (kiểm tra `lscpu | grep avx2`). Không có AVX2 vẫn chạy được.

@@ -27,7 +27,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use regex::Regex;
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -5201,93 +5201,58 @@ fn validate_output_directory(raw: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn validate_and_parse_options(options: &Value) -> Result<(SynthParams, usize, Option<u64>), String> {
-    let empty_obj = Map::new();
-    let opts = options.as_object().unwrap_or(&empty_obj);
-    let get_f = |k: &str, lo: f64, hi: f64, def: f64| -> Result<f64, String> {
-        let Some(v) = opts.get(k) else {
-            return Ok(def);
-        };
-        if v.is_boolean() {
-            return Err("Invalid synthesis control".to_string());
+/// Parse a worker request's `options` on top of the worker's defaults. Knobs use the
+/// shared [`crate::synth_opts::SynthOverrides`] names (camelCase or snake_case) and are
+/// clamped into range like the CLI and HTTP API. `threads` (0–16) only takes effect on
+/// the request that loads the model.
+fn validate_and_parse_options(
+    options: &Value,
+    defaults: &crate::synth_opts::SynthOverrides,
+    default_threads: usize,
+) -> Result<(SynthParams, usize, Option<u64>), String> {
+    let mut merged = defaults.clone();
+    let mut threads = default_threads;
+    if let Some(obj) = options.as_object() {
+        let req: crate::synth_opts::SynthOverrides = serde_json::from_value(options.clone())
+            .map_err(|e| format!("Invalid synthesis control: {e}"))?;
+        merged.merge(&req);
+        if let Some(v) = obj.get("threads").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "Invalid synthesis control: `threads` must be a non-negative integer".to_string())?;
+            threads = (n as usize).min(16);
         }
-        let n = v
-            .as_f64()
-            .ok_or_else(|| "Invalid synthesis control".to_string())?;
-        if !n.is_finite() || n < lo || n > hi {
-            return Err("Invalid synthesis control".to_string());
-        }
-        Ok(n)
-    };
-    let get_i = |k: &str, lo: i64, hi: i64, def: i64| -> Result<i64, String> {
-        let Some(v) = opts.get(k) else {
-            return Ok(def);
-        };
-        if v.is_boolean() {
-            return Err("Expected integer control".to_string());
-        }
-        let n = v
-            .as_i64()
-            .ok_or_else(|| "Expected integer control".to_string())?;
-        if n < lo || n > hi {
-            return Err("Invalid synthesis control".to_string());
-        }
-        Ok(n)
-    };
-    let get_b = |k: &str, def: bool| -> Result<bool, String> {
-        let Some(v) = opts.get(k) else {
-            return Ok(def);
-        };
-        v.as_bool()
-            .ok_or_else(|| "Expected boolean control".to_string())
-    };
+    }
+    Ok((merged.apply(&SynthParams::default()), threads, merged.seed))
+}
 
-    let temperature = get_f("temperature", 0.0, 1.5, 0.8)? as f32;
-    let top_k = get_i("topK", 0, 100, 25)? as usize;
-    let top_p = get_f("topP", 0.1, 1.0, 0.95)? as f32;
-    let repetition_penalty = get_f("repetitionPenalty", 1.0, 2.0, 1.2)? as f32;
-    let repetition_window = get_i("repetitionWindow", 0, 256, 64)? as usize;
-    let max_chars = get_i("maxChars", 80, 400, 180)? as usize;
-    let max_new_frames = get_i("maxNewFrames", 300, 1200, 300)? as usize;
-    let threads = get_i("threads", 0, 16, 0)? as usize;
-    let babble_retries = get_i("babbleRetries", 0, 3, 2)? as usize;
-    let denoise = get_b("denoise", true)?;
-    let use_ref_codes = get_b("useRefCodes", true)?;
-    let seed = match opts.get("seed") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            if v.is_boolean() {
-                return Err("Invalid seed".to_string());
-            }
-            let s = v.as_i64().ok_or_else(|| "Invalid seed".to_string())?;
-            if !(0..=2_147_483_647).contains(&s) {
-                return Err("Invalid seed".to_string());
-            }
-            Some(s as u64)
-        }
-    };
+/// Defaults and runtime settings of the JSON-lines `worker`.
+#[derive(Debug, Clone)]
+pub struct WorkerOptions {
+    pub variant: ModelVariant,
+    pub backend: BackendPreference,
+    pub want_cuda: bool,
+    pub idle_timeout_secs: u64,
+    /// CPU threads used when a request does not set `options.threads` (0 = auto).
+    pub threads: usize,
+    /// Synthesis knobs applied before each request's own `options`.
+    pub defaults: crate::synth_opts::SynthOverrides,
+}
 
-    Ok((
-        SynthParams {
-            temperature,
-            top_k,
-            top_p,
-            repetition_penalty,
-            repetition_window,
-            max_new_frames,
-            max_chars,
-            use_ref_codes,
-            denoise,
-            babble_retries,
-            frame_cap: true,
-            nano_steps: 16,
-            nano_cfg: 3.0,
-            nano_sway: 0.0,
-            nano_speed: 1.0,
-        },
-        threads,
-        seed,
-    ))
+/// Speaker embedding, reference codes and Nano style of a voice.
+type VoiceInputs = (Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>);
+
+/// Resolve a voice name for the worker the way the CLI and HTTP API do: OpenAI alias,
+/// then built-in preset, then saved cloned voice `<home>/voices/<id>.json`.
+fn resolve_worker_voice(engine: &VieNeuEngine, home: &Path, name: &str) -> Result<VoiceInputs, String> {
+    let mapped = crate::synth_opts::map_openai_voice_alias(name.trim());
+    if let Some(preset) = engine.resolve_preset_voice(Some(mapped)) {
+        return Ok((preset.speaker_emb.clone(), preset.codes.clone(), preset.nano_style.clone()));
+    }
+    if let Some(profile) = crate::synth_opts::load_saved_voice(home, mapped) {
+        return Ok((profile.speaker_emb, profile.codes, profile.nano_style));
+    }
+    Err(format!("Unknown voice: {name}"))
 }
 
 fn validate_reference_audio_path(raw: &str) -> Result<PathBuf, String> {
@@ -5306,9 +5271,7 @@ fn validate_reference_audio_path(raw: &str) -> Result<PathBuf, String> {
 
 fn execute_worker_request(
     root: &Path,
-    variant: &ModelVariant,
-    backend: BackendPreference,
-    want_cuda: bool,
+    wopts: &WorkerOptions,
     engine_slot: &mut Option<VieNeuEngine>,
     request: &Value,
     req_id: &str,
@@ -5321,7 +5284,8 @@ fn execute_worker_request(
     let directory = validate_output_directory(dir_raw)?;
 
     let options_val = request.get("options").cloned().unwrap_or_else(|| json!({}));
-    let (params, threads, seed) = validate_and_parse_options(&options_val)?;
+    let (params, threads, seed) =
+        validate_and_parse_options(&options_val, &wopts.defaults, wopts.threads)?;
     let mut rng = match seed {
         Some(s) => StdRng::seed_from_u64(s),
         None => StdRng::from_entropy(),
@@ -5365,7 +5329,13 @@ fn execute_worker_request(
 
     if engine_slot.is_none() {
         emit_json_line(out, &json!({ "event": "loading", "id": req_id }));
-        let eng = VieNeuEngine::load_variant_with_backend(root, variant, backend, threads, want_cuda)?;
+        let eng = VieNeuEngine::load_variant_with_backend(
+            root,
+            &wopts.variant,
+            wopts.backend,
+            threads,
+            wopts.want_cuda,
+        )?;
         *engine_slot = Some(eng);
     }
     let engine = engine_slot.as_mut().unwrap();
@@ -5408,18 +5378,22 @@ fn execute_worker_request(
         .or_else(|| engine.default_voice_name())
         .unwrap_or("Hải Đăng")
         .to_string();
+    // Resolve every scene's voice up front so a bad name fails before any audio is made.
+    // A saved cloned voice counts as cloning, like in the CLI and HTTP API.
+    let mut scene_voices: Vec<(VoiceInputs, bool)> = Vec::with_capacity(scenes.len());
     if !is_cloning {
-        if !engine.has_preset_voice(&default_voice_name) {
-            return Err(format!("Unknown preset voice: {default_voice_name}"));
-        }
+        let mut cache: HashMap<String, (VoiceInputs, bool)> = HashMap::new();
         for scene in scenes {
             let v = scene
                 .get("voice")
                 .and_then(Value::as_str)
-                .unwrap_or(default_voice_name.as_str());
-            if !engine.has_preset_voice(v) {
-                return Err(format!("Unknown preset voice: {v}"));
+                .unwrap_or(default_voice_name.as_str())
+                .to_string();
+            if !cache.contains_key(&v) {
+                let saved = !engine.has_preset_voice(crate::synth_opts::map_openai_voice_alias(&v));
+                cache.insert(v.clone(), (resolve_worker_voice(engine, root, &v)?, saved));
             }
+            scene_voices.push(cache[&v].clone());
         }
     }
 
@@ -5437,22 +5411,11 @@ fn execute_worker_request(
         {
             return Err("Invalid narration".to_string());
         }
-        let (spk_emb, ref_codes, nano_style) =
+        let ((spk_emb, ref_codes, nano_style), scene_cloning) =
             if let Some((ref emb, ref codes, ref style)) = cloned_voice {
-                (emb.clone(), codes.clone(), style.clone())
+                ((emb.clone(), codes.clone(), style.clone()), true)
             } else {
-                let vname = scene
-                    .get("voice")
-                    .and_then(Value::as_str)
-                    .unwrap_or(default_voice_name.as_str());
-                let preset = engine
-                    .resolve_preset_voice(Some(vname))
-                    .ok_or_else(|| "Unknown preset voice".to_string())?;
-                (
-                    preset.speaker_emb.clone(),
-                    preset.codes.clone(),
-                    preset.nano_style.clone(),
-                )
+                scene_voices[index].clone()
             };
 
         let wav_path = directory.join(format!("scene-{}.wav", index + output_offset));
@@ -5544,7 +5507,7 @@ fn execute_worker_request(
                 ref_codes.as_deref(),
                 nano_style.as_deref(),
                 &params,
-                is_cloning,
+                scene_cloning,
                 &mut rng,
             )?;
             if audio.len() < min_samples
@@ -5628,6 +5591,22 @@ pub fn run_worker_stdio_with_options(
     want_cuda: bool,
     idle_timeout_secs: u64,
 ) -> i32 {
+    run_worker_stdio_with_config(
+        home,
+        WorkerOptions {
+            variant,
+            backend,
+            want_cuda,
+            idle_timeout_secs,
+            threads: 0,
+            defaults: Default::default(),
+        },
+    )
+}
+
+/// [`run_worker_stdio_with_options`] with CPU threads and default synthesis knobs.
+pub fn run_worker_stdio_with_config(home: &Path, wopts: WorkerOptions) -> i32 {
+    let idle_timeout_secs = wopts.idle_timeout_secs;
     enum StdinEvent {
         Line(String),
         TooLong,
@@ -5743,9 +5722,7 @@ pub fn run_worker_stdio_with_options(
 
         match execute_worker_request(
             home,
-            &variant,
-            backend,
-            want_cuda,
+            &wopts,
             &mut engine_slot,
             &req_val,
             &req_id,
