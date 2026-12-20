@@ -3,7 +3,7 @@
 Quay lại [README](../README.md).
 
 > [!NOTE]
-> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.1`, bạn **không cần tải lại model** và danh mục **33 giọng mới** trong `assets/voices_v3_turbo.json` sẽ tự động được kích hoạt ngay lập tức (không bị tệp 25 giọng cũ trong `models/` che khuất).
+> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.1` trở lên, bạn **không cần tải lại model** và danh mục **33 giọng mới** trong `assets/voices_v3_turbo.json` sẽ tự động được kích hoạt ngay lập tức (không bị tệp 25 giọng cũ trong `models/` che khuất).
 
 ## Trường hợp 1 — Đang chạy bằng Docker Compose (CPU hoặc GPU NVIDIA trên VPS / Server)
 ```bash
@@ -22,7 +22,7 @@ docker image prune -f
 curl -s http://127.0.0.1:8080/health
 docker compose exec vieneu vieneu voices
 ```
-> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.1` / `:0.2.1-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
+> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.2` / `:0.2.2-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
 
 ## Trường hợp 2 — Đang chạy lẻ bằng `docker run` (không dùng Docker Compose)
 ```bash
@@ -107,7 +107,7 @@ Remove-Item "_upd", "vieneu-upd.zip" -Recurse -Force
 ## Trường hợp 6 — Tự biên dịch từ mã nguồn (`git clone` / Cargo)
 ```bash
 git pull origin main
-# (Hoặc khoá đúng bản phát hành ổn định: git fetch --tags && git checkout v0.2.1)
+# (Hoặc khoá đúng bản phát hành ổn định: git fetch --tags && git checkout v0.2.2)
 
 # Biên dịch lại theo nền tảng:
 cargo build --release --bin vieneu                                  # CPU mặc định (Win / Linux / macOS)
@@ -119,7 +119,7 @@ cargo build --release --bin vieneu                                  # CPU mặc 
 ```
 
 ## Trường hợp 7 — Nâng cấp từ `v0.1.x` (ONNX cũ) sang `v0.2.x` (Pure-Rust Candle) HOẶC chỉ cập nhật nóng 33 giọng
-- **7A. Đang nâng cấp từ nhánh `v0.1.x` lên `v0.2.1`:** Thư mục `models/` cũ chứa `onnx_update/` vẫn tiếp tục chạy bình thường với `--backend onnx`. Tuy nhiên, để chuyển sang động cơ **Pure-Rust `Candle`** mới (không suy hao `INT8`, hỗ trợ `BF16` CUDA / `FP16` Metal hoặc bản 1 file `GGUF Q8_0` 179 MB nhẹ RAM), sau khi cập nhật binary theo Trường hợp 1–6 ở trên, chỉ cần tải thêm trọng số Candle:
+- **7A. Đang nâng cấp từ nhánh `v0.1.x` lên `v0.2.x`:** Thư mục `models/` cũ chứa `onnx_update/` vẫn tiếp tục chạy bình thường với `--backend onnx`. Tuy nhiên, để chuyển sang động cơ **Pure-Rust `Candle`** mới (không suy hao `INT8`, hỗ trợ `BF16` CUDA / `FP16` Metal hoặc bản 1 file `GGUF Q8_0` 179 MB nhẹ RAM), sau khi cập nhật binary theo Trường hợp 1–6 ở trên, chỉ cần tải thêm trọng số Candle:
   ```bash
   ./vieneu download                     # Tải base Pure-Rust Candle (.safetensors + MOSS .safetensors, ~343 MB)
   # Hoặc bản nén 1 file GGUF Q8_0 siêu gọn (179 MB):

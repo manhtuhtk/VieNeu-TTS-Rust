@@ -16,7 +16,7 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 - **Sẵn để tích hợp:** HTTP API đúng chuẩn OpenAI TTS (dùng được với OpenAI SDK), streaming, tự giải phóng RAM khi nhàn rỗi.
 
 > [!TIP]
-> **Bản thử nghiệm `v0.2.2-beta`:** sinh giọng trên CPU nhanh hơn 2–3× so với `v0.2.1` (và nhanh hơn Python gốc ở cùng độ chính xác FP32 trên cả Windows, Linux, macOS), RAM giảm gần một nửa, sửa lỗi chậm khi VPS bị giới hạn CPU và lỗi tải model qua proxy. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
+> **Có gì mới ở `v0.2.2`:** sinh giọng trên CPU nhanh hơn 2–3× so với `v0.2.1` (và nhanh hơn Python gốc ở cùng độ chính xác FP32 trên cả Windows, Linux, macOS), RAM giảm gần một nửa, sửa lỗi chậm khi VPS bị giới hạn CPU và lỗi tải model qua proxy. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 

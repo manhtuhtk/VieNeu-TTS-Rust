@@ -4,7 +4,9 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
-## [0.2.2-beta.2] - 2026-12-20 (bản thử nghiệm)
+## [0.2.2] - 2026-12-20
+
+Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bên dưới).
 
 ### Cải thiện hiệu năng (Performance)
 - **Đường Candle `FP32` trên CPU nhanh hơn ~3,6× (#3), vẫn giữ nguyên độ chính xác `FP32` (không lượng tử):** kernel `FP32` SIMD riêng (AVX-512 / AVX2+FMA, tự chọn lúc chạy) cho bước decode của backbone và acoustic decoder, KV cache chỉ ghi nối, LM head vector hoá, codec MOSS chỉ tính attention trên cửa sổ hợp lệ và xả số denormal. Đo trên Xeon 4 luồng, ~7,5 s audio: synth `9,5–10,7 s → 2,6–3,0 s` (Python `vieneu 3.8.7` `fp32` cùng máy: `4,85–5,77 s`), output lệch tối đa 1 LSB.
@@ -19,10 +21,6 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 ### Tài liệu & kiểm thử
 - README viết lại gọn hơn; số đo v0.2.0 và hướng dẫn nâng cấp chi tiết chuyển sang `docs/BENCHMARK-v0.2.0.md`, `docs/UPGRADE.md`.
 - Workflow **Benchmark** đo Rust cũ/mới và Python trên Windows / Linux x64 / Linux ARM64 / macOS, xuất bảng kèm audio mẫu vào `docs/bench/`.
-
----
-
-## [0.2.2-beta.1] - 2026-12-20 (bản thử nghiệm)
 
 ### Sửa lỗi (Fixed)
 - **`q8` GGUF cực chậm trên VM / container bị giới hạn CPU (#2):** Candle chia luồng theo số core vật lý và spin-wait giữa các phép tính; khi tiến trình được cấp ít CPU hơn (`docker --cpus`, cgroup quota, VM bị steal) các luồng tranh nhau làm synth chậm hàng chục lần. Nay số luồng theo CPU thực được cấp (`taskset`/cgroup) và tắt spin; 1 core: `RTF 6,2 → 0,85`.
