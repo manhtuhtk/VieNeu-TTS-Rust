@@ -505,6 +505,7 @@ docker run -d --gpus all --name vieneu-tts-gpu --restart unless-stopped \
 | `VIENEU_PORT` | `8080` | Cổng HTTP ánh xạ ra máy chủ (`<VIENEU_PORT>:8080`) |
 | `VIENEU_BACKEND` | `auto` | Runtime backend (`auto` = ưu tiên Pure-Rust Candle; `candle`; `onnx`) |
 | `VIENEU_MODEL` | `base` | Model sử dụng: `base` (Candle 48 kHz), `q8` (GGUF 179 MB 48 kHz), `nano` (24 kHz VPS nhẹ), `enhanced` (cần `HF_TOKEN`) |
+| `CANDLE_NUM_THREADS` | *tự động* | Số luồng Candle; mặc định theo số CPU thực được cấp (tôn trọng `taskset`/cgroup/`docker --cpus`) |
 | `VIENEU_IDLE_TIMEOUT` | `20` | Số giây nhàn rỗi trước khi tự giải phóng model khỏi RAM/VRAM (`0` để giữ nóng liên tục) |
 | `VIENEU_API_KEY` | *(trống)* | Khoá bảo mật `Authorization: Bearer <key>` cho mọi API trừ `/health` |
 | `HF_TOKEN` | *(trống)* | HuggingFace Read Token (chỉ cần khi đặt `VIENEU_MODEL=enhanced`) |

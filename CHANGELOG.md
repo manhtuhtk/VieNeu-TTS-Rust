@@ -4,6 +4,14 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Unreleased]
+
+### Sửa lỗi (Fixed)
+- **`q8` GGUF cực chậm trên VM / container bị giới hạn CPU (#2):** Candle chia luồng theo số core vật lý và spin-wait giữa các phép tính; khi tiến trình được cấp ít CPU hơn (`docker --cpus`, cgroup quota, VM bị steal) các luồng tranh nhau làm synth chậm hàng chục lần. Nay số luồng theo CPU thực được cấp (`taskset`/cgroup) và tắt spin; 1 core: `RTF 6,2 → 0,85`.
+- **`vieneu download` gãy qua proxy (#2):** tin cả kho CA hệ thống / `SSL_CERT_FILE` (proxy chặn TLS), in rõ nguyên nhân lỗi kèm gợi ý, bỏ timeout tổng 15 phút, tự thử lại 5 lần và tải tiếp từ chỗ đứt (HTTP `Range`).
+
+---
+
 ## [0.2.1] - 2026-12-19
 
 ### Thêm mới (Added)
