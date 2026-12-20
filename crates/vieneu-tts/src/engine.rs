@@ -538,6 +538,14 @@ pub fn default_nano_checkpoint_dir(home: &Path) -> PathBuf {
     home.join("models").join("vieneu-tts-v3-nano")
 }
 
+/// True when the MOSS codec can run under ONNX: either the windowed `decode_step`
+/// export (+ its meta) or the one-shot `decode_full` export is on disk.
+pub fn onnx_codec_files_ready(codec_dir: &Path) -> bool {
+    codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
+        || (codec_dir.join("moss_audio_tokenizer_decode_step.onnx").is_file()
+            && codec_dir.join("codec_browser_onnx_meta.json").is_file())
+}
+
 pub fn default_codec_dir(home: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("VIENEU_CODEC_DIR") {
         let trimmed = env_dir.trim();
@@ -614,7 +622,7 @@ pub fn is_variant_ready(home: &Path, variant: &ModelVariant, backend: BackendPre
         && resolve_candle_moss_dir(&ckpt, &codec_dir).is_some();
     let gguf_ready = find_gguf_in_dir(&ckpt).is_some();
     let onnx_ready = resolve_onnx_turbo_subdir(&ckpt).is_some()
-        && codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
+        && onnx_codec_files_ready(&codec_dir)
         && resolve_onnxruntime_lib(home).is_some();
     match backend {
         BackendPreference::Candle => candle_ready || gguf_ready,
@@ -2845,7 +2853,9 @@ enum EngineCore {
         sess_pre: Session,
         sess_dec: Session,
         sess_ac: Session,
-        sess_codec_dec: Session,
+        /// `decode_full` codec session: only a fallback when the streaming `decode_step`
+        /// codec is unavailable, so it is built on first use (saves ~1.3 s and its RAM at load).
+        sess_codec_dec: Option<Session>,
         sess_codec_step: Option<Session>,
         codec_stream_spec: Option<StreamingDecodeSpec>,
         sess_codec_enc: Option<Session>,
@@ -3085,7 +3095,7 @@ impl VieNeuEngine {
         } else {
             None
         };
-        let onnx_codec_ok = codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file();
+        let onnx_codec_ok = onnx_codec_files_ready(&codec_dir);
 
         let use_candle = match backend {
             BackendPreference::Candle => true,
@@ -3230,13 +3240,6 @@ impl VieNeuEngine {
             use_cuda,
             effective_threads,
         )?;
-        let sess_codec_dec = build_voice_ort_session(
-            root,
-            &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
-            use_cuda,
-            effective_threads,
-        )?;
-
         let (sess_codec_step, codec_stream_spec) = {
             let meta_path = codec_dir.join("codec_browser_onnx_meta.json");
             let step_path = codec_dir.join("moss_audio_tokenizer_decode_step.onnx");
@@ -3259,6 +3262,16 @@ impl VieNeuEngine {
             } else {
                 (None, None)
             }
+        };
+        let sess_codec_dec = if sess_codec_step.is_some() && codec_stream_spec.is_some() {
+            None
+        } else {
+            Some(build_voice_ort_session(
+                root,
+                &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
+                use_cuda,
+                effective_threads,
+            )?)
         };
 
         Ok(Self {
@@ -4034,12 +4047,25 @@ impl VieNeuEngine {
             }
             return Ok(wav);
         }
+        let root = self.root.clone();
+        let codec_dir = self.codec_dir.clone();
+        let want_cuda = self.want_cuda;
+        let threads = self.threads;
         match &mut self.core {
             EngineCore::CandleTurbo { codec, .. } => {
                 let _p = crate::prof::scope(crate::prof::Stage::Codec);
                 codec.decode_full(frames)
             }
             EngineCore::OnnxTurbo { sess_codec_dec, .. } => {
+                if sess_codec_dec.is_none() {
+                    *sess_codec_dec = Some(build_voice_ort_session(
+                        &root,
+                        &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
+                        want_cuda,
+                        threads,
+                    )?);
+                }
+                let sess_codec_dec = sess_codec_dec.as_mut().unwrap();
                 let n_vq = self.cfg.n_vq;
                 let mut flat = Vec::with_capacity(t * n_vq);
                 for row in frames {
@@ -4944,8 +4970,7 @@ impl VieNeuEngine {
                         let wav_chunk = match &self.core {
                             EngineCore::CandleTurbo { codec, .. } => {
                                 let _p = crate::prof::scope(crate::prof::Stage::Codec);
-                                let _p = crate::prof::scope(crate::prof::Stage::Codec);
-                            codec.decode_step(&mut moss_sess, &buffer)?
+                                codec.decode_step(&mut moss_sess, &buffer)?
                             }
                             _ => unreachable!(),
                         };
@@ -5969,8 +5994,11 @@ async fn download_url_streaming(
     let tmp = dest.with_extension("dl.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut last_err = String::new();
+    // Validator (strong ETag or Last-Modified) of the response the temp file came from;
+    // sent as `If-Range` so a file that changed upstream between attempts restarts from 0.
+    let mut validator: Option<String> = None;
     for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
-        match download_attempt(client, url, &tmp, bearer_token).await {
+        match download_attempt(client, url, &tmp, bearer_token, &mut validator).await {
             Ok(AttemptOutcome::Done(written, sha)) => {
                 std::fs::rename(&tmp, dest)
                     .map_err(|e| format!("Không hoàn tất tệp {}: {e}", dest.display()))?;
@@ -6009,7 +6037,7 @@ fn proxy_hint(err: &str) -> &'static str {
     if lower.contains("certificate") || lower.contains("unknownissuer") {
         "\nGợi ý: proxy/tường lửa đang chặn TLS bằng chứng chỉ riêng. Hãy cài CA của proxy vào kho chứng chỉ hệ thống, hoặc đặt biến môi trường SSL_CERT_FILE=/đường/dẫn/ca-bundle.crt rồi chạy lại."
     } else if lower.contains("proxy") || lower.contains("connect") || lower.contains("timed out") {
-        "\nGợi ý: nếu máy đi Internet qua proxy, đặt HTTPS_PROXY=http://host:port (và NO_PROXY nếu cần). Có thể đổi mirror bằng --hf-endpoint https://hf-mirror.com."
+        "\nGợi ý: nếu máy đi Internet qua proxy, đặt HTTPS_PROXY=http://host:port hoặc ALL_PROXY=socks5h://host:port (và NO_PROXY nếu cần). Có thể đổi mirror bằng --hf-endpoint https://hf-mirror.com."
     } else {
         ""
     }
@@ -6020,8 +6048,14 @@ async fn download_attempt(
     url: &str,
     tmp: &Path,
     bearer_token: Option<&str>,
+    validator: &mut Option<String>,
 ) -> Result<AttemptOutcome, String> {
-    let have = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+    let mut have = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+    if have > 0 && validator.is_none() {
+        // Nothing to prove the partial bytes match the current upstream file: restart.
+        let _ = std::fs::remove_file(tmp);
+        have = 0;
+    }
     let mut req = client.get(url);
     if let Some(tok) = bearer_token {
         if !tok.is_empty() {
@@ -6030,6 +6064,9 @@ async fn download_attempt(
     }
     if have > 0 {
         req = req.header("Range", format!("bytes={have}-"));
+        if let Some(v) = validator.as_deref() {
+            req = req.header("If-Range", v);
+        }
     }
     let resp = match req.send().await {
         Ok(r) => r,
@@ -6063,8 +6100,23 @@ async fn download_attempt(
         return Err(format!("{msg}{}", proxy_hint(&msg)));
     }
 
-    // Resume only if the server honoured the Range request; otherwise restart from zero.
-    let resumed = have > 0 && code == reqwest::StatusCode::PARTIAL_CONTENT;
+    // Resume only if the server honoured the Range request at the right offset;
+    // otherwise (incl. 200 because `If-Range` no longer matches) restart from zero.
+    let range_ok = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(&format!("bytes {have}-")));
+    let resumed = have > 0 && code == reqwest::StatusCode::PARTIAL_CONTENT && range_ok;
+    if !resumed {
+        let h = resp.headers();
+        *validator = h
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.starts_with("W/"))
+            .or_else(|| h.get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()))
+            .map(str::to_owned);
+    }
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut file = if resumed {

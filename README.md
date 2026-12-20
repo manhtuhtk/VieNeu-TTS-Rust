@@ -72,7 +72,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 | :--- | :---: | :---: | :---: | :---: |
 | Linux x64 — AMD EPYC 7763, 2 nhân / 4 luồng | 4.36 | 9.31 | **3.52** | **3.52** |
 | Windows x64 — AMD EPYC 7763, 2 nhân / 4 luồng | 3.37 | 6.48 | **3.12** | **1.98** |
-| Linux ARM64 — Neoverse-V3, 4 nhân | 4.89 | 7.22 | **2.67** | **2.27** |
+| Linux ARM64 — Neoverse-N2, 4 nhân | 4.89 | 7.22 | **2.67** | **2.27** |
 | macOS — Apple M1 (máy ảo, 3 nhân), `--cpu` | 4.31 | 6.88 | **3.16** | **2.75** |
 
 - RAM đỉnh: Python ~1.5 GB · Rust `v0.2.1` base ~1.3 GB · **Rust mới base ~0.7 GB, q8 ~0.4–0.7 GB**.
@@ -104,7 +104,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 ```
 
 - **`enhanced`** là repo gated: đăng nhập HuggingFace, bấm *Accept* tại [blaze-voice-ai/vienue-v3-turbo-enhanced](https://huggingface.co/blaze-voice-ai/vienue-v3-turbo-enhanced), tạo token quyền *Read* tại [settings/tokens](https://huggingface.co/settings/tokens), rồi truyền `--hf-token` (hoặc biến `HF_TOKEN`).
-- **Mạng chặn HuggingFace / proxy công ty:** dùng mirror `--hf-endpoint https://hf-mirror.com` (hoặc `HF_ENDPOINT`); sau proxy có kiểm tra TLS, đặt `HTTPS_PROXY` và `SSL_CERT_FILE` trỏ tới chứng chỉ của proxy. Tải bị đứt sẽ tự nối tiếp.
+- **Mạng chặn HuggingFace / proxy công ty:** dùng mirror `--hf-endpoint https://hf-mirror.com` (hoặc `HF_ENDPOINT`); sau proxy HTTP đặt `HTTPS_PROXY=http://host:port`, proxy SOCKS5 đặt `ALL_PROXY=socks5h://host:port`; proxy có kiểm tra TLS thì thêm `SSL_CERT_FILE` trỏ tới chứng chỉ của proxy. Tải bị đứt sẽ tự nối tiếp.
 - Mọi model nằm trong `models/` (cạnh file chạy, hoặc thư mục `--home` / `VIENEU_HOME`); tải thêm model không ghi đè model khác.
 
 ---
@@ -219,8 +219,8 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 | `VIENEU_IDLE_TIMEOUT` | `20` | Giây nhàn rỗi trước khi giải phóng model (`0` = giữ luôn) |
 | `VIENEU_API_KEY` | – | Khoá `Bearer` cho HTTP API |
 | `HF_TOKEN` · `HF_ENDPOINT` | – | Token HuggingFace (model gated) · mirror HuggingFace |
-| `HTTPS_PROXY` · `SSL_CERT_FILE` | – | Tải model qua proxy / chứng chỉ của proxy |
-| `CANDLE_NUM_THREADS` | tự động | Số luồng CPU (tương đương `--threads`); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`) |
+| `HTTPS_PROXY` · `ALL_PROXY` · `NO_PROXY` · `SSL_CERT_FILE` | – | Tải model qua proxy HTTP hoặc SOCKS5 (`socks5h://`) / chứng chỉ của proxy |
+| `CANDLE_NUM_THREADS` | tự động | Số luồng CPU (tương đương `--threads`; `--threads` thắng nếu đặt cả hai); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`) |
 | `VIENEU_KERNEL_THREADS` | số CPU được cấp | Số luồng của kernel giải mã từng token |
 | `VIENEU_HOST_KERNELS` | `1` | `0` = tắt kernel CPU tối ưu, quay về đồ thị Candle gốc (để đối chiếu/gỡ lỗi) |
 | `VIENEU_PROFILE` | – | `1` = in thời gian từng giai đoạn (prefill, decode, codec…) |

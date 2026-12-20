@@ -27,7 +27,7 @@ hex = "0.4"
 num_cpus = "1"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots", "gzip", "socks", "system-proxy"] }
 rustfft = "6.4"
 safetensors = "0.8"
 sea-g2p-rs = { path = "../sea-g2p", default-features = false }

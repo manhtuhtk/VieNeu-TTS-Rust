@@ -522,7 +522,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         "Codec MOSS      : Candle={}, ONNX={} ({})",
         codec_dir.join("model-00001-of-00001.safetensors").is_file()
             || codec_dir.join("model.safetensors").is_file(),
-        codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file(),
+        vieneu_tts::engine::onnx_codec_files_ready(&codec_dir),
         codec_dir.display()
     );
     println!(
@@ -1244,7 +1244,14 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Accept `--threads=N` as well as `--threads N`.
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .flat_map(|a| match a.strip_prefix("--threads=") {
+            Some(v) => vec!["--threads".to_string(), v.to_string()],
+            None => vec![a],
+        })
+        .collect();
     // Size Candle's thread pools before any thread exists (see `configure_candle_threads`).
     let threads_arg = args
         .iter()

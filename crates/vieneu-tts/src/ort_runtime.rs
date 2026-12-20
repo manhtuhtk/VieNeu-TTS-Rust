@@ -468,37 +468,42 @@ fn ensure_cuda_dll_search_path(home: &Path) {
 /// honours affinity and cgroup quotas) and disable the spin phase (workers park right away;
 /// measured within noise on dedicated cores).
 ///
-/// `threads > 0` forces an explicit count. Variables the user already set
-/// (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`, `CANDLE_BARRIER_POOL_SPIN_LIMIT`) always win.
+/// `threads > 0` (`--threads N`) forces that count for Candle, rayon and the host decode
+/// kernels, overriding `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS` from the environment.
+/// With `threads == 0` those variables are respected (and the kernels follow them too);
+/// a `CANDLE_BARRIER_POOL_SPIN_LIMIT` the user set always wins.
+///
+/// Library users who embed `vieneu-tts` should call this once at start-up, before the
+/// first Candle op, to get the same behaviour as the CLI.
 pub fn configure_candle_threads(threads: usize) {
-    let n = if threads > 0 {
-        threads
-    } else {
-        crate::fast_f32::usable_cpus()
-    };
-    // The host FP32 decode kernels follow an explicit `--threads` / `CANDLE_NUM_THREADS`;
-    // otherwise they size themselves (available CPUs capped at physical cores).
-    let explicit = if threads > 0 {
-        threads
-    } else {
-        std::env::var("CANDLE_NUM_THREADS")
+    let env_threads = |key: &str| {
+        std::env::var(key)
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
     };
-    crate::fast_f32::set_kernel_threads(explicit);
-    let set_default = |key: &str, val: String| {
-        if std::env::var_os(key).is_none() {
+    // Thread count every pool should agree on: explicit flag, else what the user already
+    // configured, else the CPUs this process may actually use.
+    let explicit = if threads > 0 {
+        Some(threads)
+    } else {
+        env_threads("CANDLE_NUM_THREADS").or_else(|| env_threads("RAYON_NUM_THREADS"))
+    };
+    let n = explicit.unwrap_or_else(crate::fast_f32::usable_cpus);
+    // The host decode kernels follow an explicit count; otherwise they size themselves
+    // from the usable CPUs (`fast_f32::kernel_threads`).
+    crate::fast_f32::set_kernel_threads(explicit.unwrap_or(0));
+    let put = |key: &str, val: String, force: bool| {
+        if force || std::env::var_os(key).is_none() {
             // SAFETY: documented contract — called at startup while the process is
             // still single-threaded, so no concurrent reader of the environment exists.
             unsafe { std::env::set_var(key, val) };
         }
     };
-    if threads > 0 || std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        set_default("CANDLE_NUM_THREADS", n.to_string());
-    }
-    set_default("RAYON_NUM_THREADS", n.to_string());
-    set_default("CANDLE_BARRIER_POOL_SPIN_LIMIT", "0".to_string());
+    let force = threads > 0;
+    put("CANDLE_NUM_THREADS", n.to_string(), force);
+    put("RAYON_NUM_THREADS", n.to_string(), force);
+    put("CANDLE_BARRIER_POOL_SPIN_LIMIT", "0".to_string(), false);
 }
 
 /// Default ONNX Runtime intra-op thread count: the physical cores among the CPUs this
@@ -510,7 +515,44 @@ pub fn configure_candle_threads(threads: usize) {
 /// threads, on the other hand, only adds sync cost for the per-token decode GEMVs.
 pub fn cpu_threads() -> usize {
     let avail = crate::fast_f32::usable_cpus();
-    avail.min(num_cpus::get_physical().max(1)).clamp(1, 8)
+    let physical = allowed_physical_cores().unwrap_or_else(|| num_cpus::get_physical().max(1));
+    avail.min(physical).clamp(1, 8)
+}
+
+/// Linux: number of distinct physical cores among the CPUs in this process's affinity
+/// mask (`Cpus_allowed_list`), so a cpuset like `0,1,16,17` (2 cores × 2 SMT threads)
+/// counts 2, not the host's total. `None` where the topology cannot be read.
+#[cfg(target_os = "linux")]
+fn allowed_physical_cores() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let list = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?
+        .trim();
+    let mut cores = std::collections::HashSet::new();
+    for part in list.split(',').filter(|p| !p.is_empty()) {
+        let (lo, hi) = match part.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?),
+            None => {
+                let v = part.trim().parse::<usize>().ok()?;
+                (v, v)
+            }
+        };
+        for cpu in lo..=hi {
+            let topo = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+            let read = |f: &str| std::fs::read_to_string(format!("{topo}/{f}")).ok();
+            // Offline / absent CPUs have no topology: skip them.
+            if let (Some(core), Some(pkg)) = (read("core_id"), read("physical_package_id")) {
+                cores.insert((pkg.trim().to_owned(), core.trim().to_owned()));
+            }
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn allowed_physical_cores() -> Option<usize> {
+    None
 }
 
 pub fn get_ort_env(home: &Path) -> Result<&'static Environment, String> {

@@ -293,8 +293,15 @@ impl Pool {
             return serial();
         }
         // A second concurrent caller (e.g. two engines in one server) just runs serially.
-        let Ok(_guard) = self.run_lock.try_lock() else {
-            return serial();
+        // A poisoned lock (a kernel panicked earlier and the caller caught it) must not
+        // silently pin every later GEMV to one thread: the pool state is reset per run.
+        let _guard = match self.run_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                self.run_lock.clear_poison();
+                p.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return serial(),
         };
         let sh = self.shared;
         // SAFETY: the pool is closed with no active worker (previous `CloseGuard` waited),
@@ -305,6 +312,9 @@ impl Pool {
             *sh.job.get() = (erased, n_chunks);
         }
         sh.next.store(0, Ordering::SeqCst);
+        // A previous run that unwound on the caller side skipped the check below; drop its
+        // stale flag so this job does not report a panic it did not have.
+        sh.panicked.store(false, Ordering::SeqCst);
         let epoch = (sh.state.load(Ordering::SeqCst) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
         sh.state.store((epoch << 32) | OPEN, Ordering::SeqCst);
         {
@@ -871,6 +881,52 @@ unsafe fn q8_rows_avx2(w: &[u8], a: &Act, y: &mut [f32]) {
     }
 }
 
+/// SSSE3 path for x86-64 CPUs/VMs without AVX2 (e.g. KVM `kvm64` / `x86-64-v2` CPU models):
+/// the same integer math as [`q8_rows_avx2`] on two 16-byte halves per block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn q8_rows_ssse3(w: &[u8], a: &Act, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = a.x.len() / Q8_BLOCK;
+    let rb = nb * Q8_BLOCK_BYTES;
+    let ones = _mm_set1_epi16(1);
+    for (yv, row) in y.iter_mut().zip(w.chunks_exact(rb)) {
+        let rp = row.as_ptr();
+        let xp = a.qs.as_ptr();
+        // SAFETY: `row` holds `nb` blocks of 34 bytes and `a.qs` `nb * 32` values; every
+        // load below stays inside them (unaligned loads).
+        unsafe {
+            let mut acc0 = _mm_setzero_ps();
+            let mut acc1 = _mm_setzero_ps();
+            let mut b = 0usize;
+            while b < nb {
+                let blk = rp.add(b * Q8_BLOCK_BYTES);
+                let d = q8_scale(std::slice::from_raw_parts(blk, 2)) * *a.qd.get_unchecked(b);
+                let xb = xp.add(b * Q8_BLOCK);
+                let mut p32 = _mm_setzero_si128();
+                for h in 0..2 {
+                    let bw = _mm_loadu_si128(blk.add(2 + 16 * h) as *const __m128i);
+                    let bx = _mm_loadu_si128(xb.add(16 * h) as *const __m128i);
+                    let aw = _mm_sign_epi8(bw, bw);
+                    let sx = _mm_sign_epi8(bx, bw);
+                    let p16 = _mm_maddubs_epi16(aw, sx);
+                    p32 = _mm_add_epi32(p32, _mm_madd_epi16(ones, p16));
+                }
+                let prod = _mm_mul_ps(_mm_set1_ps(d), _mm_cvtepi32_ps(p32));
+                if b & 1 == 0 {
+                    acc0 = _mm_add_ps(acc0, prod);
+                } else {
+                    acc1 = _mm_add_ps(acc1, prod);
+                }
+                b += 1;
+            }
+            let q = _mm_add_ps(acc0, acc1);
+            let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+            *yv = _mm_cvtss_f32(_mm_add_ss(q, _mm_shuffle_ps::<1>(q, q)));
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn q8_rows_sdot(w: &[u8], a: &Act, y: &mut [f32]) {
@@ -926,12 +982,23 @@ fn q8_rows(w: &[u8], a: &Act, y: &mut [f32]) {
         // SAFETY: avx2 + fma + f16c detected at runtime.
         return unsafe { q8_rows_avx2(w, a, y) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if q8_ssse3() {
+        // SAFETY: ssse3 detected at runtime.
+        return unsafe { q8_rows_ssse3(w, a, y) };
+    }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: dotprod detected at runtime.
         return unsafe { q8_rows_sdot(w, a, y) };
     }
     q8_rows_generic(w, a, y)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q8_ssse3() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| std::is_x86_feature_detected!("ssse3"))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1155,6 +1222,45 @@ mod tests {
     }
 
     #[test]
+    fn q8_kernels_handle_minus_128_weights() {
+        // GGUF files from other tools may hold the byte -128; |w| = 128 must stay correct in
+        // the maddubs kernels (|w| is the unsigned operand, x carries the sign, |x| <= 127).
+        let (rows, cols) = (5usize, 64usize);
+        let scale = half::f16::from_f32(0.5).to_bits().to_le_bytes();
+        let mut data = Vec::new();
+        for r in 0..rows {
+            for b in 0..cols / Q8_BLOCK {
+                data.extend_from_slice(&scale);
+                for k in 0..Q8_BLOCK {
+                    let q: i8 = if (r + b + k) % 3 == 0 { -128 } else { 127 - (k as i8) };
+                    data.push(q as u8);
+                }
+            }
+        }
+        let x: Vec<f32> = (0..cols).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let act = Act::new(&x, true);
+        let mut want = vec![0.0f32; rows];
+        q8_rows_generic(&data, &act, &mut want);
+        let mut got = vec![0.0f32; rows];
+        q8_rows(&data, &act, &mut got);
+        #[cfg(target_arch = "x86_64")]
+        let mut sse = vec![0.0f32; rows];
+        #[cfg(target_arch = "x86_64")]
+        if q8_ssse3() {
+            // SAFETY: ssse3 detected above.
+            unsafe { q8_rows_ssse3(&data, &act, &mut sse) };
+        } else {
+            sse.copy_from_slice(&want);
+        }
+        for i in 0..rows {
+            let tol = 1e-5 * (1.0 + want[i].abs());
+            assert!((got[i] - want[i]).abs() < tol, "row {i}: {} vs {}", got[i], want[i]);
+            #[cfg(target_arch = "x86_64")]
+            assert!((sse[i] - want[i]).abs() < tol, "row {i} ssse3: {} vs {}", sse[i], want[i]);
+        }
+    }
+
+    #[test]
     fn q8_gemv_matches_candle_qmatmul() {
         use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
         use candle_core::{Device, Module, Tensor};
@@ -1179,6 +1285,15 @@ mod tests {
         gemv_w(W::Q8(&data), &x, &mut y);
         let mut generic = vec![0.0f32; rows];
         q8_rows_generic(&data, &Act::new(&x, true), &mut generic);
+        #[cfg(target_arch = "x86_64")]
+        if q8_ssse3() {
+            let mut sse = vec![0.0f32; rows];
+            // SAFETY: ssse3 detected above.
+            unsafe { q8_rows_ssse3(&data, &Act::new(&x, true), &mut sse) };
+            for i in 0..rows {
+                assert!((sse[i] - want[i]).abs() < 1e-4 * (1.0 + want[i].abs()), "row {i} ssse3");
+            }
+        }
         for i in 0..rows {
             let tol = 1e-4 * (1.0 + want[i].abs());
             assert!(

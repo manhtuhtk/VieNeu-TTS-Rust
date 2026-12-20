@@ -4,6 +4,23 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [0.2.3] - Chưa phát hành
+
+### Cải thiện hiệu năng (Performance)
+- **`--backend onnx` nạp model nhanh hơn (~0,3 s, ~15% trên máy thử 4 luồng):** session `decode_full` của codec MOSS chỉ được tạo khi thật sự cần (khi model thiếu `decode_step`); trước đây luôn được tạo dù không dùng. Thư mục codec chỉ có `decode_step` + `codec_browser_onnx_meta.json` (không có `decode_full`) nay cũng được coi là đủ.
+- **`q8` trên CPU x86 cũ không có AVX2 (chỉ SSSE3):** thêm kernel Q8_0 SSSE3, nhanh ~2× so với đường generic.
+
+### Sửa lỗi (Bug Fixes)
+- **Tải model qua proxy SOCKS5 và proxy hệ thống (#2):** hỗ trợ `ALL_PROXY` / `HTTPS_PROXY=socks5h://host:port`; trên Windows/macOS tự dùng proxy cài trong hệ điều hành khi không đặt biến môi trường. Gợi ý lỗi mạng nhắc cả proxy SOCKS và `NO_PROXY`.
+- **Tải nối tiếp an toàn hơn:** lần thử lại gửi `Range` kèm `If-Range` (ETag/Last-Modified của lần đầu) và kiểm tra `Content-Range`; nếu file trên server đã đổi thì tải lại từ đầu thay vì ghép sai.
+- **`--threads N` nay luôn thắng `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS` có sẵn trong môi trường**, và chấp nhận cả cú pháp `--threads=N`. Khi không truyền `--threads`, biến môi trường vẫn được tôn trọng.
+- **Thread pool của kernel decode:** nếu một lần chạy bị panic, pool không còn rơi vĩnh viễn về chế độ 1 luồng, và lần chạy sau không báo panic oan do cờ cũ còn sót.
+- **Số luồng ONNX mặc định trên Linux** đếm số nhân vật lý *trong tập CPU được cấp* (cpuset/taskset) thay vì của cả máy chủ — vd. cpuset `0,1,16,17` (2 nhân × 2 luồng SMT) nay dùng 2 luồng.
+
+### Khác
+- Workflow benchmark chỉ commit `docs/bench` khi chạy tay (`workflow_dispatch`), không còn commit tự động khi push.
+- Dọn file `__pycache__` lỡ commit, sửa tên CPU ARM64 trong README (Neoverse-N2).
+
 ## [0.2.2] - 2026-12-20
 
 Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bên dưới).

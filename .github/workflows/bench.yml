@@ -173,7 +173,7 @@ jobs:
   publish:
     name: Publish tables + audio to docs/bench
     needs: bench
-    if: ${{ always() && (github.event_name == 'push' || inputs.publish || inputs.report_run_id) }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.report_run_id) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -205,6 +205,8 @@ jobs:
           cat docs/bench/README.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit
+        env:
+          BRANCH: ${{ github.ref_name }}
         run: |
           git config user.name "vuisme"
           git config user.email "96235876+vuisme@users.noreply.github.com"
@@ -212,7 +214,7 @@ jobs:
           if git diff --cached --quiet; then echo "no changes"; exit 0; fi
           git commit -m "bench: update docs/bench"
           for i in 1 2 3 4; do
-            git push origin "HEAD:${{ github.ref_name }}" && exit 0
-            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:$BRANCH" && exit 0
+            git pull --rebase origin "$BRANCH"
           done
           exit 1

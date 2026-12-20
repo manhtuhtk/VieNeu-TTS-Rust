@@ -22,3 +22,7 @@
 *.tmp
 *.dl.tmp
 *.download
+
+# Python bytecode (bench scripts)
+__pycache__/
+*.pyc
