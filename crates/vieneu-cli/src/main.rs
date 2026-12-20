@@ -45,7 +45,9 @@ TUỲ CHỌN CHUNG:
   --model <base|q8|nano|enhanced|path> Chọn model (mặc định: base; q8 = GGUF 179 MB; nano = 24 kHz VPS nhẹ)
   --checkpoint <path>         Trỏ tới thư mục checkpoint (.safetensors / onnx_update) hoặc tệp `.gguf`
   --auto-download             Tự động tải model còn thiếu từ HuggingFace trước khi chạy
-  --cpu                       Ép chạy CPU (mặc định tự dùng CUDA/Metal GPU nếu sẵn sàng)
+  --cpu                       Ép chạy CPU (mặc định dùng GPU nếu bản build hỗ trợ: Metal trên macOS arm64,
+                              CUDA với Docker :cuda12 / tự build --features cuda / --backend onnx sau `download --ort cuda`;
+                              tệp tải về cho Windows/Linux chạy Candle trên CPU — xem `vieneu info`)
   --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo số CPU thực được cấp, tôn trọng taskset/cgroup)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
   --seed <u64>                Hạt giống ngẫu nhiên để tái lập kết quả

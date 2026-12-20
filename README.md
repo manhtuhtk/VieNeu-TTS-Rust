@@ -28,12 +28,19 @@ Tải gói cho máy của bạn từ [Releases](https://github.com/vuisme/VieNeu
 
 | Máy | Tệp | Tăng tốc có sẵn |
 | :--- | :--- | :--- |
-| Windows 10/11 x64 | `vieneu-windows-x86_64.zip` | CPU (thêm CUDA bằng `download --ort cuda`) |
-| Linux x64 (glibc 2.27+) | `vieneu-linux-x86_64.tar.gz` | CPU (thêm CUDA bằng `download --ort cuda`) |
+| Windows 10/11 x64 | `vieneu-windows-x86_64.zip` | CPU (GPU NVIDIA: xem ghi chú dưới bảng) |
+| Linux x64 (glibc 2.27+) | `vieneu-linux-x86_64.tar.gz` | CPU (GPU NVIDIA: xem ghi chú dưới bảng) |
 | Linux ARM64 (Ampere, Graviton…) | `vieneu-linux-arm64.tar.gz` | CPU |
 | macOS Apple Silicon | `vieneu-macos-arm64.tar.gz` | Metal GPU + Accelerate |
 | macOS Intel | `vieneu-macos-x86_64.tar.gz` | Accelerate |
 | Docker | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | xem [Docker](#9-docker) |
+
+> **GPU NVIDIA:** tệp tải về cho Windows/Linux **không** build kèm Candle CUDA, nên engine Candle (mặc định) luôn chạy trên CPU dù máy có GPU. Muốn chạy GPU NVIDIA, chọn một trong ba cách:
+> - ONNX Runtime CUDA với chính tệp tải về: `vieneu download --ort cuda` rồi chạy kèm `--backend onnx`.
+> - Docker `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (Candle CUDA BF16, xem [Docker](#9-docker)).
+> - Tự build: `cargo build --release --features cuda --bin vieneu` (xem [mục 10](#10-cập-nhật--build-từ-mã-nguồn)).
+>
+> `vieneu info` cho biết bản đang dùng hỗ trợ gì (dòng `Candle compiled`).
 
 **Linux / macOS** (đổi tên tệp theo máy; ví dụ dưới là Linux x64):
 
