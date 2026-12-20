@@ -27,8 +27,10 @@ use std::{borrow::Cow, collections::HashMap, path::Path};
 #[derive(Debug)]
 pub enum CandleLinear {
     Dense {
-        weight: Tensor,       // [out, in]
-        weight_t: Tensor,     // [in, out] contiguous for fast matmul
+        /// `[out, in]`, contiguous. `forward` multiplies by the transposed *view*: the CPU
+        /// `gemm` and Accelerate backends take strides, so no second `[in, out]` copy of
+        /// every weight matrix is kept in memory.
+        weight: Tensor,
         bias: Option<Tensor>, // [out]
     },
     Quantized {
@@ -39,15 +41,16 @@ pub enum CandleLinear {
 
 impl CandleLinear {
     pub fn from_dense(weight: Tensor, bias: Option<Tensor>) -> Result<Self, String> {
-        let weight_t = weight
-            .t()
-            .and_then(|t| t.contiguous())
-            .map_err(|e| format!("CandleLinear transpose lỗi: {e}"))?;
-        Ok(Self::Dense {
-            weight,
-            weight_t,
-            bias,
-        })
+        let weight = weight
+            .contiguous()
+            .map_err(|e| format!("CandleLinear contiguous lỗi: {e}"))?;
+        if weight.rank() != 2 {
+            return Err(format!(
+                "CandleLinear cần weight 2 chiều, nhận {:?}",
+                weight.dims()
+            ));
+        }
+        Ok(Self::Dense { weight, bias })
     }
 
     pub fn from_qtensor(qtensor: QTensor, bias: Option<Tensor>) -> Result<Self, String> {
@@ -65,11 +68,8 @@ impl CandleLinear {
 
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         match self {
-            Self::Dense {
-                weight_t,
-                bias,
-                ..
-            } => {
+            Self::Dense { weight, bias } => {
+                let weight_t = &weight.t()?;
                 let target_dtype = weight_t.dtype();
                 let x_in = if x.dtype() != target_dtype {
                     x.to_dtype(target_dtype)?
@@ -112,6 +112,17 @@ impl CandleLinear {
                     Ok(out)
                 }
             }
+        }
+    }
+
+    /// The `[out, in]` FP32-capable dense weight when this layer has no bias and is not
+    /// quantized (used by the host FP32 decode kernels).
+    pub fn dense_weight_no_bias(&self) -> Option<&Tensor> {
+        match self {
+            Self::Dense {
+                weight, bias: None, ..
+            } => Some(weight),
+            _ => None,
         }
     }
 

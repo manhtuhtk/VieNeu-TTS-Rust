@@ -14,8 +14,10 @@ pub mod candle_moss;
 pub mod candle_v3_turbo;
 pub mod demucs;
 pub mod engine;
+pub mod fast_f32;
 pub mod nano_ort;
 pub mod ort_runtime;
+pub mod prof;
 pub mod tempo;
 
 pub use candle_v3_turbo::candle_compiled_accelerators;
@@ -41,7 +43,7 @@ pub use engine::{
 };
 pub use nano_ort::{NANO_MODEL_REPO, NANO_SAMPLE_RATE, VOICES_NANO_FALLBACK_URL};
 pub use ort_runtime::{
-    KaldiWindow, WinJobObject, build_ort_session_device, cpu_threads, detect_installed_cuda_major,
+    KaldiWindow, WinJobObject, build_ort_session_device, configure_candle_threads, cpu_threads, detect_installed_cuda_major,
     detect_linux_glibc_version, detect_macos_version, detect_music_prob_16k_sync, get_ort_env,
     has_cuda_onnx_provider, kaldi_fbank, linux_supports_ort_1_31, macos_supports_coreml_14_4,
     parse_glibc_version_str, parse_macos_version_str, preclean_models_dir, resolve_ffmpeg,

@@ -1,6 +1,6 @@
 [package]
 name = "vieneu-tts"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Standalone pure-Rust VieNeu-TTS multi-backend inference & zero-shot voice cloning library (Candle safetensors/GGUF + dynamic ONNX Runtime for v3-Turbo 48 kHz & v3-Nano 24 kHz)"
 
@@ -24,9 +24,10 @@ flate2 = "1"
 futures-util = "0.3"
 half = { version = "2.7", features = ["num-traits"] }
 hex = "0.4"
+num_cpus = "1"
 rand = "0.8"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots", "gzip", "socks", "system-proxy"] }
 rustfft = "6.4"
 safetensors = "0.8"
 sea-g2p-rs = { path = "../sea-g2p", default-features = false }

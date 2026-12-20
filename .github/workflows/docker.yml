@@ -68,15 +68,25 @@ jobs:
           fi
           VER="${RAW_TAG#v}"
 
+          # Pre-release versions (e.g. 0.2.2-beta.1) only get their exact version tag,
+          # never the floating :latest / :cpu / :cuda12 / :gpu tags.
           if [ "${{ matrix.flavor }}" = "cpu" ]; then
-            TAGS="${IMAGE}:latest,${IMAGE}:cpu"
-            if [ -n "$VER" ]; then
-              TAGS="${TAGS},${IMAGE}:${VER},${IMAGE}:v${VER}"
+            if [[ "$VER" == *-* ]]; then
+              TAGS="${IMAGE}:${VER},${IMAGE}:v${VER}"
+            else
+              TAGS="${IMAGE}:latest,${IMAGE}:cpu"
+              if [ -n "$VER" ]; then
+                TAGS="${TAGS},${IMAGE}:${VER},${IMAGE}:v${VER}"
+              fi
             fi
           else
-            TAGS="${IMAGE}:cuda12,${IMAGE}:gpu"
-            if [ -n "$VER" ]; then
-              TAGS="${TAGS},${IMAGE}:${VER}-cuda12,${IMAGE}:v${VER}-cuda12"
+            if [[ "$VER" == *-* ]]; then
+              TAGS="${IMAGE}:${VER}-cuda12,${IMAGE}:v${VER}-cuda12"
+            else
+              TAGS="${IMAGE}:cuda12,${IMAGE}:gpu"
+              if [ -n "$VER" ]; then
+                TAGS="${TAGS},${IMAGE}:${VER}-cuda12,${IMAGE}:v${VER}-cuda12"
+              fi
             fi
           fi
 

@@ -1,0 +1,220 @@
+name: Benchmark (A/B vs v0.2.1)
+
+# Runs the old release (v0.2.1) and the current commit side by side on several
+# runner types, plus Python vieneu 3.8.7 (fp32) as a reference, and checks that
+# the optimized FP32 kernels still match the Candle graph on the real checkpoint.
+# The `publish` job turns the results + WAVs into docs/bench/ (MP3 samples next to
+# the comparison tables) and commits it to the benchmarked branch.
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: "Baseline ref"
+        required: false
+        default: "v0.2.1"
+      publish:
+        description: "Commit docs/bench/ (tables + audio) to the branch"
+        type: boolean
+        required: false
+        default: true
+      report_run_id:
+        description: "Only rebuild docs/bench from this earlier run's artifacts (skips benchmarking)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - "claude/**"
+    paths:
+      - "crates/**"
+      - "Cargo.lock"
+      - ".github/workflows/bench.yml"
+      - ".github/bench/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  OLD_REF: ${{ inputs.old_ref || 'v0.2.1' }}
+
+jobs:
+  bench:
+    name: Bench ${{ matrix.label }}
+    if: ${{ !inputs.report_run_id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            exe: .exe
+            features: ""
+          - os: ubuntu-latest
+            label: linux-x64
+            exe: ""
+            features: ""
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            exe: ""
+            features: ""
+          - os: macos-latest
+            label: macos-arm64 (release features metal,accelerate)
+            exe: ""
+            features: "--features metal,accelerate"
+    steps:
+      - name: Checkout current commit
+        uses: actions/checkout@v4
+        with:
+          path: new
+
+      - name: Checkout baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.OLD_REF }}
+          path: old
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            new -> target
+            old -> target
+
+      - name: Build baseline and current
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd old && cargo build --release -p vieneu-cli ${{ matrix.features }})
+          (cd new && cargo build --release -p vieneu-cli ${{ matrix.features }})
+          mkdir -p bin
+          cp "old/target/release/vieneu${{ matrix.exe }}" "bin/vieneu_old${{ matrix.exe }}"
+          cp "new/target/release/vieneu${{ matrix.exe }}" "bin/vieneu_new${{ matrix.exe }}"
+          "bin/vieneu_new${{ matrix.exe }}" --version
+
+      - name: Cache models
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: models-home
+          key: vieneu-models-base-q8-onnx-${{ runner.os }}-${{ runner.arch }}-v2
+
+      - name: Download models (base + q8 + ONNX)
+        if: steps.models.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models-home
+          "bin/vieneu_new${{ matrix.exe }}" download --model base --home models-home
+          "bin/vieneu_new${{ matrix.exe }}" download --model q8 --home models-home
+          # ONNX checkpoint + codec + the platform's ONNX Runtime (for --backend onnx)
+          "bin/vieneu_new${{ matrix.exe }}" download --model base --backend onnx --home models-home
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps (vieneu 3.8.7 reference)
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install psutil py-cpuinfo vieneu==3.8.7 "tokenizers<1"
+
+      - name: Run benchmark
+        shell: bash
+        run: |
+          python new/.github/bench/bench.py \
+            --old "bin/vieneu_old${{ matrix.exe }}" \
+            --new "bin/vieneu_new${{ matrix.exe }}" \
+            --home "$PWD/models-home" \
+            --out bench-out --runs 3 --python --onnx \
+            --label "${{ matrix.label }}"
+
+      - name: Stage profile (new build)
+        if: always()
+        shell: bash
+        run: |
+          B="bin/vieneu_new${{ matrix.exe }}"
+          X=""; [ "${{ runner.os }}" = "macOS" ] && X="--cpu"
+          T="Hôm nay trời Hà Nội se lạnh, nhiệt độ khoảng mười tám độ. Người dân đổ ra đường đi làm từ sáng sớm, các quán phở ven đường đông khách hơn mọi ngày."
+          run() { echo "### $1"; shift; env "$@" VIENEU_PROFILE=1 "$B" speak --home models-home -v hai_dang --seed 7 -t "$T" -o prof.wav $X 2>&1 | grep -E "^PROF|Hoàn tất" | sed 's/^/    /'; }
+          {
+            echo "## Profile từng giai đoạn (${{ matrix.label }})"
+            run "base" VIENEU_MODEL=base
+            run "q8" VIENEU_MODEL=q8
+            run "base, VIENEU_HOST_KERNELS=0 (đồ thị Candle gốc)" VIENEU_MODEL=base VIENEU_HOST_KERNELS=0
+            run "base, VIENEU_KERNEL_THREADS=1" VIENEU_MODEL=base VIENEU_KERNEL_THREADS=1
+          } | tee -a "$GITHUB_STEP_SUMMARY" bench-out/profile.md
+
+      - name: FP32 kernel parity on the real checkpoint
+        if: always()
+        shell: bash
+        env:
+          VIENEU_HOME: ${{ github.workspace }}/models-home
+        run: |
+          cd new
+          cargo test --release -p vieneu-tts ${{ matrix.features }} -- --ignored --nocapture test_host_fp32_kernels_match_candle_graph
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: |
+            bench-out/*.md
+            bench-out/*.json
+            bench-out/*.wav
+
+  publish:
+    name: Publish tables + audio to docs/bench
+    needs: bench
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.report_run_id) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Download results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          path: artifacts
+          run-id: ${{ inputs.report_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Build docs/bench
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.report_run_id || github.run_id }}
+        run: |
+          SHA=$(gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID" --jq .head_sha)
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python .github/bench/report.py artifacts docs/bench \
+            --commit "$SHA" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/$RUN_ID"
+          cat docs/bench/README.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "vuisme"
+          git config user.email "96235876+vuisme@users.noreply.github.com"
+          git add docs/bench
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "bench: update docs/bench"
+          for i in 1 2 3 4; do
+            git push origin "HEAD:$BRANCH" && exit 0
+            git pull --rebase origin "$BRANCH"
+          done
+          exit 1

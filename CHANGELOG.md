@@ -8,7 +8,7 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ### Thêm mới (Added)
 - **Điều chỉnh tốc độ đọc cho mọi model (`speed`, 0.5–2.0):**
-  - **v3-Turbo / Enhanced / q8:** model tự đọc nhanh hoặc chậm hơn thay vì bị co kéo sau khi sinh. Engine dựng lại âm thanh giọng mẫu từ ref codes, co giãn bằng WSOLA, rồi dời speaker embedding theo hiệu `embed(bản co giãn) - embed(bản gốc)` (giữ âm sắc gốc) và mã hoá lại ref codes. Đo trên 4 giọng: model tự đạt khoảng 0.8–1.24×; phần vượt khoảng do WSOLA giữ cao độ đảm nhận. Mức đạt được lệch thường dưới 5%, tối đa khoảng 10% tuỳ giọng.
+  - **v3-Turbo / Enhanced / q8:** model tự đọc nhanh hoặc chậm hơn thay vì bị co kéo sau khi sinh. Engine dựng lại âm thanh giọng mẫu từ ref codes, co giãn bằng WSOLA, rồi dời speaker embedding theo hiệu `embed(bản co giãn) - embed(bản gốc)` (giữ âm sắc gốc) và mã hoá lại ref codes. Đo trên 4 giọng: model tự đạt khoảng 0.8–1.24×; phần vượt khoảng do WSOLA giữ cao độ đảm nhận. Mức đạt được lệch thường dưới 5%, tối đa khoảng 13% tuỳ giọng.
   - **Nano:** nhân thẳng vào bộ dự đoán độ dài sẵn có.
   - Khoảng nghỉ giữa các câu co giãn theo cùng tốc độ. Giọng đã chỉnh nhịp được cache (16 mục), chỉ tốn thêm khoảng 0.5–1.5 s ở request đầu tiên của mỗi cặp giọng–tốc độ.
 - **Ép độ dài chính xác (`duration` / `--duration`):** kết quả dài đúng N giây (ví dụ khớp khung phụ đề khi lồng tiếng). Lệch dưới 8% thì chỉ co giãn bằng WSOLA; lệch nhiều hơn thì sinh lại ở tốc độ tương ứng rồi căn chính xác. Không dùng cùng chế độ stream.
@@ -18,6 +18,41 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
   - `/v1/audio/clone` (multipart và JSON): nhận `speed` và `duration`.
   - Worker JSON: tuỳ chọn `speed` và `duration`.
 - Module mới `vieneu_tts::tempo`: `time_stretch` (WSOLA giữ cao độ), `fit_to_length`, `plan_speed`.
+
+---
+
+## [0.2.2] - 2026-12-20
+
+Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bên dưới).
+
+### Cải thiện hiệu năng (Performance)
+- **Đường Candle `FP32` trên CPU nhanh hơn ~3,6× (#3), vẫn giữ nguyên độ chính xác `FP32` (không lượng tử):** kernel `FP32` SIMD riêng (AVX-512 / AVX2+FMA, tự chọn lúc chạy) cho bước decode của backbone và acoustic decoder, KV cache chỉ ghi nối, LM head vector hoá, codec MOSS chỉ tính attention trên cửa sổ hợp lệ và xả số denormal. Đo trên Xeon 4 luồng, ~7,5 s audio: synth `9,5–10,7 s → 2,6–3,0 s` (Python `vieneu 3.8.7` `fp32` cùng máy: `4,85–5,77 s`), output lệch tối đa 1 LSB.
+- **RAM `FP32` giảm ~½ và nạp model nhanh ~3×:** bỏ bản copy chuyển vị của mọi trọng số Linear (`1,28 GB → 0,71 GB`, load `1,5 s → 0,5 s`). Bản `q8` cũng được hưởng phần LM head + codec (synth `4,7 s → 3,2 s`).
+- **Đường `--backend onnx` (#2):** giải mã MOSS theo cửa sổ 25 frame bằng `decode_step` (giống Python `vieneu 3.8.7`, #241) thay vì `decode_full` một lượt — output không đổi (±1 LSB), RAM giảm (`1,49 → 1,32 GB` câu 7 s; `1,58 → 1,34 GB` câu 22 s). Số luồng ORT mặc định = số core vật lý trong số CPU được cấp (tối đa 8) thay vì `min(CPU, 6)`. Đo trên Xeon 4 luồng: synth `5,5 s → 3,4 s`.
+- **`q8` GGUF chạy trên kernel riêng (Q8_0 × Q8_0 tích nguyên AVX2 / ARM `sdot`, cùng cách tính với Candle/GGML):** bước decode của `q8` không còn đi qua thread pool của Candle (pool này spin không giới hạn khi chờ, sập hiệu năng khi bị ghim ít core — nặng nhất trên Windows). Xeon 4 luồng: synth `3,4 s → 2,3 s`, nay nhanh hơn `base` FP32 như kỳ vọng.
+- **macOS:** bật kernel decode riêng cho cả bản build `accelerate` (trước đây chỉ dùng Accelerate cho mọi phép tính nên chạy `--cpu` chậm gần gấp đôi Python).
+- **Windows:** số luồng tôn trọng CPU affinity của tiến trình (`start /affinity`, Task Manager). Ghim 1 core, `q8`: `111,8 s → 7,3 s`.
+- **Máy có SMT (vd. 2 nhân / 4 luồng):** kernel decode mặc định dùng mọi CPU logic được cấp thay vì chỉ số nhân vật lý (Windows 2c/4t: `base` `4,6 s → 3,7 s`, `q8` `5,3 s → 3,6 s`).
+- Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
+- **`--backend onnx` nạp model nhanh hơn (~0,3 s, ~15% trên máy thử 4 luồng):** session `decode_full` của codec MOSS chỉ được tạo khi thật sự cần (khi model thiếu `decode_step`); trước đây luôn được tạo dù không dùng. Thư mục codec chỉ có `decode_step` + `codec_browser_onnx_meta.json` (không có `decode_full`) nay cũng được coi là đủ.
+- **`q8` trên CPU x86 cũ không có AVX2 (chỉ SSSE3):** thêm kernel Q8_0 SSSE3, nhanh ~2× so với đường generic.
+
+### Tài liệu & kiểm thử
+- README viết lại gọn hơn; số đo v0.2.0 và hướng dẫn nâng cấp chi tiết chuyển sang `docs/BENCHMARK-v0.2.0.md`, `docs/UPGRADE.md`.
+- Workflow **Benchmark** đo Rust cũ/mới và Python trên Windows / Linux x64 / Linux ARM64 / macOS, xuất bảng kèm audio mẫu vào `docs/bench/`.
+
+### Sửa lỗi (Fixed)
+- **`q8` GGUF cực chậm trên VM / container bị giới hạn CPU (#2):** Candle chia luồng theo số core vật lý và spin-wait giữa các phép tính; khi tiến trình được cấp ít CPU hơn (`docker --cpus`, cgroup quota, VM bị steal) các luồng tranh nhau làm synth chậm hàng chục lần. Nay số luồng theo CPU thực được cấp (`taskset`/cgroup) và tắt spin; 1 core: `RTF 6,2 → 0,85`.
+- **`vieneu download` gãy qua proxy (#2):** tin cả kho CA hệ thống / `SSL_CERT_FILE` (proxy chặn TLS), in rõ nguyên nhân lỗi kèm gợi ý, bỏ timeout tổng 15 phút, tự thử lại 5 lần và tải tiếp từ chỗ đứt (HTTP `Range`).
+- **Tải model qua proxy SOCKS5 và proxy hệ thống (#2):** hỗ trợ `ALL_PROXY` / `HTTPS_PROXY=socks5h://host:port`; trên Windows/macOS tự dùng proxy cài trong hệ điều hành khi không đặt biến môi trường. Gợi ý lỗi mạng nhắc cả proxy SOCKS và `NO_PROXY`.
+- **Tải nối tiếp an toàn hơn:** lần thử lại gửi `Range` kèm `If-Range` (ETag/Last-Modified của lần đầu) và kiểm tra `Content-Range`; nếu file trên server đã đổi thì tải lại từ đầu thay vì ghép sai.
+- **`--threads N` nay luôn thắng `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS` có sẵn trong môi trường**, và chấp nhận cả cú pháp `--threads=N`. Khi không truyền `--threads`, biến môi trường vẫn được tôn trọng.
+- **Thread pool của kernel decode:** nếu một lần chạy bị panic, pool không còn rơi vĩnh viễn về chế độ 1 luồng, và lần chạy sau không báo panic oan do cờ cũ còn sót.
+- **Số luồng ONNX mặc định trên Linux** đếm số nhân vật lý *trong tập CPU được cấp* (cpuset/taskset) thay vì của cả máy chủ — vd. cpuset `0,1,16,17` (2 nhân × 2 luồng SMT) nay dùng 2 luồng.
+- Workflow benchmark chỉ commit `docs/bench` khi chạy tay (`workflow_dispatch`), không còn commit tự động khi push.
+- Dọn file `__pycache__` lỡ commit, sửa tên CPU ARM64 trong README (Neoverse-N2).
+
+---
 
 ## [0.2.1] - 2026-12-19
 

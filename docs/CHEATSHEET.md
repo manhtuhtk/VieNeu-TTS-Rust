@@ -60,7 +60,7 @@ Dùng được cho `speak`, `stream`, `clone`, `serve`, `worker`.
 
 | Tham số | Mặc định | Khoảng | Ý nghĩa |
 | :--- | :--- | :--- | :--- |
-| `--speed` | `1.0` | 0.5–2.0 | Tốc độ so với nhịp tự nhiên của giọng. Trong khoảng 0.8–1.24× model tự đọc nhanh/chậm; ngoài khoảng đó phần còn lại co giãn bằng WSOLA (giữ cao độ). Gần đúng: lệch thường dưới 5%, tối đa khoảng 10% tuỳ giọng |
+| `--speed` | `1.0` | 0.5–2.0 | Tốc độ so với nhịp tự nhiên của giọng. Trong khoảng 0.8–1.24× model tự đọc nhanh/chậm; ngoài khoảng đó phần còn lại co giãn bằng WSOLA (giữ cao độ). Gần đúng: lệch thường dưới 5%, tối đa khoảng 13% tuỳ giọng |
 | `--duration <giây>` | | 0.3–120 | Ép kết quả dài **chính xác** N giây, ví dụ khớp khung phụ đề. Chỉ dùng với `speak` và `clone`, không dùng với `stream` |
 
 Lần đầu dùng một cặp giọng và tốc độ mới, request chậm hơn khoảng 0.5–1.5 s để chỉnh nhịp giọng mẫu; các lần sau dùng cache.

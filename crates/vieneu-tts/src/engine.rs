@@ -70,6 +70,10 @@ pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 pub const CODEC_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX";
 pub const CODEC_CANDLE_REPO: &str = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano";
 pub const CODEC_REVISION: &str = "ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae";
+/// Frames per streaming-codec call when the ONNX backend decodes a whole utterance
+/// (same window as Python vieneu 3.8.7, `_DECODE_WINDOW`).
+const ONNX_DECODE_WINDOW_FRAMES: usize = 25;
+
 pub const GGUF_Q8_REL_PATH: &str = "gguf/vieneu-v3-turbo-q8_0.gguf";
 pub const CODEC_SAMPLES_PER_FRAME: usize = 3840;
 pub const ENCODER_PAD_CODE: i64 = 455;
@@ -540,6 +544,14 @@ pub fn default_nano_checkpoint_dir(home: &Path) -> PathBuf {
     home.join("models").join("vieneu-tts-v3-nano")
 }
 
+/// True when the MOSS codec can run under ONNX: either the windowed `decode_step`
+/// export (+ its meta) or the one-shot `decode_full` export is on disk.
+pub fn onnx_codec_files_ready(codec_dir: &Path) -> bool {
+    codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
+        || (codec_dir.join("moss_audio_tokenizer_decode_step.onnx").is_file()
+            && codec_dir.join("codec_browser_onnx_meta.json").is_file())
+}
+
 pub fn default_codec_dir(home: &Path) -> PathBuf {
     if let Ok(env_dir) = std::env::var("VIENEU_CODEC_DIR") {
         let trimmed = env_dir.trim();
@@ -616,7 +628,7 @@ pub fn is_variant_ready(home: &Path, variant: &ModelVariant, backend: BackendPre
         && resolve_candle_moss_dir(&ckpt, &codec_dir).is_some();
     let gguf_ready = find_gguf_in_dir(&ckpt).is_some();
     let onnx_ready = resolve_onnx_turbo_subdir(&ckpt).is_some()
-        && codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file()
+        && onnx_codec_files_ready(&codec_dir)
         && resolve_onnxruntime_lib(home).is_some();
     match backend {
         BackendPreference::Candle => candle_ready || gguf_ready,
@@ -2854,7 +2866,9 @@ enum EngineCore {
         sess_pre: Session,
         sess_dec: Session,
         sess_ac: Session,
-        sess_codec_dec: Session,
+        /// `decode_full` codec session: only a fallback when the streaming `decode_step`
+        /// codec is unavailable, so it is built on first use (saves ~1.3 s and its RAM at load).
+        sess_codec_dec: Option<Session>,
         sess_codec_step: Option<Session>,
         codec_stream_spec: Option<StreamingDecodeSpec>,
         sess_codec_enc: Option<Session>,
@@ -3097,7 +3111,7 @@ impl VieNeuEngine {
         } else {
             None
         };
-        let onnx_codec_ok = codec_dir.join("moss_audio_tokenizer_decode_full.onnx").is_file();
+        let onnx_codec_ok = onnx_codec_files_ready(&codec_dir);
 
         let use_candle = match backend {
             BackendPreference::Candle => true,
@@ -3243,13 +3257,6 @@ impl VieNeuEngine {
             use_cuda,
             effective_threads,
         )?;
-        let sess_codec_dec = build_voice_ort_session(
-            root,
-            &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
-            use_cuda,
-            effective_threads,
-        )?;
-
         let (sess_codec_step, codec_stream_spec) = {
             let meta_path = codec_dir.join("codec_browser_onnx_meta.json");
             let step_path = codec_dir.join("moss_audio_tokenizer_decode_step.onnx");
@@ -3272,6 +3279,16 @@ impl VieNeuEngine {
             } else {
                 (None, None)
             }
+        };
+        let sess_codec_dec = if sess_codec_step.is_some() && codec_stream_spec.is_some() {
+            None
+        } else {
+            Some(build_voice_ort_session(
+                root,
+                &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
+                use_cuda,
+                effective_threads,
+            )?)
         };
 
         Ok(Self {
@@ -3695,6 +3712,7 @@ impl VieNeuEngine {
         ch: usize,
         rng: &mut StdRng,
     ) -> i64 {
+        let _p = crate::prof::scope(crate::prof::Stage::Sampling);
         let v = logits_in.len();
         let mut logits = logits_in.to_vec();
         if (rep_pen - 1.0).abs() > 1e-6 {
@@ -3775,33 +3793,29 @@ impl VieNeuEngine {
 
     #[inline]
     fn matvec_audio_head(&self, vec: &[f32], ch: usize) -> Vec<f32> {
+        let _p = crate::prof::scope(crate::prof::Stage::Heads);
         let va = self.heads.audio_vocab;
         let h = self.heads.hidden;
         let ch_base = ch * va * h;
-        let mut logits = Vec::with_capacity(va);
-        for tok in 0..va {
-            let row = &self.heads.audio_emb[ch_base + tok * h..ch_base + (tok + 1) * h];
-            let mut sum = 0.0f32;
-            for k in 0..h {
-                sum += vec[k] * row[k];
-            }
-            logits.push(sum);
-        }
+        let mut logits = vec![0.0f32; va];
+        crate::fast_f32::gemv(
+            &self.heads.audio_emb[ch_base..ch_base + va * h],
+            &vec[..h],
+            &mut logits,
+        );
         logits
     }
 
     #[inline]
     fn argmax_text_head(&self, vec: &[f32]) -> i64 {
+        let _p = crate::prof::scope(crate::prof::Stage::Heads);
         let vt = self.heads.text_vocab;
         let h = self.heads.hidden;
         let mut best_id = 0usize;
         let mut best_val = f32::NEG_INFINITY;
         for tok in 0..vt {
             let row = &self.heads.text_emb[tok * h..(tok + 1) * h];
-            let mut sum = 0.0f32;
-            for k in 0..h {
-                sum += vec[k] * row[k];
-            }
+            let sum = crate::fast_f32::dot(&vec[..h], row);
             if sum > best_val {
                 best_val = sum;
                 best_id = tok;
@@ -4031,9 +4045,45 @@ impl VieNeuEngine {
         if t == 0 {
             return Ok(Vec::new());
         }
+        // ONNX: decode through the streaming codec in fixed windows, as Python vieneu
+        // 3.8.7 does (#241). It is bit-exact to `decode_full`, but `decode_full`'s memory
+        // grows much faster than the audio and ONNX Runtime keeps it after the call
+        // (30 s of audio: 9.4 GB vs 1.45 GB, and slower).
+        let onnx_streaming = matches!(
+            &self.core,
+            EngineCore::OnnxTurbo {
+                sess_codec_step: Some(_),
+                codec_stream_spec: Some(_),
+                ..
+            }
+        );
+        if onnx_streaming {
+            let mut state = self.init_stream_codec_state()?;
+            let mut wav = Vec::new();
+            for window in frames.chunks(ONNX_DECODE_WINDOW_FRAMES) {
+                wav.extend(self.decode_codes_stream_step(window, &mut state)?);
+            }
+            return Ok(wav);
+        }
+        let root = self.root.clone();
+        let codec_dir = self.codec_dir.clone();
+        let want_cuda = self.want_cuda;
+        let threads = self.threads;
         match &mut self.core {
-            EngineCore::CandleTurbo { codec, .. } => codec.decode_full(frames),
+            EngineCore::CandleTurbo { codec, .. } => {
+                let _p = crate::prof::scope(crate::prof::Stage::Codec);
+                codec.decode_full(frames)
+            }
             EngineCore::OnnxTurbo { sess_codec_dec, .. } => {
+                if sess_codec_dec.is_none() {
+                    *sess_codec_dec = Some(build_voice_ort_session(
+                        &root,
+                        &codec_dir.join("moss_audio_tokenizer_decode_full.onnx"),
+                        want_cuda,
+                        threads,
+                    )?);
+                }
+                let sess_codec_dec = sess_codec_dec.as_mut().unwrap();
                 let n_vq = self.cfg.n_vq;
                 let mut flat = Vec::with_capacity(t * n_vq);
                 for row in frames {
@@ -5069,6 +5119,7 @@ impl VieNeuEngine {
                     if buffer.len() >= target || eos {
                         let wav_chunk = match &self.core {
                             EngineCore::CandleTurbo { codec, .. } => {
+                                let _p = crate::prof::scope(crate::prof::Stage::Codec);
                                 codec.decode_step(&mut moss_sess, &buffer)?
                             }
                             _ => unreachable!(),
@@ -6113,6 +6164,26 @@ fn sha256_file_hex(path: &Path) -> Result<(u64, String), String> {
     Ok((meta.len(), hex::encode(hasher.finalize())))
 }
 
+/// Formats an error together with its whole `source()` chain. `reqwest::Error`'s `Display`
+/// only says "error sending request", hiding the real cause (TLS/proxy/DNS/timeout).
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !out.contains(&msg) {
+            out.push_str(" → ");
+            out.push_str(&msg);
+        }
+        cur = src.source();
+    }
+    out
+}
+
+/// Max attempts per file. A dropped connection (common behind corporate/VM proxies) is
+/// resumed with an HTTP `Range` request instead of restarting from zero.
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 5;
+
 async fn download_url_streaming(
     client: &reqwest::Client,
     url: &str,
@@ -6123,18 +6194,96 @@ async fn download_url_streaming(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Không tạo được thư mục đích {}: {e}", parent.display()))?;
     }
+    let tmp = dest.with_extension("dl.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut last_err = String::new();
+    // Validator (strong ETag or Last-Modified) of the response the temp file came from;
+    // sent as `If-Range` so a file that changed upstream between attempts restarts from 0.
+    let mut validator: Option<String> = None;
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        match download_attempt(client, url, &tmp, bearer_token, &mut validator).await {
+            Ok(AttemptOutcome::Done(written, sha)) => {
+                std::fs::rename(&tmp, dest)
+                    .map_err(|e| format!("Không hoàn tất tệp {}: {e}", dest.display()))?;
+                return Ok((written, sha));
+            }
+            Ok(AttemptOutcome::Retry(e)) => {
+                last_err = e;
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    let wait = 2u64.pow(attempt.min(4));
+                    eprintln!(
+                        "[download]   lần {attempt}/{DOWNLOAD_MAX_ATTEMPTS} lỗi: {last_err}\n[download]   thử lại sau {wait}s (tiếp tục từ {:.1} MB)...",
+                        have as f64 / (1024.0 * 1024.0)
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+            }
+            Err(fatal) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(fatal);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("{last_err}{}", proxy_hint(&last_err)))
+}
+
+enum AttemptOutcome {
+    Done(u64, String),
+    /// Transient failure; partial bytes kept in the temp file for resume.
+    Retry(String),
+}
+
+fn proxy_hint(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("certificate") || lower.contains("unknownissuer") {
+        "\nGợi ý: proxy/tường lửa đang chặn TLS bằng chứng chỉ riêng. Hãy cài CA của proxy vào kho chứng chỉ hệ thống, hoặc đặt biến môi trường SSL_CERT_FILE=/đường/dẫn/ca-bundle.crt rồi chạy lại."
+    } else if lower.contains("proxy") || lower.contains("connect") || lower.contains("timed out") {
+        "\nGợi ý: nếu máy đi Internet qua proxy, đặt HTTPS_PROXY=http://host:port hoặc ALL_PROXY=socks5h://host:port (và NO_PROXY nếu cần). Có thể đổi mirror bằng --hf-endpoint https://hf-mirror.com."
+    } else {
+        ""
+    }
+}
+
+async fn download_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    bearer_token: Option<&str>,
+    validator: &mut Option<String>,
+) -> Result<AttemptOutcome, String> {
+    let mut have = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+    if have > 0 && validator.is_none() {
+        // Nothing to prove the partial bytes match the current upstream file: restart.
+        let _ = std::fs::remove_file(tmp);
+        have = 0;
+    }
     let mut req = client.get(url);
     if let Some(tok) = bearer_token {
         if !tok.is_empty() {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Lỗi kết nối tải {url}: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status();
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+        if let Some(v) = validator.as_deref() {
+            req = req.header("If-Range", v);
+        }
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Lỗi kết nối tải {url}: {}", error_chain(&e));
+            // A TLS certificate rejection will not fix itself by retrying.
+            if msg.contains("certificate") {
+                return Err(format!("{msg}{}", proxy_hint(&msg)));
+            }
+            return Ok(AttemptOutcome::Retry(msg));
+        }
+    };
+    let code = resp.status();
+    if !code.is_success() {
         if (code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN)
             && url.contains(VOICE_MODEL_ENHANCED)
         {
@@ -6142,25 +6291,74 @@ async fn download_url_streaming(
                 "HTTP {code} khi tải {url}. Model Enhanced là Gated Repo trên HuggingFace — hãy đảm bảo bạn đã: (1) Đăng nhập & bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} , (2) Tạo Access Token quyền Read tại https://huggingface.co/settings/tokens , (3) Truyền `--hf-token hf_xxx` hoặc đặt biến môi trường `HF_TOKEN=hf_xxx`."
             ));
         }
-        return Err(format!("HTTP {code} khi tải {url}"));
+        if code == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // Stale/oversized partial file: start over.
+            let _ = std::fs::remove_file(tmp);
+            return Ok(AttemptOutcome::Retry(format!("HTTP {code} khi tải {url}")));
+        }
+        let msg = format!("HTTP {code} khi tải {url}");
+        if code.is_server_error() || code == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(AttemptOutcome::Retry(msg));
+        }
+        return Err(format!("{msg}{}", proxy_hint(&msg)));
     }
-    let total = resp.content_length();
-    let tmp = dest.with_extension("dl.tmp");
-    let mut file = std::fs::File::create(&tmp)
-        .map_err(|e| format!("Không tạo được tệp tạm {}: {e}", tmp.display()))?;
-    let mut stream = resp.bytes_stream();
+
+    // Resume only if the server honoured the Range request at the right offset;
+    // otherwise (incl. 200 because `If-Range` no longer matches) restart from zero.
+    let range_ok = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(&format!("bytes {have}-")));
+    let resumed = have > 0 && code == reqwest::StatusCode::PARTIAL_CONTENT && range_ok;
+    if !resumed {
+        let h = resp.headers();
+        *validator = h
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.starts_with("W/"))
+            .or_else(|| h.get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()))
+            .map(str::to_owned);
+    }
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    let mut next_log: u64 = 32 * 1024 * 1024;
+    let mut file = if resumed {
+        let mut f = std::fs::File::open(tmp)
+            .map_err(|e| format!("Không mở được tệp tạm {}: {e}", tmp.display()))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)
+                .map_err(|e| format!("Lỗi đọc tệp tạm: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            written += n as u64;
+        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(tmp)
+            .map_err(|e| format!("Không mở được tệp tạm {}: {e}", tmp.display()))?
+    } else {
+        std::fs::File::create(tmp)
+            .map_err(|e| format!("Không tạo được tệp tạm {}: {e}", tmp.display()))?
+    };
+    let total = resp.content_length().map(|len| len + written);
+    let mut stream = resp.bytes_stream();
+    let mut next_log: u64 = (written / (32 * 1024 * 1024) + 1) * 32 * 1024 * 1024;
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Lỗi đọc luồng tải {url}: {e}")
-        })?;
-        file.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Lỗi ghi tệp tạm: {e}")
-        })?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = file.flush();
+                return Ok(AttemptOutcome::Retry(format!(
+                    "Lỗi đọc luồng tải {url}: {}",
+                    error_chain(&e)
+                )));
+            }
+        };
+        file.write_all(&chunk)
+            .map_err(|e| format!("Lỗi ghi tệp tạm: {e}"))?;
         hasher.update(&chunk);
         written += chunk.len() as u64;
         if written >= next_log {
@@ -6174,11 +6372,20 @@ async fn download_url_streaming(
             next_log += 32 * 1024 * 1024;
         }
     }
-    file.flush().map_err(|e| format!("Lỗi flush tệp tạm: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("Lỗi flush tệp tạm: {e}"))?;
     drop(file);
-    std::fs::rename(&tmp, dest)
-        .map_err(|e| format!("Không hoàn tất tệp {}: {e}", dest.display()))?;
-    Ok((written, hex::encode(hasher.finalize())))
+    if let Some(t) = total {
+        if written < t {
+            return Ok(AttemptOutcome::Retry(format!(
+                "Tải {url} bị ngắt giữa chừng ({written}/{t} byte)"
+            )));
+        }
+    }
+    Ok(AttemptOutcome::Done(
+        written,
+        hex::encode(hasher.finalize()),
+    ))
 }
 
 fn ort_release_asset_for_target(
@@ -6750,8 +6957,11 @@ pub async fn download_models_with_options(
         }
     }
 
+    // No total timeout: a 300 MB+ checkpoint over a slow proxy can legitimately take longer
+    // than 15 minutes. Stalls are caught by the per-read timeout and then resumed.
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(900))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(120))
         .user_agent("VieNeu-TTS-Rust/0.2")
         .build()
         .map_err(|e| format!("Không khởi tạo HTTP client: {e}"))?;
@@ -6958,7 +7168,10 @@ pub async fn download_models_with_options(
                     ok = true;
                     break;
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    eprintln!("[download]   lỗi: {e}");
+                    last_err = e;
+                }
             }
         }
         if !ok {
@@ -8040,5 +8253,95 @@ mod tests {
         assert!(r_moss_gguf > 0.999, "MOSS GGUF correlation too low: {r_moss_gguf}");
         assert!(cos_sem > 0.999, "Qwen3 semantic backbone cosine too low: {cos_sem}");
         assert!(cos_sem_gguf > 0.99, "Qwen3 GGUF Q8 semantic cosine too low: {cos_sem_gguf}");
+    }
+
+    /// Host FP32 decode kernels (`fast_f32`) vs the plain Candle graph on the real FP32
+    /// checkpoint: same weights, same math, only the summation order differs.
+    #[test]
+    #[ignore = "requires locally downloaded base Candle checkpoint + MOSS codec"]
+    fn test_host_fp32_kernels_match_candle_graph() {
+        fn max_abs_and_cos(a: &[f32], b: &[f32]) -> (f32, f64) {
+            assert_eq!(a.len(), b.len());
+            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            (max, dot / (na * nb).max(1e-30))
+        }
+
+        let home = workspace_home();
+        let base_dir = default_base_checkpoint_dir(&home);
+        let codec_dir = default_codec_dir(&home);
+        let (mut model, _, _) = CandleV3Turbo::load_from_safetensors_dir(&base_dir, false).unwrap();
+        let h = model.cfg.hidden_size;
+        let (tv, av) = (model.text_vocab, model.audio_vocab);
+        let (text_emb, audio_emb) = (model.text_emb_f32.clone(), model.audio_emb_f32.clone());
+        let text_row = |i: usize| text_emb[(i % tv) * h..(i % tv + 1) * h].to_vec();
+        let audio_row = |ch: usize, i: usize| {
+            let base = (ch * av + i % av) * h;
+            audio_emb[base..base + h].to_vec()
+        };
+
+        // Semantic backbone: 24-token prefill + 8 decode steps.
+        let t_prompt = 24usize;
+        let prompt: Vec<f32> = (0..t_prompt).flat_map(|i| text_row(7 * i + 3)).collect();
+        let steps: Vec<Vec<f32>> = (0..8).map(|i| audio_row(i % 16, 131 * i + 17)).collect();
+        let run_semantic = |m: &CandleV3Turbo, token_by_token: bool| -> Vec<f32> {
+            let mut cache = m.new_semantic_cache();
+            let mut out = Vec::new();
+            if token_by_token {
+                for tok in prompt.chunks_exact(h) {
+                    out = m.semantic_forward_last(tok, 1, &mut cache).unwrap();
+                }
+            } else {
+                out = m.semantic_forward_last(&prompt, t_prompt, &mut cache).unwrap();
+            }
+            for s in &steps {
+                out.extend(m.semantic_forward_last(s, 1, &mut cache).unwrap());
+            }
+            out
+        };
+        // Acoustic decoder: one full frame (2-token prefill + 15 codebook steps).
+        let ac_first: Vec<f32> = text_row(11).into_iter().chain(text_row(5)).collect();
+        let run_acoustic = |m: &CandleV3Turbo| -> Vec<f32> {
+            let mut cache = m.new_acoustic_cache();
+            let mut out = m.acoustic_forward(&ac_first, &[0, 1], &mut cache).unwrap();
+            for ch in 1..m.cfg.n_vq {
+                let emb = audio_row(ch - 1, 53 * ch + 9);
+                out.extend(m.acoustic_forward(&emb, &[(ch + 1) as u32], &mut cache).unwrap());
+            }
+            out
+        };
+
+        assert!(!model.set_host_kernels(false));
+        let sem_ref = run_semantic(&model, false);
+        let ac_ref = run_acoustic(&model);
+        assert!(model.set_host_kernels(true), "host kernels should be eligible on CPU FP32");
+        let sem_host = run_semantic(&model, false); // Candle prefill + host steps
+        let sem_host_only = run_semantic(&model, true); // host from an empty cache
+        let ac_host = run_acoustic(&model);
+
+        let (d1, c1) = max_abs_and_cos(&sem_ref, &sem_host);
+        let (d2, c2) = max_abs_and_cos(&sem_ref, &sem_host_only);
+        let (d3, c3) = max_abs_and_cos(&ac_ref, &ac_host);
+        let scale = sem_ref.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!("semantic  (prefill+host steps): max|d|={d1:.3e} cos={c1:.9} (max|x|={scale:.2})");
+        println!("semantic  (host only)         : max|d|={d2:.3e} cos={c2:.9}");
+        println!("acoustic  (host)              : max|d|={d3:.3e} cos={c3:.9}");
+        assert!(c1 > 0.999_999 && c2 > 0.999_999 && c3 > 0.999_999);
+        assert!(d1 < 2e-3 * scale.max(1.0) && d2 < 2e-3 * scale.max(1.0));
+
+        // MOSS codec decoder: windowed host attention vs Candle masked attention.
+        let moss = MossAudioCodec::load_from_dir(&codec_dir, &candle_core::Device::Cpu).unwrap();
+        let frames: Vec<Vec<i64>> = (0..70usize)
+            .map(|t| (0..16usize).map(|c| ((t * 37 + c * 101 + t * t * 3) % 1024) as i64).collect())
+            .collect();
+        crate::fast_f32::set_enabled(false);
+        let wav_ref = moss.decode_full(&frames).unwrap();
+        crate::fast_f32::set_enabled(true);
+        let wav_host = moss.decode_full(&frames).unwrap();
+        let (d4, c4) = max_abs_and_cos(&wav_ref, &wav_host);
+        println!("MOSS decode (host attention)  : max|d|={d4:.3e} cos={c4:.9}");
+        assert!(c4 > 0.999_99 && d4 < 1e-3);
     }
 }
