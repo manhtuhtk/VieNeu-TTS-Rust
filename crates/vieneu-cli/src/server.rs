@@ -37,7 +37,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use vieneu_tts::{
-    BackendPreference, ModelVariant, NANO_MODEL_REPO, PresetVoiceInfo, SynthParams, VOICE_MODEL,
+    BackendPreference, MAX_TARGET_SECONDS, MIN_TARGET_SECONDS, ModelVariant, NANO_MODEL_REPO,
+    PresetVoiceInfo, SynthParams, VOICE_MODEL,
     VOICE_MODEL_ENHANCED, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
     normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, resolve_ffmpeg,
     syllable_count, trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
@@ -1084,6 +1085,37 @@ struct SpeechRequest {
     repetition_penalty: Option<f32>,
     max_chars: Option<usize>,
     seed: Option<u64>,
+    /// OpenAI-compatible speaking rate (OpenAI accepts 0.25–4.0; clamped to 0.5–2.0 here).
+    speed: Option<f32>,
+    /// Extension: fit the audio to exactly this many seconds (batch only).
+    duration: Option<f32>,
+}
+
+/// Applies `speed` and the `duration` extension to `p`.
+fn apply_speed_fields(
+    p: &mut SynthParams,
+    speed: Option<f32>,
+    duration: Option<f32>,
+    streaming: bool,
+) -> Result<(), String> {
+    if let Some(s) = speed {
+        if !s.is_finite() || s <= 0.0 {
+            return Err("`speed` phải là số dương.".to_string());
+        }
+        p.speed = vieneu_tts::tempo::clamp_speed(s);
+    }
+    if let Some(d) = duration {
+        if streaming {
+            return Err("`duration` không dùng được cùng `stream` (cần cả câu để căn độ dài).".to_string());
+        }
+        if !d.is_finite() || !(MIN_TARGET_SECONDS..=MAX_TARGET_SECONDS).contains(&d) {
+            return Err(format!(
+                "`duration` phải trong khoảng {MIN_TARGET_SECONDS}–{MAX_TARGET_SECONDS} giây."
+            ));
+        }
+        p.target_seconds = Some(d);
+    }
+    Ok(())
 }
 
 fn build_params(
@@ -1142,7 +1174,7 @@ async fn handle_audio_speech(
         .trim()
         .to_ascii_lowercase();
     let custom_profile = load_custom_voice_if_exists(&state.home, &voice);
-    let params = build_params(
+    let mut params = build_params(
         req.temperature,
         req.top_k,
         req.top_p,
@@ -1152,6 +1184,9 @@ async fn handle_audio_speech(
         None,
     );
     let want_stream = req.stream.unwrap_or(false) || format == "pcm";
+    if let Err(e) = apply_speed_fields(&mut params, req.speed, req.duration, want_stream) {
+        return err_json(StatusCode::BAD_REQUEST, e);
+    }
 
     if want_stream && (format == "wav" || format == "pcm") {
         let wav_header = format == "wav";
@@ -1470,6 +1505,8 @@ struct OneShotCloneJson {
     top_p: Option<f32>,
     repetition_penalty: Option<f32>,
     seed: Option<u64>,
+    speed: Option<f32>,
+    duration: Option<f32>,
 }
 
 async fn handle_audio_clone(
@@ -1501,6 +1538,8 @@ async fn handle_audio_clone(
             let mut denoise = None;
             let mut use_ref_codes = None;
             let mut seed = None;
+            let mut speed: Option<f32> = None;
+            let mut duration: Option<f32> = None;
             while let Ok(Some(field)) = mp.next_field().await {
                 let fname = field.name().unwrap_or("").to_string();
                 match fname.as_str() {
@@ -1536,6 +1575,14 @@ async fn handle_audio_clone(
                             seed = t.trim().parse::<u64>().ok();
                         }
                     }
+                    "speed" | "duration" => {
+                        if let Ok(t) = field.text().await {
+                            let Ok(v) = t.trim().parse::<f32>() else {
+                                return err_json(StatusCode::BAD_REQUEST, format!("`{fname}` phải là số."));
+                            };
+                            if fname == "speed" { speed = Some(v) } else { duration = Some(v) }
+                        }
+                    }
                     "audio" | "file" | "ref" => {
                         if let Some(orig) = field.file_name() {
                             if let Some(ext) = Path::new(orig).extension().and_then(|s| s.to_str()) {
@@ -1549,7 +1596,10 @@ async fn handle_audio_clone(
                     _ => {}
                 }
             }
-            let params = build_params(None, None, None, None, None, denoise, use_ref_codes);
+            let mut params = build_params(None, None, None, None, None, denoise, use_ref_codes);
+            if let Err(e) = apply_speed_fields(&mut params, speed, duration, stream_flag || format == "pcm") {
+                return err_json(StatusCode::BAD_REQUEST, e);
+            }
             (text, audio_bytes, ext_hint, format, stream_flag, params, seed)
         } else {
             let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
@@ -1571,7 +1621,7 @@ async fn handle_audio_clone(
                     );
                 }
             };
-            let params = build_params(
+            let mut params = build_params(
                 parsed.temperature,
                 parsed.top_k,
                 parsed.top_p,
@@ -1580,6 +1630,11 @@ async fn handle_audio_clone(
                 parsed.denoise,
                 parsed.use_ref_codes,
             );
+            let one_shot_stream = parsed.stream.unwrap_or(false)
+                || parsed.response_format.as_deref().map(str::trim) == Some("pcm");
+            if let Err(e) = apply_speed_fields(&mut params, parsed.speed, parsed.duration, one_shot_stream) {
+                return err_json(StatusCode::BAD_REQUEST, e);
+            }
             (
                 parsed.input.trim().to_string(),
                 decoded,
@@ -1921,6 +1976,59 @@ mod tests {
         assert!(sanitize_voice_id("../secret").is_err());
         assert!(sanitize_voice_id("a/b").is_err());
         assert!(sanitize_voice_id("").is_err());
+    }
+
+    fn speech_request(body: Value) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_speech_passes_speed_and_duration_to_engine() {
+        use tower::ServiceExt;
+        let (tx, mut rx) = mpsc::channel(4);
+        let app = build_router(mock_state_with_tx(None, 20, Arc::new(AtomicBool::new(true)), tx));
+        let req = speech_request(json!({"input": "Xin chào", "speed": 1.5, "duration": 2.5}));
+        let handle = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+        match rx.recv().await.expect("engine command") {
+            EngineCmd::SynthesizeBatch { params, .. } => {
+                assert_eq!(params.speed, 1.5);
+                assert_eq!(params.target_seconds, Some(2.5));
+            }
+            _ => panic!("expected SynthesizeBatch"),
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_speech_clamps_openai_speed_range() {
+        use tower::ServiceExt;
+        let (tx, mut rx) = mpsc::channel(4);
+        let app = build_router(mock_state_with_tx(None, 20, Arc::new(AtomicBool::new(true)), tx));
+        let req = speech_request(json!({"input": "Xin chào", "speed": 4.0}));
+        let handle = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+        match rx.recv().await.expect("engine command") {
+            EngineCmd::SynthesizeBatch { params, .. } => assert_eq!(params.speed, 2.0),
+            _ => panic!("expected SynthesizeBatch"),
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_speech_rejects_bad_duration_requests() {
+        use tower::ServiceExt;
+        for body in [
+            json!({"input": "Xin chào", "duration": 2.0, "stream": true}),
+            json!({"input": "Xin chào", "duration": 0.05}),
+            json!({"input": "Xin chào", "duration": 500.0}),
+        ] {
+            let resp = build_router(mock_state(None)).oneshot(speech_request(body.clone())).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use crate::tempo::{SpeedPlan, fit_to_length, plan_speed, time_stretch};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
@@ -74,6 +75,11 @@ pub const CODEC_SAMPLES_PER_FRAME: usize = 3840;
 pub const ENCODER_PAD_CODE: i64 = 455;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 20;
 const MAX_REF_SECONDS: f64 = 8.0;
+/// Accepted range for `SynthParams::target_seconds`.
+pub const MIN_TARGET_SECONDS: f32 = 0.3;
+pub const MAX_TARGET_SECONDS: f32 = 120.0;
+/// Below this relative change, `target_seconds` is met with WSOLA alone (inaudible).
+const FIT_DSP_ONLY_TOLERANCE: f32 = 0.08;
 const STREAM_LEADIN_FRAMES: usize = 4;
 const MAX_STDIN_LINE: usize = 256_000;
 const DEFAULT_REP_WINDOW: usize = 64;
@@ -1486,7 +1492,7 @@ fn pause_pad_samples(prev_wav: &[f32], next_wav: &[f32], sr: u32, pause_s: f64) 
     target.saturating_sub(tail.saturating_add(lead))
 }
 
-fn join_audio_chunks(chunks: &[Vec<f32>], sr: u32, gaps: &[GapKind]) -> Vec<f32> {
+fn join_audio_chunks(chunks: &[Vec<f32>], sr: u32, gaps: &[GapKind], pause_scale: f64) -> Vec<f32> {
     if chunks.is_empty() {
         return Vec::new();
     }
@@ -1498,7 +1504,8 @@ fn join_audio_chunks(chunks: &[Vec<f32>], sr: u32, gaps: &[GapKind]) -> Vec<f32>
         let pause_s = gaps
             .get(i - 1)
             .map(|g| g.silence_seconds())
-            .unwrap_or(0.0);
+            .unwrap_or(0.0)
+            * pause_scale;
         let pad = pause_pad_samples(&chunks[i - 1], &chunks[i], sr, pause_s);
         if pad > 0 {
             out.resize(out.len() + pad, 0.0);
@@ -2625,6 +2632,10 @@ pub struct SynthParams {
     pub nano_cfg: f32,
     pub nano_sway: f32,
     pub nano_speed: f32,
+    /// Speaking rate relative to the voice's natural pace (0.5–2.0, 1.0 = unchanged).
+    pub speed: f32,
+    /// Batch synthesis only: time-fit the result to exactly this many seconds.
+    pub target_seconds: Option<f32>,
 }
 
 impl Default for SynthParams {
@@ -2645,6 +2656,8 @@ impl Default for SynthParams {
             nano_cfg: 3.0,
             nano_sway: 0.0,
             nano_speed: 1.0,
+            speed: 1.0,
+            target_seconds: None,
         }
     }
 }
@@ -2873,6 +2886,8 @@ pub struct VieNeuEngine {
     ref_cache_order: VecDeque<String>,
     ref_cache: HashMap<String, (Vec<f32>, Option<Vec<Vec<i64>>>, Vec<f32>)>,
     last_raw_ref_emb: Option<Vec<f32>>,
+    /// Rate-adjusted voices, keyed by (voice hash, stretch ×1000). Small LRU.
+    speed_ref_cache: VecDeque<(u64, u32, SpeedVoice)>,
 }
 
 impl VieNeuEngine {
@@ -3004,6 +3019,7 @@ impl VieNeuEngine {
                 ref_cache_order: VecDeque::new(),
                 ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
+                speed_ref_cache: VecDeque::new(),
             });
         }
 
@@ -3173,6 +3189,7 @@ impl VieNeuEngine {
                 ref_cache_order: VecDeque::new(),
                 ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
+                speed_ref_cache: VecDeque::new(),
             });
         }
 
@@ -3287,6 +3304,7 @@ impl VieNeuEngine {
             ref_cache_order: VecDeque::new(),
             ref_cache: HashMap::new(),
             last_raw_ref_emb: None,
+            speed_ref_cache: VecDeque::new(),
         })
     }
 
@@ -4541,13 +4559,10 @@ impl VieNeuEngine {
         ref_codes: Option<&[Vec<i64>]>,
         params: &SynthParams,
         is_cloning: bool,
+        sp: &SpeedCtx,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
-        let cap = if params.frame_cap {
-            params.max_new_frames.min(max_expected_frames(phonemes))
-        } else {
-            params.max_new_frames
-        };
+        let cap = frame_cap_for(phonemes, params, sp.native_rate);
         let eff_ref = if params.use_ref_codes { ref_codes } else { None };
         let anchor = self.speaker_anchor(speaker_emb)?;
         let rows = self.build_rows(phonemes, eff_ref);
@@ -4593,10 +4608,17 @@ impl VieNeuEngine {
         // Best-of-4 SECS speaker-similarity reranking at natural temperature scored directly
         // against the original reference speaker embedding (`raw_ref_emb`).
         if is_cloning && cap <= 240 && !best_eval.suspect {
-            let target_emb: Vec<f32> = self
+            let mut target_emb: Vec<f32> = self
                 .last_raw_ref_emb
                 .clone()
                 .unwrap_or_else(|| speaker_emb.to_vec());
+            // Score against the reference *at the requested pace*, or reranking would
+            // pull the delivery back toward the original speed.
+            if let (Some(delta), true) = (&sp.emb_delta, self.last_raw_ref_emb.is_some()) {
+                for (t, d) in target_emb.iter_mut().zip(delta) {
+                    *t += d;
+                }
+            }
             let mut best_sim = self
                 .ensure_speaker_encoder()
                 .ok()
@@ -4674,7 +4696,125 @@ impl VieNeuEngine {
     }
 
     /// Synthesizes full text accepting both v3-Turbo `ref_codes` and v3-Nano `nano_style`.
+    ///
+    /// Honours `params.speed` and, when set, fits the result to exactly
+    /// `params.target_seconds` (re-generating at a matching speed when the change is large).
     pub fn infer_text_with_voice(
+        &mut self,
+        text: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        nano_style: Option<&[Vec<f32>]>,
+        params: &SynthParams,
+        is_cloning: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f32>, String> {
+        let Some(target) = params.target_seconds else {
+            return self.infer_text_once(text, speaker_emb, ref_codes, nano_style, params, is_cloning, rng);
+        };
+        let target = target.clamp(MIN_TARGET_SECONDS, MAX_TARGET_SECONDS);
+        let sr = self.sample_rate;
+        let target_len = (target as f64 * sr as f64).round() as usize;
+        let mut p = params.clone();
+        p.target_seconds = None;
+        let first = self.infer_text_once(text, speaker_emb, ref_codes, nano_style, &p, is_cloning, rng)?;
+        if first.is_empty() {
+            return Ok(vec![0.0; target_len]);
+        }
+        let need = first.len() as f32 / target_len as f32;
+        if (need - 1.0).abs() <= FIT_DSP_ONLY_TOLERANCE {
+            return Ok(fit_to_length(&first, sr, target_len));
+        }
+        p.speed = crate::tempo::clamp_speed(params.speed * need);
+        let second = self.infer_text_once(text, speaker_emb, ref_codes, nano_style, &p, is_cloning, rng)?;
+        let best = if second.is_empty() { first } else { second };
+        Ok(fit_to_length(&best, sr, target_len))
+    }
+
+    /// The voice re-conditioned to speak at `ref_stretch` × its natural pace.
+    ///
+    /// v3-Turbo takes its delivery speed mostly from the speaker embedding (measured: with
+    /// ref codes disabled, a 1.3× reference still yields ~1.25× speech). The reference audio
+    /// is rebuilt from the voice's codes, time-stretched, and the embedding moves by
+    /// `embed(stretched) - embed(original)`: the pace changes, the identity stays.
+    /// `None` when the voice has no reference codes or the auxiliary models are missing.
+    fn speed_adjusted_voice(
+        &mut self,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        plan: &SpeedPlan,
+    ) -> Option<SpeedVoice> {
+        let codes = ref_codes.filter(|c| !c.is_empty())?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(codes, &mut hasher);
+        for v in speaker_emb {
+            std::hash::Hash::hash(&v.to_bits(), &mut hasher);
+        }
+        let key = (std::hash::Hasher::finish(&hasher), (plan.ref_stretch * 1000.0).round() as u32);
+        if let Some(i) = self.speed_ref_cache.iter().position(|(h, s, _)| (*h, *s) == key) {
+            let hit = self.speed_ref_cache.remove(i).unwrap();
+            let out = hit.2.clone();
+            self.speed_ref_cache.push_back(hit);
+            return Some(out);
+        }
+        let built = (|| -> Result<SpeedVoice, String> {
+            let wav = self.decode_codes_full(codes)?;
+            let mut stretched = time_stretch(&wav, VOICE_SAMPLE_RATE, plan.ref_stretch);
+            stretched.truncate((MAX_REF_SECONDS * VOICE_SAMPLE_RATE as f64) as usize);
+            let enc = self.ensure_speaker_encoder()?;
+            let e_orig = enc.embed(&wav, VOICE_SAMPLE_RATE)?;
+            let e_new = enc.embed(&stretched, VOICE_SAMPLE_RATE)?;
+            if e_orig.len() != speaker_emb.len() || e_new.len() != speaker_emb.len() {
+                return Err("kích thước speaker embedding không khớp".to_string());
+            }
+            let delta: Vec<f32> = e_new.iter().zip(&e_orig).map(|(n, o)| n - o).collect();
+            let emb = speaker_emb.iter().zip(&delta).map(|(s, d)| s + d).collect();
+            let codes = self.encode_ref_wav(&stretched, VOICE_SAMPLE_RATE)?;
+            Ok(SpeedVoice { codes, emb, delta })
+        })();
+        match built {
+            Ok(v) => {
+                self.speed_ref_cache.push_back((key.0, key.1, v.clone()));
+                while self.speed_ref_cache.len() > 16 {
+                    self.speed_ref_cache.pop_front();
+                }
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("[speed] Không chỉnh được nhịp giọng mẫu ({e}); dùng DSP cho toàn bộ tốc độ.");
+                None
+            }
+        }
+    }
+
+    /// Resolves how one request reaches `params.speed`.
+    fn prepare_speed(
+        &mut self,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        params: &SynthParams,
+    ) -> SpeedCtx {
+        let plan = plan_speed(params.speed);
+        if plan.is_identity() {
+            return SpeedCtx::identity();
+        }
+        if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            // Nano has a duration predictor: the whole change is native.
+            return SpeedCtx { native_rate: plan.speed, ..SpeedCtx::identity() };
+        }
+        match self.speed_adjusted_voice(speaker_emb, ref_codes, &plan) {
+            Some(v) => SpeedCtx {
+                native_rate: plan.native_rate(),
+                residual: plan.residual,
+                codes: params.use_ref_codes.then_some(v.codes),
+                emb: Some(v.emb),
+                emb_delta: Some(v.delta),
+            },
+            None => SpeedCtx { residual: plan.speed, ..SpeedCtx::identity() },
+        }
+    }
+
+    fn infer_text_once(
         &mut self,
         text: &str,
         speaker_emb: &[f32],
@@ -4690,6 +4830,10 @@ impl VieNeuEngine {
             return Ok(Vec::new());
         }
         let sr = self.sample_rate;
+        let sp = self.prepare_speed(speaker_emb, ref_codes, params);
+        let ref_codes = sp.codes.as_deref().or(ref_codes);
+        let speaker_emb = sp.emb.as_deref().unwrap_or(speaker_emb);
+        let pause_scale = 1.0 / plan_speed(params.speed).speed as f64;
         if matches!(self.core, EngineCore::OnnxNano { .. }) {
             let owned_style = match nano_style {
                 Some(s) => s.to_vec(),
@@ -4706,24 +4850,25 @@ impl VieNeuEngine {
                         params.nano_steps,
                         params.nano_cfg,
                         params.nano_sway,
-                        params.nano_speed,
+                        params.nano_speed * sp.native_rate,
                         rng,
                     )?,
                     _ => unreachable!(),
                 };
                 wavs.push(w);
             }
-            return Ok(join_audio_chunks(&wavs, sr, &gaps));
+            return Ok(join_audio_chunks(&wavs, sr, &gaps, pause_scale));
         }
 
         let mut wavs = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
             let ph = phonemize_text_with_emotions(&self.g2p, chunk);
-            let w =
-                self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, is_cloning, rng)?;
-            wavs.push(w);
+            let w = self.infer_phoneme_chunk(
+                &ph, speaker_emb, ref_codes, params, is_cloning, &sp, rng,
+            )?;
+            wavs.push(stretch_residual(w, sr, sp.residual));
         }
-        Ok(join_audio_chunks(&wavs, sr, &gaps))
+        Ok(join_audio_chunks(&wavs, sr, &gaps, pause_scale))
     }
 
     /// Low-latency native streaming synthesis (Pure-Rust Candle `MossStreamSession`,
@@ -4763,6 +4908,10 @@ impl VieNeuEngine {
         }
         let sr = self.sample_rate;
         let mut last_out: Option<Vec<f32>> = None;
+        let sp = self.prepare_speed(speaker_emb, ref_codes, params);
+        let ref_codes = sp.codes.as_deref().or(ref_codes);
+        let speaker_emb = sp.emb.as_deref().unwrap_or(speaker_emb);
+        let pause_scale = 1.0 / plan_speed(params.speed).speed as f64;
 
         // v3-Nano: non-autoregressive flow-matching yields one finished sentence chunk at a time
         if matches!(self.core, EngineCore::OnnxNano { .. }) {
@@ -4780,7 +4929,7 @@ impl VieNeuEngine {
                         params.nano_steps,
                         params.nano_cfg,
                         params.nano_sway,
-                        params.nano_speed,
+                        params.nano_speed * sp.native_rate,
                         rng,
                     )?,
                     _ => unreachable!(),
@@ -4792,7 +4941,8 @@ impl VieNeuEngine {
                     let pause_s = gaps
                         .get(ci.saturating_sub(1))
                         .map(|g| g.silence_seconds())
-                        .unwrap_or(0.0);
+                        .unwrap_or(0.0)
+                        * pause_scale;
                     let pad = pause_pad_samples(prev, &wav, sr, pause_s);
                     if pad > 0 {
                         on_chunk(&vec![0.0f32; pad])?;
@@ -4805,7 +4955,9 @@ impl VieNeuEngine {
         }
 
         let is_candle = matches!(self.core, EngineCore::CandleTurbo { .. });
-        let can_step = is_candle
+        // WSOLA needs the whole chunk, so a residual speed factor streams chunk by chunk.
+        let can_step = sp.residual == 1.0
+            && (is_candle
             || matches!(
                 self.core,
                 EngineCore::OnnxTurbo {
@@ -4813,7 +4965,7 @@ impl VieNeuEngine {
                     codec_stream_spec: Some(_),
                     ..
                 }
-            );
+            ));
 
         for (ci, chunk) in chunks.iter().enumerate() {
             let ph = phonemize_text_with_emotions(&self.g2p, chunk);
@@ -4827,7 +4979,8 @@ impl VieNeuEngine {
                         let pause_s = gaps
                             .get(ci.saturating_sub(1))
                             .map(|g| g.silence_seconds())
-                            .unwrap_or(0.0);
+                            .unwrap_or(0.0)
+                            * pause_scale;
                         let pad = pause_pad_samples(prev, &sub, sr, pause_s);
                         if pad > 0 {
                             on_chunk(&vec![0.0f32; pad])?;
@@ -4841,17 +4994,14 @@ impl VieNeuEngine {
             };
 
             if !can_step {
-                let wav =
-                    self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, false, rng)?;
-                emit_sub(wav)?;
+                let wav = self.infer_phoneme_chunk(
+                    &ph, speaker_emb, ref_codes, params, false, &sp, rng,
+                )?;
+                emit_sub(stretch_residual(wav, sr, sp.residual))?;
                 continue;
             }
 
-            let cap = if params.frame_cap {
-                params.max_new_frames.min(max_expected_frames(&ph))
-            } else {
-                params.max_new_frames
-            };
+            let cap = frame_cap_for(&ph, params, sp.native_rate);
             let eff_ref = if params.use_ref_codes { ref_codes } else { None };
             let anchor = self.speaker_anchor(speaker_emb)?;
             let rows = self.build_rows(&ph, eff_ref);
@@ -5083,6 +5233,52 @@ impl VieNeuEngine {
     }
 }
 
+/// A voice re-conditioned for another speaking rate (see `speed_adjusted_voice`).
+#[derive(Clone)]
+struct SpeedVoice {
+    codes: Vec<Vec<i64>>,
+    emb: Vec<f32>,
+    delta: Vec<f32>,
+}
+
+/// Per-request speed state: what replaces the voice, and what is left for WSOLA.
+struct SpeedCtx {
+    /// Rate the model is expected to reach by itself.
+    native_rate: f32,
+    /// Factor applied afterwards with WSOLA (>1 = faster).
+    residual: f32,
+    codes: Option<Vec<Vec<i64>>>,
+    emb: Option<Vec<f32>>,
+    emb_delta: Option<Vec<f32>>,
+}
+
+impl SpeedCtx {
+    fn identity() -> Self {
+        Self { native_rate: 1.0, residual: 1.0, codes: None, emb: None, emb_delta: None }
+    }
+}
+
+/// Frame budget for one chunk; a slower native rate needs proportionally more frames.
+fn frame_cap_for(phonemes: &str, params: &SynthParams, native_rate: f32) -> usize {
+    if !params.frame_cap {
+        return params.max_new_frames;
+    }
+    let cap = params.max_new_frames.min(max_expected_frames(phonemes));
+    if native_rate < 1.0 {
+        (cap as f32 / native_rate.max(0.25)).ceil() as usize
+    } else {
+        cap
+    }
+}
+
+fn stretch_residual(wav: Vec<f32>, sr: u32, residual: f32) -> Vec<f32> {
+    if residual == 1.0 || wav.is_empty() {
+        wav
+    } else {
+        time_stretch(&wav, sr, residual)
+    }
+}
+
 fn mix_codec_stereo_to_mono(shape: &[i64], audio: &[f32], valid_len: usize) -> Vec<f32> {
     if shape.len() == 3 {
         let channels = shape[1].max(1) as usize;
@@ -5202,6 +5398,11 @@ fn validate_and_parse_options(options: &Value) -> Result<(SynthParams, usize, Op
     let babble_retries = get_i("babbleRetries", 0, 3, 2)? as usize;
     let denoise = get_b("denoise", true)?;
     let use_ref_codes = get_b("useRefCodes", true)?;
+    let speed = get_f("speed", crate::tempo::MIN_SPEED as f64, crate::tempo::MAX_SPEED as f64, 1.0)? as f32;
+    let target_seconds = match opts.get("duration") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(get_f("duration", MIN_TARGET_SECONDS as f64, MAX_TARGET_SECONDS as f64, 0.0)? as f32),
+    };
     let seed = match opts.get("seed") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -5233,6 +5434,8 @@ fn validate_and_parse_options(options: &Value) -> Result<(SynthParams, usize, Op
             nano_cfg: 3.0,
             nano_sway: 0.0,
             nano_speed: 1.0,
+            speed,
+            target_seconds,
         },
         threads,
         seed,
@@ -6994,6 +7197,31 @@ mod tests {
     }
 
     #[test]
+    fn test_ci_join_scales_pauses_with_speed() {
+        let sr = 48_000u32;
+        let tone: Vec<f32> = (0..sr as usize / 2).map(|i| 0.3 * ((i as f32) * 0.05).sin()).collect();
+        let chunks = vec![tone.clone(), tone.clone()];
+        let gaps = [GapKind::Sentence];
+        let normal = join_audio_chunks(&chunks, sr, &gaps, 1.0);
+        let fast = join_audio_chunks(&chunks, sr, &gaps, 0.5);
+        let pause = |w: &[f32]| w.len() - 2 * tone.len();
+        assert_eq!(pause(&normal), (0.50 * sr as f64) as usize);
+        assert_eq!(pause(&fast), (0.25 * sr as f64) as usize);
+    }
+
+    #[test]
+    fn test_ci_worker_options_speed_and_duration() {
+        let (p, _, _) = validate_and_parse_options(&json!({"speed": 1.3, "duration": 2.5})).unwrap();
+        assert_eq!(p.speed, 1.3);
+        assert_eq!(p.target_seconds, Some(2.5));
+        let (p, _, _) = validate_and_parse_options(&json!({})).unwrap();
+        assert_eq!(p.speed, 1.0);
+        assert_eq!(p.target_seconds, None);
+        assert!(validate_and_parse_options(&json!({"speed": 3.0})).is_err());
+        assert!(validate_and_parse_options(&json!({"duration": 0.01})).is_err());
+    }
+
+    #[test]
     fn test_ci_bpe_tokenizer_minimal() {
         let tmp = std::env::temp_dir().join(format!("vieneu-tok-ci-{}.json", uuid::Uuid::new_v4()));
         let fixture = json!({
@@ -7610,6 +7838,62 @@ mod tests {
             "cloned waveform weak: len={} secs={secs:.3}",
             cloned_wav.len()
         );
+    }
+
+    /// Speech-active seconds (20 ms windows above an RMS floor): pauses do not count.
+    fn active_seconds(wav: &[f32], sr: u32) -> f64 {
+        let win = (sr as usize) / 50;
+        let active = wav
+            .chunks(win)
+            .filter(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt() > 0.02)
+            .count();
+        active as f64 * win as f64 / sr as f64
+    }
+
+    #[test]
+    fn test_speed_control_on_base_preset() {
+        let home = workspace_home();
+        let ckpt = default_base_checkpoint_dir(&home);
+        if !ckpt.join("onnx_update").is_dir() || !default_codec_dir(&home).is_dir() {
+            return;
+        }
+        let mut engine = VieNeuEngine::load_variant_with_backend(
+            &home, &ModelVariant::Base, BackendPreference::Onnx, 6, false,
+        )
+        .expect("load Base ONNX");
+        let preset = engine.resolve_preset_voice(Some("thien_minh")).expect("preset").clone();
+        let sr = engine.sample_rate();
+        let texts = [
+            "Sau nhiều năm xa quê, anh trở về ngôi làng cũ và nhận ra mọi thứ đã thay đổi quá nhiều.",
+            "Cảnh sát cho biết vụ việc đang được điều tra, người dân không nên ra ngoài vào ban đêm.",
+        ];
+        let mut synth = |speed: f32, target: Option<f32>| -> (f64, usize) {
+            let mut act = 0.0;
+            let mut len = 0;
+            for (i, t) in texts.iter().enumerate() {
+                for seed in [1u64, 2] {
+                    let mut rng = StdRng::seed_from_u64(seed * 10 + i as u64);
+                    let p = SynthParams { speed, target_seconds: target, ..SynthParams::default() };
+                    let w = engine
+                        .infer_text(t, &preset.speaker_emb, preset.codes.as_deref(), &p, false, &mut rng)
+                        .expect("synth");
+                    act += active_seconds(&w, sr);
+                    len = w.len();
+                }
+            }
+            (act, len)
+        };
+        let (base, _) = synth(1.0, None);
+        for (speed, tol) in [(1.2f32, 0.07f64), (0.85, 0.07), (1.6, 0.10), (0.6, 0.10)] {
+            let (act, _) = synth(speed, None);
+            let got = base / act;
+            assert!(
+                (got - speed as f64).abs() <= tol * speed as f64,
+                "speed {speed}: measured rate {got:.3}"
+            );
+        }
+        let (_, len) = synth(1.0, Some(3.0));
+        assert_eq!(len, 3 * sr as usize, "target_seconds must give an exact length");
     }
 
     #[test]

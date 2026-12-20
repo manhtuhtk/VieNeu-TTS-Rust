@@ -4,6 +4,21 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Unreleased]
+
+### Thêm mới (Added)
+- **Điều chỉnh tốc độ đọc cho mọi model (`speed`, 0.5–2.0):**
+  - **v3-Turbo / Enhanced / q8:** model tự đọc nhanh hoặc chậm hơn thay vì bị co kéo sau khi sinh. Engine dựng lại âm thanh giọng mẫu từ ref codes, co giãn bằng WSOLA, rồi dời speaker embedding theo hiệu `embed(bản co giãn) - embed(bản gốc)` (giữ âm sắc gốc) và mã hoá lại ref codes. Đo trên 4 giọng: model tự đạt khoảng 0.8–1.24×; phần vượt khoảng do WSOLA giữ cao độ đảm nhận. Mức đạt được lệch thường dưới 5%, tối đa khoảng 10% tuỳ giọng.
+  - **Nano:** nhân thẳng vào bộ dự đoán độ dài sẵn có.
+  - Khoảng nghỉ giữa các câu co giãn theo cùng tốc độ. Giọng đã chỉnh nhịp được cache (16 mục), chỉ tốn thêm khoảng 0.5–1.5 s ở request đầu tiên của mỗi cặp giọng–tốc độ.
+- **Ép độ dài chính xác (`duration` / `--duration`):** kết quả dài đúng N giây (ví dụ khớp khung phụ đề khi lồng tiếng). Lệch dưới 8% thì chỉ co giãn bằng WSOLA; lệch nhiều hơn thì sinh lại ở tốc độ tương ứng rồi căn chính xác. Không dùng cùng chế độ stream.
+- **Giao diện:**
+  - CLI: `--speed` (trước đây chỉ có tác dụng với nano) và `--duration`.
+  - HTTP `/v1/audio/speech`: trường `speed` theo chuẩn OpenAI (giá trị 0.25–4.0 được kẹp về 0.5–2.0) và trường mở rộng `duration`.
+  - `/v1/audio/clone` (multipart và JSON): nhận `speed` và `duration`.
+  - Worker JSON: tuỳ chọn `speed` và `duration`.
+- Module mới `vieneu_tts::tempo`: `time_stretch` (WSOLA giữ cao độ), `fit_to_length`, `plan_speed`.
+
 ## [0.2.1] - 2026-12-19
 
 ### Thêm mới (Added)

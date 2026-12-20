@@ -9,7 +9,8 @@ use std::{
     time::Instant,
 };
 use vieneu_tts::{
-    BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant,
+    BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, MAX_TARGET_SECONDS,
+    MIN_TARGET_SECONDS, ModelVariant,
     OrtDownloadFlavor, SeaG2pPipeline, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
     candle_compiled_accelerators, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
     default_enhanced_checkpoint_dir, default_nano_checkpoint_dir, default_q8_gguf_path,
@@ -49,7 +50,9 @@ TUỲ CHỌN CHUNG:
   --threads <N>               Số luồng ONNX intra-op (0 = tự động)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
   --seed <u64>                Hạt giống ngẫu nhiên để tái lập kết quả
-  --steps <N> --cfg <f> --sway <f> --speed <f>  Tuỳ chỉnh flow-matching cho `--model nano`
+  --speed <0.5-2.0>           Tốc độ đọc so với nhịp tự nhiên của giọng (mặc định 1.0, mọi model)
+  --duration <giây>           Ép kết quả dài đúng N giây, vd. khớp khung phụ đề (speak/clone)
+  --steps <N> --cfg <f> --sway <f>  Tuỳ chỉnh flow-matching cho `--model nano`
 
 VÍ DỤ NHANH:
   # 1. Tải model mặc định Pure-Rust Candle (.safetensors — KHÔNG cần tải ONNX Runtime):
@@ -262,7 +265,22 @@ fn try_parse_common(
             let v: f32 = next_val(args, i, "--speed")?
                 .parse()
                 .map_err(|_| "--speed phải là số thực (0.5 - 2.0).".to_string())?;
-            common.params.nano_speed = v.clamp(0.5, 2.0);
+            if !v.is_finite() || !(0.5..=2.0).contains(&v) {
+                return Err("--speed phải trong khoảng 0.5 - 2.0.".to_string());
+            }
+            common.params.speed = v;
+            Ok(true)
+        }
+        "--duration" => {
+            let v: f32 = next_val(args, i, "--duration")?
+                .parse()
+                .map_err(|_| "--duration phải là số giây (ví dụ 3.2).".to_string())?;
+            if !v.is_finite() || !(MIN_TARGET_SECONDS..=MAX_TARGET_SECONDS).contains(&v) {
+                return Err(format!(
+                    "--duration phải trong khoảng {MIN_TARGET_SECONDS} - {MAX_TARGET_SECONDS} giây."
+                ));
+            }
+            common.params.target_seconds = Some(v);
             Ok(true)
         }
         _ => Ok(false),
@@ -817,6 +835,9 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if common.params.target_seconds.is_some() {
+        return Err("`stream` không hỗ trợ --duration (cần cả câu để căn độ dài); dùng `speak`.".to_string());
+    }
     let text = load_input_text(text_opt, file_opt)?;
     if out_opt.is_none() && !raw_stdout {
         out_opt = Some(PathBuf::from("stream.wav"));
