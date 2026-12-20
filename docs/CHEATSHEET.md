@@ -149,6 +149,8 @@ Engine xử lý request **tuần tự** (một luồng); gửi song song không 
 
 ## 4. HTTP API (`serve`)
 
+Tóm tắt các trường hay dùng. Đặc tả đầy đủ (kiểu dữ liệu, giới hạn, response mẫu, mã lỗi): [API.md](API.md).
+
 ### `POST /v1/audio/speech` (JSON)
 
 | Trường | Ý nghĩa |
