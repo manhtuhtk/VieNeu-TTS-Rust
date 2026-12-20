@@ -28,6 +28,22 @@ LINE_RE = re.compile(
     r"([\d.]+)s audio.*?load=(\d+) ms.*?synth=(\d+) ms.*?RTF=([\d.]+)", re.S
 )
 TIMEOUT_S = 900
+EXTRA_ARGS = ["--cpu"] if platform.system() == "Darwin" else []
+
+# Windows consoles default to cp1252, which cannot print Vietnamese.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# Pinning must happen before the binary starts: it sizes its thread pools at startup.
+# This tiny launcher pins itself, then runs the binary, which inherits the affinity.
+PIN_LAUNCHER = (
+    "import psutil,subprocess,sys;"
+    "psutil.Process().cpu_affinity([int(c) for c in sys.argv[1].split(',')]);"
+    "sys.exit(subprocess.call(sys.argv[2:]))"
+)
 
 
 def run_measured(cmd, env=None, timeout=TIMEOUT_S, cpu_list=None):
@@ -37,11 +53,6 @@ def run_measured(cmd, env=None, timeout=TIMEOUT_S, cpu_list=None):
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
     )
     ps = psutil.Process(proc.pid)
-    if cpu_list is not None:
-        try:
-            ps.cpu_affinity(cpu_list)
-        except Exception as e:  # not supported on macOS
-            print(f"  (cpu_affinity unsupported: {e})")
     peak = 0
     chunks = []
     import threading
@@ -60,7 +71,10 @@ def run_measured(cmd, env=None, timeout=TIMEOUT_S, cpu_list=None):
             for c in ps.children(recursive=True):
                 rss += c.memory_info().rss
             peak = max(peak, rss)
-            user_cpu = ps.cpu_times().user
+            # Children vanish from the tree when they exit, so keep the max seen.
+            user_cpu = max(user_cpu, ps.cpu_times().user + sum(
+                c.cpu_times().user for c in ps.children(recursive=True)
+            ))
         except psutil.Error:
             pass
         rc = proc.poll()
@@ -83,9 +97,14 @@ def rust_once(binary, home, model, wav, cpu_list=None, extra_env=None):
     env["VIENEU_HOME"] = home
     if extra_env:
         env.update(extra_env)
-    cmd = [binary, "speak", "--home", home, "--model", model, "-v", "hai_dang",
-           "--seed", "7", "-t", TEXT, "-o", wav]
-    status, out, peak, wall, user = run_measured(cmd, env=env, cpu_list=cpu_list)
+    backend = []
+    if model == "onnx":
+        model, backend = "base", ["--backend", "onnx"]
+    cmd = [binary, "speak", "--home", home, "--model", model, *backend, "-v", "hai_dang",
+           "--seed", "7", "-t", TEXT, "-o", wav] + EXTRA_ARGS
+    if cpu_list is not None:
+        cmd = [sys.executable, "-c", PIN_LAUNCHER, ",".join(map(str, cpu_list))] + cmd
+    status, out, peak, wall, user = run_measured(cmd, env=env)
     m = LINE_RE.search(out)
     if status != 0 or not m:
         tail = "\n".join(out.strip().splitlines()[-5:])
@@ -176,6 +195,7 @@ def main():
     ap.add_argument("--out", default="bench-out")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--python", action="store_true")
+    ap.add_argument("--onnx", action="store_true", help="also bench --backend onnx")
     ap.add_argument("--label", default=platform.platform())
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -185,11 +205,14 @@ def main():
     p(f"## Benchmark: {a.label}")
     p("")
     p(f"- CPU: `{cpu_name()}` · logical={psutil.cpu_count()} physical={psutil.cpu_count(logical=False)} · RAM={psutil.virtual_memory().total / 2**30:.1f} GB")
+    if EXTRA_ARGS:
+        p(f"- Rust chạy với `{' '.join(EXTRA_ARGS)}` (đo đường CPU, không dùng GPU ảo của runner)")
     p(f"- OS: `{platform.platform()}` · runs={a.runs} (mỗi lượt Rust là 1 tiến trình mới, chạy xen kẽ cũ/mới)")
     p("")
 
+    models = ("base", "q8", "onnx") if a.onnx else ("base", "q8")
     results = {}
-    for model in ("base", "q8"):
+    for model in models:
         for r in range(a.runs):
             for tag, binary in (("old", a.old), ("new", a.new)):
                 wav = os.path.join(a.out, f"{tag}_{model}.wav")
@@ -199,7 +222,7 @@ def main():
 
     p("| Model | Bản | Sinh giọng (ms) | RTF | Nạp (ms) | RAM đỉnh (MB) | User CPU / wall |")
     p("|---|---|---|---|---|---|---|")
-    for model in ("base", "q8"):
+    for model in models:
         for tag, name in (("old", "v0.2.1"), ("new", "mới")):
             rows = results[(tag, model)]
             ok = [x for x in rows if x.get("ok")]
@@ -218,7 +241,7 @@ def main():
 
     p("")
     p("**So output (cùng `--seed 7`, cũ vs mới):**")
-    for model in ("base", "q8"):
+    for model in models:
         p(f"- {model}: {wav_diff(os.path.join(a.out, f'old_{model}.wav'), os.path.join(a.out, f'new_{model}.wav'))}")
 
     # Issue #2: constrained CPU (1 pinned core), Linux/Windows only.
@@ -228,7 +251,7 @@ def main():
         p("")
         p("| Model | Bản | Sinh giọng (ms) | RTF | User CPU / wall |")
         p("|---|---|---|---|---|")
-        for model in ("q8", "base"):
+        for model in ("q8", "base", "onnx") if a.onnx else ("q8", "base"):
             for tag, binary, name in (("old", a.old, "v0.2.1"), ("new", a.new, "mới")):
                 res = rust_once(binary, a.home, model, os.path.join(a.out, "pin.wav"), cpu_list=[0])
                 print(f"pinned {model} {tag}: {res}", flush=True)
