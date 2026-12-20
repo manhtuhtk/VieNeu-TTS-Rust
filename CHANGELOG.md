@@ -4,23 +4,6 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
-## [0.2.3] - Chưa phát hành
-
-### Cải thiện hiệu năng (Performance)
-- **`--backend onnx` nạp model nhanh hơn (~0,3 s, ~15% trên máy thử 4 luồng):** session `decode_full` của codec MOSS chỉ được tạo khi thật sự cần (khi model thiếu `decode_step`); trước đây luôn được tạo dù không dùng. Thư mục codec chỉ có `decode_step` + `codec_browser_onnx_meta.json` (không có `decode_full`) nay cũng được coi là đủ.
-- **`q8` trên CPU x86 cũ không có AVX2 (chỉ SSSE3):** thêm kernel Q8_0 SSSE3, nhanh ~2× so với đường generic.
-
-### Sửa lỗi (Bug Fixes)
-- **Tải model qua proxy SOCKS5 và proxy hệ thống (#2):** hỗ trợ `ALL_PROXY` / `HTTPS_PROXY=socks5h://host:port`; trên Windows/macOS tự dùng proxy cài trong hệ điều hành khi không đặt biến môi trường. Gợi ý lỗi mạng nhắc cả proxy SOCKS và `NO_PROXY`.
-- **Tải nối tiếp an toàn hơn:** lần thử lại gửi `Range` kèm `If-Range` (ETag/Last-Modified của lần đầu) và kiểm tra `Content-Range`; nếu file trên server đã đổi thì tải lại từ đầu thay vì ghép sai.
-- **`--threads N` nay luôn thắng `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS` có sẵn trong môi trường**, và chấp nhận cả cú pháp `--threads=N`. Khi không truyền `--threads`, biến môi trường vẫn được tôn trọng.
-- **Thread pool của kernel decode:** nếu một lần chạy bị panic, pool không còn rơi vĩnh viễn về chế độ 1 luồng, và lần chạy sau không báo panic oan do cờ cũ còn sót.
-- **Số luồng ONNX mặc định trên Linux** đếm số nhân vật lý *trong tập CPU được cấp* (cpuset/taskset) thay vì của cả máy chủ — vd. cpuset `0,1,16,17` (2 nhân × 2 luồng SMT) nay dùng 2 luồng.
-
-### Khác
-- Workflow benchmark chỉ commit `docs/bench` khi chạy tay (`workflow_dispatch`), không còn commit tự động khi push.
-- Dọn file `__pycache__` lỡ commit, sửa tên CPU ARM64 trong README (Neoverse-N2).
-
 ## [0.2.2] - 2026-12-20
 
 Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bên dưới).
@@ -34,6 +17,8 @@ Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bê
 - **Windows:** số luồng tôn trọng CPU affinity của tiến trình (`start /affinity`, Task Manager). Ghim 1 core, `q8`: `111,8 s → 7,3 s`.
 - **Máy có SMT (vd. 2 nhân / 4 luồng):** kernel decode mặc định dùng mọi CPU logic được cấp thay vì chỉ số nhân vật lý (Windows 2c/4t: `base` `4,6 s → 3,7 s`, `q8` `5,3 s → 3,6 s`).
 - Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
+- **`--backend onnx` nạp model nhanh hơn (~0,3 s, ~15% trên máy thử 4 luồng):** session `decode_full` của codec MOSS chỉ được tạo khi thật sự cần (khi model thiếu `decode_step`); trước đây luôn được tạo dù không dùng. Thư mục codec chỉ có `decode_step` + `codec_browser_onnx_meta.json` (không có `decode_full`) nay cũng được coi là đủ.
+- **`q8` trên CPU x86 cũ không có AVX2 (chỉ SSSE3):** thêm kernel Q8_0 SSSE3, nhanh ~2× so với đường generic.
 
 ### Tài liệu & kiểm thử
 - README viết lại gọn hơn; số đo v0.2.0 và hướng dẫn nâng cấp chi tiết chuyển sang `docs/BENCHMARK-v0.2.0.md`, `docs/UPGRADE.md`.
@@ -42,6 +27,13 @@ Gộp hai bản thử nghiệm `0.2.2-beta.1` và `0.2.2-beta.2` (chi tiết bê
 ### Sửa lỗi (Fixed)
 - **`q8` GGUF cực chậm trên VM / container bị giới hạn CPU (#2):** Candle chia luồng theo số core vật lý và spin-wait giữa các phép tính; khi tiến trình được cấp ít CPU hơn (`docker --cpus`, cgroup quota, VM bị steal) các luồng tranh nhau làm synth chậm hàng chục lần. Nay số luồng theo CPU thực được cấp (`taskset`/cgroup) và tắt spin; 1 core: `RTF 6,2 → 0,85`.
 - **`vieneu download` gãy qua proxy (#2):** tin cả kho CA hệ thống / `SSL_CERT_FILE` (proxy chặn TLS), in rõ nguyên nhân lỗi kèm gợi ý, bỏ timeout tổng 15 phút, tự thử lại 5 lần và tải tiếp từ chỗ đứt (HTTP `Range`).
+- **Tải model qua proxy SOCKS5 và proxy hệ thống (#2):** hỗ trợ `ALL_PROXY` / `HTTPS_PROXY=socks5h://host:port`; trên Windows/macOS tự dùng proxy cài trong hệ điều hành khi không đặt biến môi trường. Gợi ý lỗi mạng nhắc cả proxy SOCKS và `NO_PROXY`.
+- **Tải nối tiếp an toàn hơn:** lần thử lại gửi `Range` kèm `If-Range` (ETag/Last-Modified của lần đầu) và kiểm tra `Content-Range`; nếu file trên server đã đổi thì tải lại từ đầu thay vì ghép sai.
+- **`--threads N` nay luôn thắng `CANDLE_NUM_THREADS` / `RAYON_NUM_THREADS` có sẵn trong môi trường**, và chấp nhận cả cú pháp `--threads=N`. Khi không truyền `--threads`, biến môi trường vẫn được tôn trọng.
+- **Thread pool của kernel decode:** nếu một lần chạy bị panic, pool không còn rơi vĩnh viễn về chế độ 1 luồng, và lần chạy sau không báo panic oan do cờ cũ còn sót.
+- **Số luồng ONNX mặc định trên Linux** đếm số nhân vật lý *trong tập CPU được cấp* (cpuset/taskset) thay vì của cả máy chủ — vd. cpuset `0,1,16,17` (2 nhân × 2 luồng SMT) nay dùng 2 luồng.
+- Workflow benchmark chỉ commit `docs/bench` khi chạy tay (`workflow_dispatch`), không còn commit tự động khi push.
+- Dọn file `__pycache__` lỡ commit, sửa tên CPU ARM64 trong README (Neoverse-N2).
 
 ---
 
