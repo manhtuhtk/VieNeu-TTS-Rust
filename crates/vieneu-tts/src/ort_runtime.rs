@@ -457,6 +457,41 @@ fn ensure_cuda_dll_search_path(home: &Path) {
     });
 }
 
+/// Configures Candle's CPU thread pools. Must be called at process start, before any other
+/// thread is spawned and before the first Candle op (its pools are initialised once).
+///
+/// Candle 0.11 sizes its pools from the *physical* core count and ignores CPU affinity and
+/// cgroup CPU quotas, and its barrier pool busy-spins between ops. On VMs/containers that
+/// expose more vCPUs than they actually get (Docker `--cpus`, LXC/k8s quotas, oversold
+/// hosts with high steal), the spinning workers starve each other and Q8 GGUF synthesis
+/// slows down by 5–100×. We therefore size the pools from `available_parallelism()` (which
+/// honours affinity and cgroup quotas) and disable the spin phase (workers park right away;
+/// measured within noise on dedicated cores).
+///
+/// `threads > 0` forces an explicit count. Variables the user already set
+/// (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`, `CANDLE_BARRIER_POOL_SPIN_LIMIT`) always win.
+pub fn configure_candle_threads(threads: usize) {
+    let n = if threads > 0 {
+        threads
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    };
+    let set_default = |key: &str, val: String| {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: documented contract — called at startup while the process is
+            // still single-threaded, so no concurrent reader of the environment exists.
+            unsafe { std::env::set_var(key, val) };
+        }
+    };
+    if threads > 0 || std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        set_default("CANDLE_NUM_THREADS", n.to_string());
+    }
+    set_default("RAYON_NUM_THREADS", n.to_string());
+    set_default("CANDLE_BARRIER_POOL_SPIN_LIMIT", "0".to_string());
+}
+
 pub fn cpu_threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get().min(6))

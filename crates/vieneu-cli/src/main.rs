@@ -11,7 +11,7 @@ use std::{
 use vieneu_tts::{
     BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant,
     OrtDownloadFlavor, SeaG2pPipeline, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
-    candle_compiled_accelerators, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
+    candle_compiled_accelerators, configure_candle_threads, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
     default_enhanced_checkpoint_dir, default_nano_checkpoint_dir, default_q8_gguf_path,
     download_models_with_options, has_cuda_onnx_provider, is_variant_ready,
     load_preset_voice_catalog, load_preset_voice_catalog_for_variant, max_expected_frames,
@@ -46,7 +46,7 @@ TUỲ CHỌN CHUNG:
   --checkpoint <path>         Trỏ tới thư mục checkpoint (.safetensors / onnx_update) hoặc tệp `.gguf`
   --auto-download             Tự động tải model còn thiếu từ HuggingFace trước khi chạy
   --cpu                       Ép chạy CPU (mặc định tự dùng CUDA/Metal GPU nếu sẵn sàng)
-  --threads <N>               Số luồng ONNX intra-op (0 = tự động)
+  --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo số CPU thực được cấp, tôn trọng taskset/cgroup)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
   --seed <u64>                Hạt giống ngẫu nhiên để tái lập kết quả
   --steps <N> --cfg <f> --sway <f> --speed <f>  Tuỳ chỉnh flow-matching cho `--model nano`
@@ -1244,6 +1244,14 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Size Candle's thread pools before any thread exists (see `configure_candle_threads`).
+    let threads_arg = args
+        .iter()
+        .position(|a| a == "--threads")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    configure_candle_threads(threads_arg);
     if args.is_empty() {
         print_usage();
         return ExitCode::SUCCESS;

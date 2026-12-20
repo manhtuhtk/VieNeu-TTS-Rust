@@ -5910,6 +5910,26 @@ fn sha256_file_hex(path: &Path) -> Result<(u64, String), String> {
     Ok((meta.len(), hex::encode(hasher.finalize())))
 }
 
+/// Formats an error together with its whole `source()` chain. `reqwest::Error`'s `Display`
+/// only says "error sending request", hiding the real cause (TLS/proxy/DNS/timeout).
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !out.contains(&msg) {
+            out.push_str(" → ");
+            out.push_str(&msg);
+        }
+        cur = src.source();
+    }
+    out
+}
+
+/// Max attempts per file. A dropped connection (common behind corporate/VM proxies) is
+/// resumed with an HTTP `Range` request instead of restarting from zero.
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 5;
+
 async fn download_url_streaming(
     client: &reqwest::Client,
     url: &str,
@@ -5920,18 +5940,84 @@ async fn download_url_streaming(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Không tạo được thư mục đích {}: {e}", parent.display()))?;
     }
+    let tmp = dest.with_extension("dl.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut last_err = String::new();
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        match download_attempt(client, url, &tmp, bearer_token).await {
+            Ok(AttemptOutcome::Done(written, sha)) => {
+                std::fs::rename(&tmp, dest)
+                    .map_err(|e| format!("Không hoàn tất tệp {}: {e}", dest.display()))?;
+                return Ok((written, sha));
+            }
+            Ok(AttemptOutcome::Retry(e)) => {
+                last_err = e;
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    let have = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    let wait = 2u64.pow(attempt.min(4));
+                    eprintln!(
+                        "[download]   lần {attempt}/{DOWNLOAD_MAX_ATTEMPTS} lỗi: {last_err}\n[download]   thử lại sau {wait}s (tiếp tục từ {:.1} MB)...",
+                        have as f64 / (1024.0 * 1024.0)
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                }
+            }
+            Err(fatal) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(fatal);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!("{last_err}{}", proxy_hint(&last_err)))
+}
+
+enum AttemptOutcome {
+    Done(u64, String),
+    /// Transient failure; partial bytes kept in the temp file for resume.
+    Retry(String),
+}
+
+fn proxy_hint(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("certificate") || lower.contains("unknownissuer") {
+        "\nGợi ý: proxy/tường lửa đang chặn TLS bằng chứng chỉ riêng. Hãy cài CA của proxy vào kho chứng chỉ hệ thống, hoặc đặt biến môi trường SSL_CERT_FILE=/đường/dẫn/ca-bundle.crt rồi chạy lại."
+    } else if lower.contains("proxy") || lower.contains("connect") || lower.contains("timed out") {
+        "\nGợi ý: nếu máy đi Internet qua proxy, đặt HTTPS_PROXY=http://host:port (và NO_PROXY nếu cần). Có thể đổi mirror bằng --hf-endpoint https://hf-mirror.com."
+    } else {
+        ""
+    }
+}
+
+async fn download_attempt(
+    client: &reqwest::Client,
+    url: &str,
+    tmp: &Path,
+    bearer_token: Option<&str>,
+) -> Result<AttemptOutcome, String> {
+    let have = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
     let mut req = client.get(url);
     if let Some(tok) = bearer_token {
         if !tok.is_empty() {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Lỗi kết nối tải {url}: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status();
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Lỗi kết nối tải {url}: {}", error_chain(&e));
+            // A TLS certificate rejection will not fix itself by retrying.
+            if msg.contains("certificate") {
+                return Err(format!("{msg}{}", proxy_hint(&msg)));
+            }
+            return Ok(AttemptOutcome::Retry(msg));
+        }
+    };
+    let code = resp.status();
+    if !code.is_success() {
         if (code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN)
             && url.contains(VOICE_MODEL_ENHANCED)
         {
@@ -5939,25 +6025,59 @@ async fn download_url_streaming(
                 "HTTP {code} khi tải {url}. Model Enhanced là Gated Repo trên HuggingFace — hãy đảm bảo bạn đã: (1) Đăng nhập & bấm Accept tại https://huggingface.co/{VOICE_MODEL_ENHANCED} , (2) Tạo Access Token quyền Read tại https://huggingface.co/settings/tokens , (3) Truyền `--hf-token hf_xxx` hoặc đặt biến môi trường `HF_TOKEN=hf_xxx`."
             ));
         }
-        return Err(format!("HTTP {code} khi tải {url}"));
+        if code == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // Stale/oversized partial file: start over.
+            let _ = std::fs::remove_file(tmp);
+            return Ok(AttemptOutcome::Retry(format!("HTTP {code} khi tải {url}")));
+        }
+        let msg = format!("HTTP {code} khi tải {url}");
+        if code.is_server_error() || code == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(AttemptOutcome::Retry(msg));
+        }
+        return Err(format!("{msg}{}", proxy_hint(&msg)));
     }
-    let total = resp.content_length();
-    let tmp = dest.with_extension("dl.tmp");
-    let mut file = std::fs::File::create(&tmp)
-        .map_err(|e| format!("Không tạo được tệp tạm {}: {e}", tmp.display()))?;
-    let mut stream = resp.bytes_stream();
+
+    // Resume only if the server honoured the Range request; otherwise restart from zero.
+    let resumed = have > 0 && code == reqwest::StatusCode::PARTIAL_CONTENT;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
-    let mut next_log: u64 = 32 * 1024 * 1024;
+    let mut file = if resumed {
+        let mut f = std::fs::File::open(tmp)
+            .map_err(|e| format!("Không mở được tệp tạm {}: {e}", tmp.display()))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut f, &mut buf)
+                .map_err(|e| format!("Lỗi đọc tệp tạm: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            written += n as u64;
+        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(tmp)
+            .map_err(|e| format!("Không mở được tệp tạm {}: {e}", tmp.display()))?
+    } else {
+        std::fs::File::create(tmp)
+            .map_err(|e| format!("Không tạo được tệp tạm {}: {e}", tmp.display()))?
+    };
+    let total = resp.content_length().map(|len| len + written);
+    let mut stream = resp.bytes_stream();
+    let mut next_log: u64 = (written / (32 * 1024 * 1024) + 1) * 32 * 1024 * 1024;
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Lỗi đọc luồng tải {url}: {e}")
-        })?;
-        file.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Lỗi ghi tệp tạm: {e}")
-        })?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = file.flush();
+                return Ok(AttemptOutcome::Retry(format!(
+                    "Lỗi đọc luồng tải {url}: {}",
+                    error_chain(&e)
+                )));
+            }
+        };
+        file.write_all(&chunk)
+            .map_err(|e| format!("Lỗi ghi tệp tạm: {e}"))?;
         hasher.update(&chunk);
         written += chunk.len() as u64;
         if written >= next_log {
@@ -5971,11 +6091,20 @@ async fn download_url_streaming(
             next_log += 32 * 1024 * 1024;
         }
     }
-    file.flush().map_err(|e| format!("Lỗi flush tệp tạm: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("Lỗi flush tệp tạm: {e}"))?;
     drop(file);
-    std::fs::rename(&tmp, dest)
-        .map_err(|e| format!("Không hoàn tất tệp {}: {e}", dest.display()))?;
-    Ok((written, hex::encode(hasher.finalize())))
+    if let Some(t) = total {
+        if written < t {
+            return Ok(AttemptOutcome::Retry(format!(
+                "Tải {url} bị ngắt giữa chừng ({written}/{t} byte)"
+            )));
+        }
+    }
+    Ok(AttemptOutcome::Done(
+        written,
+        hex::encode(hasher.finalize()),
+    ))
 }
 
 fn ort_release_asset_for_target(
@@ -6547,8 +6676,11 @@ pub async fn download_models_with_options(
         }
     }
 
+    // No total timeout: a 300 MB+ checkpoint over a slow proxy can legitimately take longer
+    // than 15 minutes. Stalls are caught by the per-read timeout and then resumed.
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(900))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(std::time::Duration::from_secs(120))
         .user_agent("VieNeu-TTS-Rust/0.2")
         .build()
         .map_err(|e| format!("Không khởi tạo HTTP client: {e}"))?;
@@ -6755,7 +6887,10 @@ pub async fn download_models_with_options(
                     ok = true;
                     break;
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    eprintln!("[download]   lỗi: {e}");
+                    last_err = e;
+                }
             }
         }
         if !ok {
