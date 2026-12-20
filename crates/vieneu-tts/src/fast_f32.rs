@@ -50,9 +50,10 @@ fn simd_level() -> Simd {
     })
 }
 
-/// Whether the host FP32 kernels may replace Candle graphs on CPU. `VIENEU_HOST_KERNELS=0`
-/// forces the pure Candle path; with the `accelerate` feature (Apple BLAS) the kernels are
-/// opt-in via `VIENEU_HOST_KERNELS=1`.
+/// Whether the host kernels may replace Candle graphs for CPU decode steps (also with the
+/// `accelerate` feature: Accelerate only speeds up the batched prefill matmuls, while the
+/// per-token GEMVs dominate decode). `VIENEU_HOST_KERNELS=0` forces the
+/// pure Candle path.
 pub fn enabled() -> bool {
     match ENABLED.load(Ordering::Relaxed) {
         1 => true,
@@ -60,8 +61,7 @@ pub fn enabled() -> bool {
         _ => {
             let on = match std::env::var("VIENEU_HOST_KERNELS").ok().as_deref() {
                 Some("0") => false,
-                Some("1") => true,
-                _ => cfg!(not(feature = "accelerate")),
+                _ => true,
             };
             ENABLED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
             on
@@ -103,9 +103,42 @@ pub fn kernel_threads() -> usize {
         {
             return n;
         }
-        let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        avail.min(num_cpus::get_physical().max(1)).max(1)
+        usable_cpus().min(num_cpus::get_physical().max(1)).max(1)
     })
+}
+
+/// CPUs this process may run on: `available_parallelism()` (affinity and cgroup quota on
+/// Linux), additionally capped on Windows by the process affinity mask (`start /affinity`,
+/// Task Manager "Set affinity"), which the standard library does not always account for.
+pub fn usable_cpus() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    #[cfg(windows)]
+    {
+        if let Some(n) = windows_affinity_cpus() {
+            return avail.min(n).max(1);
+        }
+    }
+    avail.max(1)
+}
+
+#[cfg(windows)]
+fn windows_affinity_cpus() -> Option<usize> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessAffinityMask(
+            process: isize,
+            process_mask: *mut usize,
+            system_mask: *mut usize,
+        ) -> i32;
+    }
+    let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+    // SAFETY: plain Win32 calls writing two out-parameters we own.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) };
+    // A zero mask means the process spans several processor groups (> 64 CPUs).
+    (ok != 0 && proc_mask != 0).then(|| proc_mask.count_ones() as usize)
 }
 
 const OPEN: u64 = 1 << 31;
@@ -684,27 +717,291 @@ pub fn gemv_serial(w: &[f32], x: &[f32], y: &mut [f32]) {
     }
 }
 
+// ── weights: FP32 or GGUF Q8_0 ──────────────────────────────────────────────
+
+/// Elements per GGUF Q8_0 block.
+pub const Q8_BLOCK: usize = 32;
+/// Bytes per GGUF Q8_0 block: one little-endian f16 scale followed by 32 `i8` values.
+pub const Q8_BLOCK_BYTES: usize = 34;
+
+/// A row-major `[rows, cols]` weight matrix as the decode kernels read it.
+#[derive(Clone, Copy)]
+pub enum W<'a> {
+    /// FP32 values.
+    F32(&'a [f32]),
+    /// Raw GGUF Q8_0 blocks (`cols` must be a multiple of [`Q8_BLOCK`]). Multiplied the way
+    /// Candle/GGML do it: the activation row is quantized to Q8_0 once per GEMV and every
+    /// block is an integer dot product scaled by `d_w * d_x`, so results match Candle's
+    /// `QMatMul` up to the order of the per-block FP32 sums.
+    Q8(&'a [u8]),
+}
+
+impl<'a> W<'a> {
+    fn is_q8(&self) -> bool {
+        matches!(self, W::Q8(_))
+    }
+
+    /// Number of complete rows of width `cols`.
+    pub fn rows(&self, cols: usize) -> usize {
+        match self {
+            W::F32(w) => w.len() / cols,
+            W::Q8(b) => b.len() / (cols / Q8_BLOCK * Q8_BLOCK_BYTES).max(1),
+        }
+    }
+
+    fn slice_rows(self, r: Range<usize>, cols: usize) -> W<'a> {
+        match self {
+            W::F32(w) => W::F32(&w[r.start * cols..r.end * cols]),
+            W::Q8(b) => {
+                let rb = cols / Q8_BLOCK * Q8_BLOCK_BYTES;
+                W::Q8(&b[r.start * rb..r.end * rb])
+            }
+        }
+    }
+}
+
+/// One GEMV input row, plus its Q8_0 quantization when a Q8_0 weight will read it.
+pub struct Act<'a> {
+    x: &'a [f32],
+    /// Per-block scales (already rounded through f16, as stored by GGML).
+    qd: Vec<f32>,
+    qs: Vec<i8>,
+}
+
+impl<'a> Act<'a> {
+    fn new(x: &'a [f32], quantize: bool) -> Self {
+        let mut a = Self {
+            x,
+            qd: Vec::new(),
+            qs: Vec::new(),
+        };
+        if quantize {
+            assert!(
+                x.len().is_multiple_of(Q8_BLOCK),
+                "Q8_0 GEMV: cols không chia hết cho 32"
+            );
+            let nb = x.len() / Q8_BLOCK;
+            a.qd.reserve_exact(nb);
+            a.qs.resize(x.len(), 0);
+            for (xb, qb) in x
+                .chunks_exact(Q8_BLOCK)
+                .zip(a.qs.chunks_exact_mut(Q8_BLOCK))
+            {
+                // quantize_row_q8_0 (GGML / Candle `BlockQ8_0::from_float`).
+                let amax = xb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                a.qd.push(half::f16::from_f32(d).to_f32());
+                for (q, v) in qb.iter_mut().zip(xb) {
+                    *q = (v * id).round() as i8;
+                }
+            }
+        }
+        a
+    }
+}
+
+#[inline(always)]
+fn q8_scale(block: &[u8]) -> f32 {
+    half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32()
+}
+
+fn q8_rows_generic(w: &[u8], a: &Act, y: &mut [f32]) {
+    let nb = a.x.len() / Q8_BLOCK;
+    let rb = nb * Q8_BLOCK_BYTES;
+    for (yv, row) in y.iter_mut().zip(w.chunks_exact(rb)) {
+        let mut sum = 0.0f32;
+        for (b, (blk, xq)) in row
+            .chunks_exact(Q8_BLOCK_BYTES)
+            .zip(a.qs.chunks_exact(Q8_BLOCK))
+            .enumerate()
+        {
+            let mut isum = 0i32;
+            for (wq, xv) in blk[2..].iter().zip(xq) {
+                isum += (*wq as i8 as i32) * (*xv as i32);
+            }
+            sum += isum as f32 * (q8_scale(blk) * a.qd[b]);
+        }
+        *yv = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn q8_rows_avx2(w: &[u8], a: &Act, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = a.x.len() / Q8_BLOCK;
+    let rb = nb * Q8_BLOCK_BYTES;
+    let ones = _mm256_set1_epi16(1);
+    for (yv, row) in y.iter_mut().zip(w.chunks_exact(rb)) {
+        let rp = row.as_ptr();
+        let xp = a.qs.as_ptr();
+        // SAFETY: `row` holds `nb` blocks of 34 bytes and `a.qs` `nb * 32` values; every
+        // load below stays inside them (unaligned loads).
+        unsafe {
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut b = 0usize;
+            while b < nb {
+                let blk = rp.add(b * Q8_BLOCK_BYTES);
+                let bits = (blk as *const u16).read_unaligned() as i32;
+                let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)));
+                let d = _mm256_set1_ps(dw * *a.qd.get_unchecked(b));
+                let bw = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+                let bx = _mm256_loadu_si256(xp.add(b * Q8_BLOCK) as *const __m256i);
+                // |w| * sign(x, w): unsigned x signed pairs for maddubs (no overflow: |q| <= 127).
+                let aw = _mm256_sign_epi8(bw, bw);
+                let sx = _mm256_sign_epi8(bx, bw);
+                let p16 = _mm256_maddubs_epi16(aw, sx);
+                let p32 = _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, p16));
+                if b & 1 == 0 {
+                    acc0 = _mm256_fmadd_ps(d, p32, acc0);
+                } else {
+                    acc1 = _mm256_fmadd_ps(d, p32, acc1);
+                }
+                b += 1;
+            }
+            let s = _mm256_add_ps(acc0, acc1);
+            let q = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+            let q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+            *yv = _mm_cvtss_f32(_mm_add_ss(q, _mm_movehdup_ps(q)));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn q8_rows_sdot(w: &[u8], a: &Act, y: &mut [f32]) {
+    use std::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        let mut acc = acc;
+        // SAFETY: register-only SDOT; the caller enabled `dotprod`.
+        unsafe {
+            std::arch::asm!(
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        acc
+    }
+    let nb = a.x.len() / Q8_BLOCK;
+    let rb = nb * Q8_BLOCK_BYTES;
+    for (yv, row) in y.iter_mut().zip(w.chunks_exact(rb)) {
+        let rp = row.as_ptr();
+        let xp = a.qs.as_ptr();
+        // SAFETY: loads stay inside `row` (nb * 34 bytes) and `a.qs` (nb * 32 values).
+        unsafe {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut b = 0usize;
+            while b < nb {
+                let blk = rp.add(b * Q8_BLOCK_BYTES);
+                let d = q8_scale(std::slice::from_raw_parts(blk, 2)) * *a.qd.get_unchecked(b);
+                let w0 = vld1q_s8(blk.add(2) as *const i8);
+                let w1 = vld1q_s8(blk.add(18) as *const i8);
+                let x0 = vld1q_s8(xp.add(b * Q8_BLOCK));
+                let x1 = vld1q_s8(xp.add(b * Q8_BLOCK + 16));
+                let p = sdot(sdot(vdupq_n_s32(0), w0, x0), w1, x1);
+                if b & 1 == 0 {
+                    acc0 = vmlaq_n_f32(acc0, vcvtq_f32_s32(p), d);
+                } else {
+                    acc1 = vmlaq_n_f32(acc1, vcvtq_f32_s32(p), d);
+                }
+                b += 1;
+            }
+            *yv = vaddvq_f32(vaddq_f32(acc0, acc1));
+        }
+    }
+}
+
+fn q8_rows(w: &[u8], a: &Act, y: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if q8_avx2() {
+        // SAFETY: avx2 + fma + f16c detected at runtime.
+        return unsafe { q8_rows_avx2(w, a, y) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: dotprod detected at runtime.
+        return unsafe { q8_rows_sdot(w, a, y) };
+    }
+    q8_rows_generic(w, a, y)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q8_avx2() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+    })
+}
+
+/// Single-threaded `y = W x` over the first `y.len()` rows of `w`.
+fn rows_w(w: W, a: &Act, y: &mut [f32]) {
+    match w {
+        W::F32(w) => gemv_serial(w, a.x, y),
+        W::Q8(b) => q8_rows(b, a, y),
+    }
+}
+
+/// Bytes streamed per multiply-add (Q8_0 reads ~1/4 of FP32): scales the parallel cut-off.
+fn work(w: &W, rows: usize, cols: usize) -> usize {
+    if w.is_q8() {
+        rows * cols / 4
+    } else {
+        rows * cols
+    }
+}
+
+fn check(w: &W, rows: usize, cols: usize, what: &str) {
+    assert!(cols > 0 && w.rows(cols) >= rows, "{what} shape mismatch");
+    if w.is_q8() {
+        assert!(
+            cols.is_multiple_of(Q8_BLOCK),
+            "{what}: Q8_0 cols không chia hết cho 32"
+        );
+    }
+}
+
 /// `y = W x` for row-major `w` of shape `[y.len(), x.len()]`, split over the kernel threads
 /// when the matrix is large enough to be memory-bound.
 pub fn gemv(w: &[f32], x: &[f32], y: &mut [f32]) {
+    gemv_w(W::F32(w), x, y)
+}
+
+/// [`gemv`] for an FP32 or Q8_0 weight.
+pub fn gemv_w(w: W, x: &[f32], y: &mut [f32]) {
     let cols = x.len();
     let rows = y.len();
-    assert!(cols > 0 && w.len() >= rows * cols, "gemv shape mismatch");
+    check(&w, rows, cols, "gemv");
+    let a = Act::new(x, w.is_q8());
     let yp = SendPtr(y.as_mut_ptr());
-    par_rows(rows, rows * cols, &|r| {
+    par_rows(rows, work(&w, rows, cols), &|r| {
         // SAFETY: disjoint row ranges inside `y`.
         let yc = unsafe { yp.slice(r.clone()) };
-        gemv_serial(&w[r.start * cols..r.end * cols], x, yc);
+        rows_w(w.slice_rows(r, cols), &a, yc);
     });
 }
 
 /// Three GEMVs sharing the same input (`q`/`k`/`v` projections) in one parallel region.
 pub fn gemv3(ws: [&[f32]; 3], x: &[f32], ys: [&mut [f32]; 3]) {
+    gemv3_w([W::F32(ws[0]), W::F32(ws[1]), W::F32(ws[2])], x, ys)
+}
+
+/// [`gemv3`] for FP32 or Q8_0 weights.
+pub fn gemv3_w(ws: [W; 3], x: &[f32], ys: [&mut [f32]; 3]) {
     let cols = x.len();
     let lens = [ys[0].len(), ys[1].len(), ys[2].len()];
     for (w, n) in ws.iter().zip(lens) {
-        assert!(cols > 0 && w.len() >= n * cols, "gemv3 shape mismatch");
+        check(w, n, cols, "gemv3");
     }
+    let a = Act::new(x, ws.iter().any(|w| w.is_q8()));
     let [y0, y1, y2] = ys;
     let ptrs = [
         SendPtr(y0.as_mut_ptr()),
@@ -712,7 +1009,8 @@ pub fn gemv3(ws: [&[f32]; 3], x: &[f32], ys: [&mut [f32]; 3]) {
         SendPtr(y2.as_mut_ptr()),
     ];
     let total: usize = lens.iter().sum();
-    par_rows(total, total * cols, &|r| {
+    let total_work: usize = ws.iter().zip(lens).map(|(w, n)| work(w, n, cols)).sum();
+    par_rows(total, total_work, &|r| {
         let mut base = 0usize;
         for m in 0..3 {
             let lo = r.start.max(base) - base;
@@ -720,7 +1018,7 @@ pub fn gemv3(ws: [&[f32]; 3], x: &[f32], ys: [&mut [f32]; 3]) {
             if lo < hi {
                 // SAFETY: disjoint row ranges inside output `m`.
                 let yc = unsafe { ptrs[m].slice(lo..hi) };
-                gemv_serial(&ws[m][lo * cols..hi * cols], x, yc);
+                rows_w(ws[m].slice_rows(lo..hi, cols), &a, yc);
             }
             base += lens[m];
         }
@@ -734,19 +1032,23 @@ fn silu(v: f32) -> f32 {
 
 /// Fused SwiGLU gate: `y[i] = silu(Wg[i]·x) * (Wu[i]·x)`; `scratch` must be `y.len()` long.
 pub fn gemv_silu_gate(wg: &[f32], wu: &[f32], x: &[f32], y: &mut [f32], scratch: &mut [f32]) {
+    gemv_silu_gate_w(W::F32(wg), W::F32(wu), x, y, scratch)
+}
+
+/// [`gemv_silu_gate`] for FP32 or Q8_0 weights.
+pub fn gemv_silu_gate_w(wg: W, wu: W, x: &[f32], y: &mut [f32], scratch: &mut [f32]) {
     let cols = x.len();
     let rows = y.len();
     assert!(scratch.len() >= rows, "gemv_silu_gate scratch too small");
-    assert!(
-        cols > 0 && wg.len() >= rows * cols && wu.len() >= rows * cols,
-        "gemv_silu_gate shape mismatch"
-    );
+    check(&wg, rows, cols, "gemv_silu_gate");
+    check(&wu, rows, cols, "gemv_silu_gate");
+    let a = Act::new(x, wg.is_q8() || wu.is_q8());
     let (yp, sp) = (SendPtr(y.as_mut_ptr()), SendPtr(scratch.as_mut_ptr()));
-    par_rows(rows, 2 * rows * cols, &|r| {
+    par_rows(rows, work(&wg, rows, cols) + work(&wu, rows, cols), &|r| {
         // SAFETY: disjoint row ranges inside `y` / `scratch`.
         let (yc, sc) = unsafe { (yp.slice(r.clone()), sp.slice(r.clone())) };
-        gemv_serial(&wg[r.start * cols..r.end * cols], x, sc);
-        gemv_serial(&wu[r.start * cols..r.end * cols], x, yc);
+        rows_w(wg.slice_rows(r.clone(), cols), &a, sc);
+        rows_w(wu.slice_rows(r, cols), &a, yc);
         for (yv, g) in yc.iter_mut().zip(sc.iter()) {
             *yv *= silu(*g);
         }
@@ -847,6 +1149,54 @@ mod tests {
         for i in 0..rows {
             let gate = want[i] / (1.0 + (-want[i]).exp());
             assert!((g[i] as f64 - gate * want2[i]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn q8_gemv_matches_candle_qmatmul() {
+        use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+        use candle_core::{Device, Module, Tensor};
+        let mut seed = 11u64;
+        let (rows, cols) = (1029usize, 384usize);
+        let w: Vec<f32> = (0..rows * cols).map(|_| lcg(&mut seed)).collect();
+        let x: Vec<f32> = (0..cols).map(|_| lcg(&mut seed) * 3.0).collect();
+        let wt = Tensor::from_vec(w, (rows, cols), &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&wt, GgmlDType::Q8_0).unwrap();
+        let xt = Tensor::from_vec(x.clone(), (1, cols), &Device::Cpu).unwrap();
+        let data = qt.data().unwrap().into_owned();
+        let want: Vec<f32> = QMatMul::from_qtensor(qt)
+            .unwrap()
+            .forward(&xt)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+
+        let mut y = vec![0.0f32; rows];
+        gemv_w(W::Q8(&data), &x, &mut y);
+        let mut generic = vec![0.0f32; rows];
+        q8_rows_generic(&data, &Act::new(&x, true), &mut generic);
+        for i in 0..rows {
+            let tol = 1e-4 * (1.0 + want[i].abs());
+            assert!(
+                (y[i] - want[i]).abs() < tol,
+                "row {i}: {} vs {}",
+                y[i],
+                want[i]
+            );
+            assert!((generic[i] - want[i]).abs() < tol, "row {i} generic");
+        }
+
+        // Mixed FP32 / Q8_0 operands in one fused call.
+        let wf: Vec<f32> = (0..rows * cols).map(|_| lcg(&mut seed)).collect();
+        let mut wantf = vec![0.0f32; rows];
+        gemv(&wf, &x, &mut wantf);
+        let (mut g, mut s) = (vec![0.0f32; rows], vec![0.0f32; rows]);
+        gemv_silu_gate_w(W::Q8(&data), W::F32(&wf), &x, &mut g, &mut s);
+        for i in 0..rows {
+            let e = want[i] / (1.0 + (-want[i]).exp()) * wantf[i];
+            assert!((g[i] - e).abs() < 1e-3 * (1.0 + e.abs()), "silu row {i}");
         }
     }
 

@@ -3,6 +3,8 @@ name: Benchmark (A/B vs v0.2.1)
 # Runs the old release (v0.2.1) and the current commit side by side on several
 # runner types, plus Python vieneu 3.8.7 (fp32) as a reference, and checks that
 # the optimized FP32 kernels still match the Candle graph on the real checkpoint.
+# The `publish` job turns the results + WAVs into docs/bench/ (MP3 samples next to
+# the comparison tables) and commits it to the benchmarked branch.
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +12,11 @@ on:
         description: "Baseline ref"
         required: false
         default: "v0.2.1"
+      publish:
+        description: "Commit docs/bench/ (tables + audio) to the branch"
+        type: boolean
+        required: false
+        default: true
   push:
     branches:
       - "claude/**"
@@ -137,4 +144,47 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.os }}
-          path: bench-out
+          path: |
+            bench-out/*.md
+            bench-out/*.json
+            bench-out/*.wav
+
+  publish:
+    name: Publish tables + audio to docs/bench
+    needs: bench
+    if: ${{ always() && (github.event_name == 'push' || inputs.publish) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Download results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          path: artifacts
+
+      - name: Build docs/bench
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python .github/bench/report.py artifacts docs/bench \
+            --commit "${{ github.sha }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          cat docs/bench/README.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit
+        run: |
+          git config user.name "vuisme"
+          git config user.email "96235876+vuisme@users.noreply.github.com"
+          git add docs/bench
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "bench: update docs/bench for ${GITHUB_SHA::7}"
+          for i in 1 2 3 4; do
+            git push origin "HEAD:${{ github.ref_name }}" && exit 0
+            git pull --rebase origin "${{ github.ref_name }}"
+          done
+          exit 1

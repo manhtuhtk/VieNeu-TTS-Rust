@@ -474,9 +474,7 @@ pub fn configure_candle_threads(threads: usize) {
     let n = if threads > 0 {
         threads
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        crate::fast_f32::usable_cpus()
     };
     // The host FP32 decode kernels follow an explicit `--threads` / `CANDLE_NUM_THREADS`;
     // otherwise they size themselves (available CPUs capped at physical cores).
@@ -511,9 +509,7 @@ pub fn configure_candle_threads(threads: usize) {
 /// measured on a 4-vCPU Xeon VM, 2 threads were ~20% slower than 4. Using too many
 /// threads, on the other hand, only adds sync cost for the per-token decode GEMVs.
 pub fn cpu_threads() -> usize {
-    let avail = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let avail = crate::fast_f32::usable_cpus();
     avail.min(num_cpus::get_physical().max(1)).clamp(1, 8)
 }
 

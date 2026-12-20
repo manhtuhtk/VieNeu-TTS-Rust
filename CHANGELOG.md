@@ -10,7 +10,14 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 - **Đường Candle `FP32` trên CPU nhanh hơn ~3,6× (#3), vẫn giữ nguyên độ chính xác `FP32` (không lượng tử):** kernel `FP32` SIMD riêng (AVX-512 / AVX2+FMA, tự chọn lúc chạy) cho bước decode của backbone và acoustic decoder, KV cache chỉ ghi nối, LM head vector hoá, codec MOSS chỉ tính attention trên cửa sổ hợp lệ và xả số denormal. Đo trên Xeon 4 luồng, ~7,5 s audio: synth `9,5–10,7 s → 2,6–3,0 s` (Python `vieneu 3.8.7` `fp32` cùng máy: `4,85–5,77 s`), output lệch tối đa 1 LSB.
 - **RAM `FP32` giảm ~½ và nạp model nhanh ~3×:** bỏ bản copy chuyển vị của mọi trọng số Linear (`1,28 GB → 0,71 GB`, load `1,5 s → 0,5 s`). Bản `q8` cũng được hưởng phần LM head + codec (synth `4,7 s → 3,2 s`).
 - **Đường `--backend onnx` (#2):** giải mã MOSS theo cửa sổ 25 frame bằng `decode_step` (giống Python `vieneu 3.8.7`, #241) thay vì `decode_full` một lượt — output không đổi (±1 LSB), RAM giảm (`1,49 → 1,32 GB` câu 7 s; `1,58 → 1,34 GB` câu 22 s). Số luồng ORT mặc định = số core vật lý trong số CPU được cấp (tối đa 8) thay vì `min(CPU, 6)`. Đo trên Xeon 4 luồng: synth `5,5 s → 3,4 s`.
-- Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật trên CPU, tắt với bản build `accelerate`), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
+- **`q8` GGUF chạy trên kernel riêng (Q8_0 × Q8_0 tích nguyên AVX2 / ARM `sdot`, cùng cách tính với Candle/GGML):** bước decode của `q8` không còn đi qua thread pool của Candle (pool này spin không giới hạn khi chờ, sập hiệu năng khi bị ghim ít core — nặng nhất trên Windows). Xeon 4 luồng: synth `3,4 s → 2,3 s`, nay nhanh hơn `base` FP32 như kỳ vọng.
+- **macOS:** bật kernel decode riêng cho cả bản build `accelerate` (trước đây chỉ dùng Accelerate cho mọi phép tính nên chạy `--cpu` chậm gần gấp đôi Python).
+- **Windows:** số luồng tôn trọng CPU affinity của tiến trình (`start /affinity`, Task Manager).
+- Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
+
+### Tài liệu & kiểm thử
+- README viết lại gọn hơn; số đo v0.2.0 và hướng dẫn nâng cấp chi tiết chuyển sang `docs/BENCHMARK-v0.2.0.md`, `docs/UPGRADE.md`.
+- Workflow **Benchmark** đo Rust cũ/mới và Python trên Windows / Linux x64 / Linux ARM64 / macOS, xuất bảng kèm audio mẫu vào `docs/bench/`.
 
 ---
 

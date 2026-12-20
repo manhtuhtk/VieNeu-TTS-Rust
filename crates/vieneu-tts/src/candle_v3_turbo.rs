@@ -203,16 +203,63 @@ impl<'a> F32View<'a> {
     }
 }
 
-fn linear_view(lin: &CandleLinear) -> Result<F32View<'_>, String> {
+/// Host view of a bias-free linear weight: FP32 tensor storage or raw GGUF Q8_0 blocks.
+enum LinView<'a> {
+    F32(F32View<'a>),
+    Q8(std::borrow::Cow<'a, [u8]>),
+}
+
+impl LinView<'_> {
+    #[inline]
+    fn get(&self) -> ff::W<'_> {
+        match self {
+            LinView::F32(v) => ff::W::F32(v.get()),
+            LinView::Q8(b) => ff::W::Q8(b),
+        }
+    }
+}
+
+/// The Q8_0 CPU tensor behind a bias-free quantized linear whose rows are whole blocks.
+fn linear_q8(lin: &CandleLinear) -> Option<&candle_core::quantized::QTensor> {
+    use candle_core::quantized::{GgmlDType, QMatMul};
+    match lin {
+        CandleLinear::Quantized {
+            qmatmul: QMatMul::QTensor(qt),
+            bias: None,
+        } if qt.dtype() == GgmlDType::Q8_0
+            && qt.device().is_cpu()
+            && qt.rank() == 2
+            && qt.shape().dims()[1].is_multiple_of(ff::Q8_BLOCK) =>
+        {
+            Some(qt)
+        }
+        _ => None,
+    }
+}
+
+fn linear_view(lin: &CandleLinear) -> Result<LinView<'_>, String> {
+    if let Some(qt) = linear_q8(lin) {
+        let data = qt
+            .data()
+            .map_err(|e| format!("host Q8_0 kernel: không đọc được trọng số: {e}"))?;
+        let dims = qt.shape().dims();
+        let need = dims[0] * dims[1] / ff::Q8_BLOCK * ff::Q8_BLOCK_BYTES;
+        if data.len() < need {
+            return Err("host Q8_0 kernel: kích thước trọng số không khớp".to_string());
+        }
+        return Ok(LinView::Q8(data));
+    }
     let w = lin
         .dense_weight_no_bias()
-        .ok_or_else(|| "host FP32 kernel: linear không phải dense/no-bias".to_string())?;
-    F32View::new(w)
+        .ok_or_else(|| "host kernel: linear không phải dense/Q8_0 không bias".to_string())?;
+    F32View::new(w).map(LinView::F32)
 }
 
 fn linear_host_ok(lin: &CandleLinear) -> bool {
-    lin.dense_weight_no_bias()
-        .is_some_and(|w| w.dtype() == DType::F32 && w.device().is_cpu() && w.is_contiguous())
+    linear_q8(lin).is_some()
+        || lin
+            .dense_weight_no_bias()
+            .is_some_and(|w| w.dtype() == DType::F32 && w.device().is_cpu() && w.is_contiguous())
 }
 
 /// Append-only host KV cache of one layer: per KV head a row-major `[len, head_dim]` buffer.
@@ -615,7 +662,11 @@ impl Qwen3Layer {
         let qkv = resize(&mut s.qkv, nq + 2 * nkv);
         let (q, rest) = qkv.split_at_mut(nq);
         let (k, v) = rest.split_at_mut(nkv);
-        ff::gemv3([wq.get(), wk.get(), wv.get()], h, [&mut *q, &mut *k, &mut *v]);
+        ff::gemv3_w(
+            [wq.get(), wk.get(), wv.get()],
+            h,
+            [&mut *q, &mut *k, &mut *v],
+        );
         rms_norm_heads(q, qn.get(), eps, hd);
         rms_norm_heads(k, kn.get(), eps, hd);
         rope_heads(q, inv_freq, pos, hd);
@@ -625,18 +676,18 @@ impl Qwen3Layer {
         let attn = resize(&mut s.attn, nq);
         host_attend(q, kv, self.num_heads / self.num_kv_heads, hd, &mut s.scores, attn);
         let out = resize(&mut s.out, hidden);
-        ff::gemv(wo.get(), attn, out);
+        ff::gemv_w(wo.get(), attn, out);
         for (xv, o) in x.iter_mut().zip(out.iter()) {
             *xv += o;
         }
 
         // SwiGLU MLP
         ff::rms_norm(x, ln2.get(), eps, h);
-        let inter = wd.get().len() / hidden;
+        let inter = wg.get().rows(hidden);
         let act = resize(&mut s.act, inter);
         let gate = resize(&mut s.gate, inter);
-        ff::gemv_silu_gate(wg.get(), wu.get(), h, act, gate);
-        ff::gemv(wd.get(), act, out);
+        ff::gemv_silu_gate_w(wg.get(), wu.get(), h, act, gate);
+        ff::gemv_w(wd.get(), act, out);
         for (xv, o) in x.iter_mut().zip(out.iter()) {
             *xv += o;
         }
@@ -808,7 +859,7 @@ impl AcousticLayer {
         ff::rms_norm(x, n1.get(), eps, h);
         // `qkv` rows are laid out as [q | k | v], each `[heads * head_dim]`.
         let qkv = resize(&mut s.qkv, 3 * n);
-        ff::gemv(wqkv.get(), h, qkv);
+        ff::gemv_w(wqkv.get(), h, qkv);
         let (q, rest) = qkv.split_at_mut(n);
         let (k, v) = rest.split_at_mut(n);
         rms_norm_heads(q, qn.get(), eps, hd);
@@ -818,17 +869,17 @@ impl AcousticLayer {
         let attn = resize(&mut s.attn, n);
         host_attend(q, kv, 1, hd, &mut s.scores, attn);
         let out = resize(&mut s.out, hidden);
-        ff::gemv(wo.get(), attn, out);
+        ff::gemv_w(wo.get(), attn, out);
         for (xv, o) in x.iter_mut().zip(out.iter()) {
             *xv += o;
         }
 
         ff::rms_norm(x, n2.get(), eps, h);
-        let inter = wd.get().len() / hidden;
+        let inter = wg.get().rows(hidden);
         let act = resize(&mut s.act, inter);
         let gate = resize(&mut s.gate, inter);
-        ff::gemv_silu_gate(wg.get(), wu.get(), h, act, gate);
-        ff::gemv(wd.get(), act, out);
+        ff::gemv_silu_gate_w(wg.get(), wu.get(), h, act, gate);
+        ff::gemv_w(wd.get(), act, out);
         for (xv, o) in x.iter_mut().zip(out.iter()) {
             *xv += o;
         }
@@ -1095,14 +1146,15 @@ impl CandleV3Turbo {
         })
     }
 
-    /// Whether decode steps run on the host FP32 kernels (CPU / FP32 / dense weights).
+    /// Whether decode steps run on the host kernels (CPU / FP32 activations / dense FP32 or
+    /// GGUF Q8_0 weights).
     pub fn host_kernels_active(&self) -> bool {
         self.host_fast
     }
 
     /// Switches the host FP32 decode kernels on or off for this model (A/B comparisons and
     /// parity tests). Returns the resulting state: `true` is only possible on CPU / FP32
-    /// with dense weights. Do not toggle while a KV cache is in use.
+    /// with dense FP32 or Q8_0 weights. Do not toggle while a KV cache is in use.
     pub fn set_host_kernels(&mut self, on: bool) -> bool {
         let eligible = self.device.is_cpu()
             && self.dtype == DType::F32
