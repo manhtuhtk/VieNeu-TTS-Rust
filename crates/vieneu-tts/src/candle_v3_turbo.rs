@@ -10,13 +10,14 @@
 //! - HuggingFace `.safetensors` checkpoints (`update/model.safetensors` or root `model.safetensors`),
 //! - Packed `audiocpp` `.gguf` checkpoints (`vieneu-v3-turbo-q8_0.gguf`, `vieneu-v3-turbo-bf16.gguf`).
 
-use candle_core::{D, DType, Device, Tensor};
+use candle_core::{D, DType, Device, Storage, StorageRef, Tensor};
 use candle_nn::ops::{silu, softmax_last_dim};
 use safetensors::SafeTensors;
 use serde_json::Value;
 use std::path::Path;
 
 use crate::audiocpp_gguf::{AudiocppGguf, CandleLinear, WeightStore};
+use crate::fast_f32 as ff;
 
 // ============================================================================
 // 1. Device & Accelerator Selection Helpers
@@ -153,6 +154,174 @@ impl RmsNorm {
 }
 
 // ============================================================================
+// 2b. Host FP32 decode-step helpers (CPU / FP32 / dense weights only)
+// ============================================================================
+//
+// Autoregressive decoding feeds one token at a time, so every linear is an `m = 1` GEMV over
+// weights that do not fit in cache. The helpers below run those steps directly on host
+// slices (`crate::fast_f32`: SIMD FMA dot products split over the rayon pool, fused SwiGLU,
+// append-only KV cache) instead of building ~60 small Candle ops per layer. Math stays FP32;
+// only the summation order differs from `gemm`. Prefill (`seq > 1`) keeps using Candle.
+
+/// Zero-copy FP32 view of a contiguous CPU tensor (holds the storage read lock).
+struct F32View<'a> {
+    guard: StorageRef<'a>,
+    start: usize,
+    len: usize,
+}
+
+impl<'a> F32View<'a> {
+    fn new(t: &'a Tensor) -> Result<Self, String> {
+        let (guard, layout) = t.storage_and_layout();
+        if !layout.is_contiguous() {
+            return Err("host FP32 kernel: tensor không contiguous".to_string());
+        }
+        let view = Self {
+            start: layout.start_offset(),
+            len: layout.shape().elem_count(),
+            guard,
+        };
+        view.try_get()?;
+        Ok(view)
+    }
+
+    fn try_get(&self) -> Result<&[f32], String> {
+        match &*self.guard {
+            Storage::Cpu(cpu) => cpu
+                .as_slice::<f32>()
+                .ok()
+                .and_then(|s| s.get(self.start..self.start + self.len))
+                .ok_or_else(|| "host FP32 kernel: tensor không phải FP32".to_string()),
+            _ => Err("host FP32 kernel: tensor không nằm trên CPU".to_string()),
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> &[f32] {
+        // Validated in `new`; storage cannot change while the read guard is held.
+        self.try_get().unwrap_or(&[])
+    }
+}
+
+fn linear_view(lin: &CandleLinear) -> Result<F32View<'_>, String> {
+    let w = lin
+        .dense_weight_no_bias()
+        .ok_or_else(|| "host FP32 kernel: linear không phải dense/no-bias".to_string())?;
+    F32View::new(w)
+}
+
+fn linear_host_ok(lin: &CandleLinear) -> bool {
+    lin.dense_weight_no_bias()
+        .is_some_and(|w| w.dtype() == DType::F32 && w.device().is_cpu() && w.is_contiguous())
+}
+
+/// Append-only host KV cache of one layer: per KV head a row-major `[len, head_dim]` buffer.
+#[derive(Clone, Default)]
+struct HostKv {
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    len: usize,
+}
+
+impl HostKv {
+    fn new(heads: usize) -> Self {
+        Self {
+            k: vec![Vec::new(); heads],
+            v: vec![Vec::new(); heads],
+            len: 0,
+        }
+    }
+
+    /// Imports a Candle cache entry of shape `[1, heads, seq, head_dim]`.
+    fn from_tensors(k: &Tensor, v: &Tensor) -> candle_core::Result<Self> {
+        let (_, heads, seq, hd) = k.dims4()?;
+        let split = |t: &Tensor| -> candle_core::Result<Vec<Vec<f32>>> {
+            let flat = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            Ok(flat.chunks(seq * hd).map(|c| c.to_vec()).collect())
+        };
+        let out = Self {
+            k: split(k)?,
+            v: split(v)?,
+            len: seq,
+        };
+        debug_assert_eq!(out.k.len(), heads);
+        Ok(out)
+    }
+
+    /// Appends one position: `k` / `v` are `[heads * head_dim]`.
+    fn push(&mut self, k: &[f32], v: &[f32], hd: usize) {
+        for (dst, src) in self.k.iter_mut().zip(k.chunks_exact(hd)) {
+            dst.extend_from_slice(src);
+        }
+        for (dst, src) in self.v.iter_mut().zip(v.chunks_exact(hd)) {
+            dst.extend_from_slice(src);
+        }
+        self.len += 1;
+    }
+}
+
+/// Reusable buffers for the host decode steps.
+#[derive(Default)]
+struct HostScratch {
+    h: Vec<f32>,
+    qkv: Vec<f32>,
+    attn: Vec<f32>,
+    act: Vec<f32>,
+    gate: Vec<f32>,
+    out: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+fn resize(buf: &mut Vec<f32>, n: usize) -> &mut [f32] {
+    if buf.len() != n {
+        buf.resize(n, 0.0);
+    }
+    &mut buf[..]
+}
+
+/// In-place per-head RMSNorm over `head_dim` chunks.
+fn rms_norm_heads(x: &mut [f32], weight: &[f32], eps: f32, hd: usize) {
+    for head in x.chunks_exact_mut(hd) {
+        let inv = 1.0 / (ff::dot(head, head) / hd as f32 + eps).sqrt();
+        for (v, w) in head.iter_mut().zip(weight) {
+            *v = *v * inv * w;
+        }
+    }
+}
+
+/// In-place half-split RoPE of every `head_dim` chunk at absolute position `pos`.
+fn rope_heads(x: &mut [f32], inv_freq: &[f64], pos: usize, hd: usize) {
+    let half = hd / 2;
+    for head in x.chunks_exact_mut(hd) {
+        let (x1, x2) = head.split_at_mut(half);
+        for d in 0..half {
+            let ang = pos as f64 * inv_freq[d];
+            let (cos, sin) = (ang.cos() as f32, ang.sin() as f32);
+            let (a, b) = (x1[d], x2[d]);
+            x1[d] = a * cos - b * sin;
+            x2[d] = b * cos + a * sin;
+        }
+    }
+}
+
+/// Single-query attention over the host cache: `q` is `[q_heads * hd]`, query head `j`
+/// attends KV head `j / n_rep` (same mapping as `repeat_kv`). Writes `[q_heads * hd]`.
+fn host_attend(q: &[f32], kv: &HostKv, n_rep: usize, hd: usize, scores: &mut Vec<f32>, out: &mut [f32]) {
+    let scale = (1.0 / (hd as f64).sqrt()) as f32;
+    let len = kv.len;
+    let scores = resize(scores, len);
+    for (j, (qh, oh)) in q.chunks_exact(hd).zip(out.chunks_exact_mut(hd)).enumerate() {
+        let kh = j / n_rep;
+        ff::gemv_serial(&kv.k[kh], qh, scores);
+        for s in scores.iter_mut() {
+            *s *= scale;
+        }
+        ff::softmax_inplace(scores);
+        ff::weighted_rows_sum(scores, &kv.v[kh], hd, oh);
+    }
+}
+
+// ============================================================================
 // 3. Qwen3 Semantic Backbone (with Per-Head QK-RMSNorm & Half-Split RoPE)
 // ============================================================================
 
@@ -175,16 +344,24 @@ struct Qwen3Layer {
 
 pub struct SemanticKvCache {
     layers: Vec<Option<(Tensor, Tensor)>>,
+    /// Host copy used by the FP32 decode kernels; when non-empty it supersedes `layers`.
+    host: Vec<HostKv>,
+    scratch: HostScratch,
 }
 
 impl SemanticKvCache {
     pub fn new(num_layers: usize) -> Self {
         Self {
             layers: vec![None; num_layers],
+            host: Vec::new(),
+            scratch: HostScratch::default(),
         }
     }
 
     pub fn seq_len(&self) -> usize {
+        if let Some(kv) = self.host.first() {
+            return kv.len;
+        }
         self.layers
             .first()
             .and_then(|opt| opt.as_ref())
@@ -387,6 +564,86 @@ impl Qwen3Layer {
     }
 }
 
+impl Qwen3Layer {
+    fn host_ok(&self) -> bool {
+        [
+            &self.q_proj,
+            &self.k_proj,
+            &self.v_proj,
+            &self.o_proj,
+            &self.gate_proj,
+            &self.up_proj,
+            &self.down_proj,
+        ]
+        .into_iter()
+        .all(linear_host_ok)
+    }
+
+    /// One decode step (`seq == 1`) on host FP32 buffers; updates the residual `x` in place.
+    fn host_step(
+        &self,
+        x: &mut [f32],
+        pos: usize,
+        inv_freq: &[f64],
+        kv: &mut HostKv,
+        s: &mut HostScratch,
+    ) -> Result<(), String> {
+        let hidden = x.len();
+        let hd = self.head_dim;
+        let (nq, nkv) = (self.num_heads * hd, self.num_kv_heads * hd);
+        let eps = self.input_layernorm.eps as f32;
+
+        let ln1 = F32View::new(&self.input_layernorm.weight)?;
+        let ln2 = F32View::new(&self.post_attention_layernorm.weight)?;
+        let qn = F32View::new(&self.q_norm.weight)?;
+        let kn = F32View::new(&self.k_norm.weight)?;
+        let (wq, wk, wv) = (
+            linear_view(&self.q_proj)?,
+            linear_view(&self.k_proj)?,
+            linear_view(&self.v_proj)?,
+        );
+        let wo = linear_view(&self.o_proj)?;
+        let (wg, wu, wd) = (
+            linear_view(&self.gate_proj)?,
+            linear_view(&self.up_proj)?,
+            linear_view(&self.down_proj)?,
+        );
+
+        // Attention
+        let h = resize(&mut s.h, hidden);
+        ff::rms_norm(x, ln1.get(), eps, h);
+        let qkv = resize(&mut s.qkv, nq + 2 * nkv);
+        let (q, rest) = qkv.split_at_mut(nq);
+        let (k, v) = rest.split_at_mut(nkv);
+        ff::gemv3([wq.get(), wk.get(), wv.get()], h, [&mut *q, &mut *k, &mut *v]);
+        rms_norm_heads(q, qn.get(), eps, hd);
+        rms_norm_heads(k, kn.get(), eps, hd);
+        rope_heads(q, inv_freq, pos, hd);
+        rope_heads(k, inv_freq, pos, hd);
+        kv.push(k, v, hd);
+
+        let attn = resize(&mut s.attn, nq);
+        host_attend(q, kv, self.num_heads / self.num_kv_heads, hd, &mut s.scores, attn);
+        let out = resize(&mut s.out, hidden);
+        ff::gemv(wo.get(), attn, out);
+        for (xv, o) in x.iter_mut().zip(out.iter()) {
+            *xv += o;
+        }
+
+        // SwiGLU MLP
+        ff::rms_norm(x, ln2.get(), eps, h);
+        let inter = wd.get().len() / hidden;
+        let act = resize(&mut s.act, inter);
+        let gate = resize(&mut s.gate, inter);
+        ff::gemv_silu_gate(wg.get(), wu.get(), h, act, gate);
+        ff::gemv(wd.get(), act, out);
+        for (xv, o) in x.iter_mut().zip(out.iter()) {
+            *xv += o;
+        }
+        Ok(())
+    }
+}
+
 // ============================================================================
 // 4. Local Acoustic Decoder (No RoPE, Learned slot_pos_emb, QK-RMSNorm)
 // ============================================================================
@@ -521,14 +778,76 @@ impl AcousticLayer {
     }
 }
 
+impl AcousticLayer {
+    fn host_ok(&self) -> bool {
+        [&self.qkv, &self.o_proj, &self.ff_gate, &self.ff_up, &self.ff_down]
+            .into_iter()
+            .all(linear_host_ok)
+    }
+
+    /// One codebook step (`seq == 1`) on host FP32 buffers; updates `x` in place.
+    fn host_step(&self, x: &mut [f32], kv: &mut HostKv, s: &mut HostScratch) -> Result<(), String> {
+        let hidden = x.len();
+        let hd = self.head_dim;
+        let n = self.num_heads * hd;
+        let eps = self.norm1.eps as f32;
+
+        let n1 = F32View::new(&self.norm1.weight)?;
+        let n2 = F32View::new(&self.norm2.weight)?;
+        let qn = F32View::new(&self.q_norm.weight)?;
+        let kn = F32View::new(&self.k_norm.weight)?;
+        let wqkv = linear_view(&self.qkv)?;
+        let wo = linear_view(&self.o_proj)?;
+        let (wg, wu, wd) = (
+            linear_view(&self.ff_gate)?,
+            linear_view(&self.ff_up)?,
+            linear_view(&self.ff_down)?,
+        );
+
+        let h = resize(&mut s.h, hidden);
+        ff::rms_norm(x, n1.get(), eps, h);
+        // `qkv` rows are laid out as [q | k | v], each `[heads * head_dim]`.
+        let qkv = resize(&mut s.qkv, 3 * n);
+        ff::gemv(wqkv.get(), h, qkv);
+        let (q, rest) = qkv.split_at_mut(n);
+        let (k, v) = rest.split_at_mut(n);
+        rms_norm_heads(q, qn.get(), eps, hd);
+        rms_norm_heads(k, kn.get(), eps, hd);
+        kv.push(k, v, hd);
+
+        let attn = resize(&mut s.attn, n);
+        host_attend(q, kv, 1, hd, &mut s.scores, attn);
+        let out = resize(&mut s.out, hidden);
+        ff::gemv(wo.get(), attn, out);
+        for (xv, o) in x.iter_mut().zip(out.iter()) {
+            *xv += o;
+        }
+
+        ff::rms_norm(x, n2.get(), eps, h);
+        let inter = wd.get().len() / hidden;
+        let act = resize(&mut s.act, inter);
+        let gate = resize(&mut s.gate, inter);
+        ff::gemv_silu_gate(wg.get(), wu.get(), h, act, gate);
+        ff::gemv(wd.get(), act, out);
+        for (xv, o) in x.iter_mut().zip(out.iter()) {
+            *xv += o;
+        }
+        Ok(())
+    }
+}
+
 pub struct AcousticKvCache {
     layers: Vec<Option<(Tensor, Tensor)>>,
+    host: Vec<HostKv>,
+    scratch: HostScratch,
 }
 
 impl AcousticKvCache {
     pub fn new(num_layers: usize) -> Self {
         Self {
             layers: vec![None; num_layers],
+            host: Vec::new(),
+            scratch: HostScratch::default(),
         }
     }
 }
@@ -560,6 +879,9 @@ pub struct CandleV3Turbo {
     slot_pos_emb: Tensor, // [17, hidden] in compute dtype
     acoustic_layers: Vec<AcousticLayer>,
     acoustic_norm: RmsNorm,
+    /// CPU / FP32 / dense weights: decode steps run on the host FP32 kernels.
+    host_fast: bool,
+    slot_pos_emb_f32: Vec<f32>, // [17 * hidden], only filled when `host_fast`
 }
 
 impl CandleV3Turbo {
@@ -718,6 +1040,20 @@ impl CandleV3Turbo {
             .map(|d| 1.0 / cfg.rope_theta.powf((2 * d) as f64 / (cfg.head_dim as f64)))
             .collect();
 
+        let host_fast = ff::enabled()
+            && device.is_cpu()
+            && dtype == DType::F32
+            && semantic_layers.iter().all(|l| l.host_ok())
+            && acoustic_layers.iter().all(|l| l.host_ok());
+        let slot_pos_emb_f32 = if host_fast {
+            slot_pos_emb
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .map_err(|e| format!("Lỗi đọc slot_pos_emb: {e}"))?
+        } else {
+            Vec::new()
+        };
+
         let is_quantized = semantic_layers
             .first()
             .map(|l| l.q_proj.is_quantized())
@@ -754,7 +1090,34 @@ impl CandleV3Turbo {
             slot_pos_emb,
             acoustic_layers,
             acoustic_norm,
+            host_fast,
+            slot_pos_emb_f32,
         })
+    }
+
+    /// Whether decode steps run on the host FP32 kernels (CPU / FP32 / dense weights).
+    pub fn host_kernels_active(&self) -> bool {
+        self.host_fast
+    }
+
+    /// Switches the host FP32 decode kernels on or off for this model (A/B comparisons and
+    /// parity tests). Returns the resulting state: `true` is only possible on CPU / FP32
+    /// with dense weights. Do not toggle while a KV cache is in use.
+    pub fn set_host_kernels(&mut self, on: bool) -> bool {
+        let eligible = self.device.is_cpu()
+            && self.dtype == DType::F32
+            && self.semantic_layers.iter().all(|l| l.host_ok())
+            && self.acoustic_layers.iter().all(|l| l.host_ok());
+        self.host_fast = on && eligible;
+        if self.host_fast && self.slot_pos_emb_f32.is_empty() {
+            self.slot_pos_emb_f32 = self
+                .slot_pos_emb
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .unwrap_or_default();
+            self.host_fast = !self.slot_pos_emb_f32.is_empty();
+        }
+        self.host_fast
     }
 
     pub fn new_semantic_cache(&self) -> SemanticKvCache {
@@ -811,7 +1174,15 @@ impl CandleV3Turbo {
         seq_len: usize,
         cache: &mut SemanticKvCache,
     ) -> Result<Vec<f32>, String> {
+        let _p = crate::prof::scope(if seq_len > 1 {
+            crate::prof::Stage::SemPrefill
+        } else {
+            crate::prof::Stage::SemStep
+        });
         let h = self.cfg.hidden_size;
+        if self.host_fast && (seq_len == 1 || !cache.host.is_empty()) {
+            return self.semantic_host_steps(embeds_f32, seq_len, cache);
+        }
         let past_len = cache.seq_len();
         let mut x = Tensor::from_slice(embeds_f32, (1, seq_len, h), &self.device)
             .and_then(|t| {
@@ -849,6 +1220,83 @@ impl CandleV3Turbo {
         Ok(last)
     }
 
+    /// Host FP32 decode: feeds `seq_len` tokens one at a time through the KV cache (identical
+    /// to a causal batched forward) and returns the last hidden vector.
+    fn semantic_host_steps(
+        &self,
+        embeds_f32: &[f32],
+        seq_len: usize,
+        cache: &mut SemanticKvCache,
+    ) -> Result<Vec<f32>, String> {
+        let h = self.cfg.hidden_size;
+        if embeds_f32.len() < seq_len * h || seq_len == 0 {
+            return Err("Candle semantic input có kích thước không hợp lệ.".to_string());
+        }
+        if cache.host.is_empty() {
+            // Import the Candle prefill cache once (or start empty when there was no prefill).
+            let mut host = Vec::with_capacity(self.semantic_layers.len());
+            for slot in cache.layers.iter_mut() {
+                host.push(match slot.take() {
+                    Some((k, v)) => HostKv::from_tensors(&k, &v)
+                        .map_err(|e| format!("Candle KV cache -> host lỗi: {e}"))?,
+                    None => HostKv::new(self.cfg.num_key_value_heads),
+                });
+            }
+            cache.host = host;
+        }
+        let eps = self.semantic_norm.eps as f32;
+        let norm_w = F32View::new(&self.semantic_norm.weight)?;
+        let mut x = vec![0.0f32; h];
+        for tok in embeds_f32[..seq_len * h].chunks_exact(h) {
+            x.copy_from_slice(tok);
+            let pos = cache.host[0].len;
+            for (layer, kv) in self.semantic_layers.iter().zip(cache.host.iter_mut()) {
+                layer.host_step(&mut x, pos, &self.inv_freq, kv, &mut cache.scratch)?;
+            }
+        }
+        let mut out = vec![0.0f32; h];
+        ff::rms_norm(&x, norm_w.get(), eps, &mut out);
+        Ok(out)
+    }
+
+    fn acoustic_host_steps(
+        &self,
+        embeds_f32: &[f32],
+        position_ids: &[u32],
+        cache: &mut AcousticKvCache,
+    ) -> Result<Vec<f32>, String> {
+        let h = self.cfg.hidden_size;
+        let seq_len = position_ids.len();
+        if embeds_f32.len() < seq_len * h {
+            return Err("Candle acoustic input có kích thước không hợp lệ.".to_string());
+        }
+        if cache.host.is_empty() {
+            cache.host = vec![HostKv::new(self.cfg.local_num_attention_heads); self.acoustic_layers.len()];
+        }
+        let eps = self.acoustic_norm.eps as f32;
+        let norm_w = F32View::new(&self.acoustic_norm.weight)?;
+        let mut out = vec![0.0f32; seq_len * h];
+        let mut x = vec![0.0f32; h];
+        for ((tok, &pos), dst) in embeds_f32
+            .chunks_exact(h)
+            .zip(position_ids)
+            .zip(out.chunks_exact_mut(h))
+        {
+            let pos_emb = self
+                .slot_pos_emb_f32
+                .get(pos as usize * h..(pos as usize + 1) * h)
+                .ok_or_else(|| format!("Candle slot_pos_emb: position {pos} ngoài phạm vi"))?;
+            for ((xv, t), p) in x.iter_mut().zip(tok).zip(pos_emb) {
+                *xv = t + p;
+            }
+            for (layer, kv) in self.acoustic_layers.iter().zip(cache.host.iter_mut()) {
+                layer.host_step(&mut x, kv, &mut cache.scratch)?;
+            }
+            ff::rms_norm(&x, norm_w.get(), eps, dst);
+        }
+        Ok(out)
+    }
+
     /// Runs `acoustic_decoder` step on `[seq * hidden]` F32 embeddings at `position_ids`
     /// (`&[0, 1]` for prefill step 0, `&[ch + 1]` for subsequent codebook steps),
     /// returning `[seq * hidden]` F32 output vectors.
@@ -858,8 +1306,12 @@ impl CandleV3Turbo {
         position_ids: &[u32],
         cache: &mut AcousticKvCache,
     ) -> Result<Vec<f32>, String> {
+        let _p = crate::prof::scope(crate::prof::Stage::Acoustic);
         let seq_len = position_ids.len();
         let h = self.cfg.hidden_size;
+        if self.host_fast {
+            return self.acoustic_host_steps(embeds_f32, position_ids, cache);
+        }
         let x_in = Tensor::from_slice(embeds_f32, (1, seq_len, h), &self.device)
             .and_then(|t| {
                 if self.dtype != DType::F32 {

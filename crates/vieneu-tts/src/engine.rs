@@ -3677,6 +3677,7 @@ impl VieNeuEngine {
         ch: usize,
         rng: &mut StdRng,
     ) -> i64 {
+        let _p = crate::prof::scope(crate::prof::Stage::Sampling);
         let v = logits_in.len();
         let mut logits = logits_in.to_vec();
         if (rep_pen - 1.0).abs() > 1e-6 {
@@ -3757,33 +3758,29 @@ impl VieNeuEngine {
 
     #[inline]
     fn matvec_audio_head(&self, vec: &[f32], ch: usize) -> Vec<f32> {
+        let _p = crate::prof::scope(crate::prof::Stage::Heads);
         let va = self.heads.audio_vocab;
         let h = self.heads.hidden;
         let ch_base = ch * va * h;
-        let mut logits = Vec::with_capacity(va);
-        for tok in 0..va {
-            let row = &self.heads.audio_emb[ch_base + tok * h..ch_base + (tok + 1) * h];
-            let mut sum = 0.0f32;
-            for k in 0..h {
-                sum += vec[k] * row[k];
-            }
-            logits.push(sum);
-        }
+        let mut logits = vec![0.0f32; va];
+        crate::fast_f32::gemv(
+            &self.heads.audio_emb[ch_base..ch_base + va * h],
+            &vec[..h],
+            &mut logits,
+        );
         logits
     }
 
     #[inline]
     fn argmax_text_head(&self, vec: &[f32]) -> i64 {
+        let _p = crate::prof::scope(crate::prof::Stage::Heads);
         let vt = self.heads.text_vocab;
         let h = self.heads.hidden;
         let mut best_id = 0usize;
         let mut best_val = f32::NEG_INFINITY;
         for tok in 0..vt {
             let row = &self.heads.text_emb[tok * h..(tok + 1) * h];
-            let mut sum = 0.0f32;
-            for k in 0..h {
-                sum += vec[k] * row[k];
-            }
+            let sum = crate::fast_f32::dot(&vec[..h], row);
             if sum > best_val {
                 best_val = sum;
                 best_id = tok;
@@ -4014,7 +4011,10 @@ impl VieNeuEngine {
             return Ok(Vec::new());
         }
         match &mut self.core {
-            EngineCore::CandleTurbo { codec, .. } => codec.decode_full(frames),
+            EngineCore::CandleTurbo { codec, .. } => {
+                let _p = crate::prof::scope(crate::prof::Stage::Codec);
+                codec.decode_full(frames)
+            }
             EngineCore::OnnxTurbo { sess_codec_dec, .. } => {
                 let n_vq = self.cfg.n_vq;
                 let mut flat = Vec::with_capacity(t * n_vq);
@@ -4919,7 +4919,9 @@ impl VieNeuEngine {
                     if buffer.len() >= target || eos {
                         let wav_chunk = match &self.core {
                             EngineCore::CandleTurbo { codec, .. } => {
-                                codec.decode_step(&mut moss_sess, &buffer)?
+                                let _p = crate::prof::scope(crate::prof::Stage::Codec);
+                                let _p = crate::prof::scope(crate::prof::Stage::Codec);
+                            codec.decode_step(&mut moss_sess, &buffer)?
                             }
                             _ => unreachable!(),
                         };
@@ -7891,5 +7893,95 @@ mod tests {
         assert!(r_moss_gguf > 0.999, "MOSS GGUF correlation too low: {r_moss_gguf}");
         assert!(cos_sem > 0.999, "Qwen3 semantic backbone cosine too low: {cos_sem}");
         assert!(cos_sem_gguf > 0.99, "Qwen3 GGUF Q8 semantic cosine too low: {cos_sem_gguf}");
+    }
+
+    /// Host FP32 decode kernels (`fast_f32`) vs the plain Candle graph on the real FP32
+    /// checkpoint: same weights, same math, only the summation order differs.
+    #[test]
+    #[ignore = "requires locally downloaded base Candle checkpoint + MOSS codec"]
+    fn test_host_fp32_kernels_match_candle_graph() {
+        fn max_abs_and_cos(a: &[f32], b: &[f32]) -> (f32, f64) {
+            assert_eq!(a.len(), b.len());
+            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            (max, dot / (na * nb).max(1e-30))
+        }
+
+        let home = workspace_home();
+        let base_dir = default_base_checkpoint_dir(&home);
+        let codec_dir = default_codec_dir(&home);
+        let (mut model, _, _) = CandleV3Turbo::load_from_safetensors_dir(&base_dir, false).unwrap();
+        let h = model.cfg.hidden_size;
+        let (tv, av) = (model.text_vocab, model.audio_vocab);
+        let (text_emb, audio_emb) = (model.text_emb_f32.clone(), model.audio_emb_f32.clone());
+        let text_row = |i: usize| text_emb[(i % tv) * h..(i % tv + 1) * h].to_vec();
+        let audio_row = |ch: usize, i: usize| {
+            let base = (ch * av + i % av) * h;
+            audio_emb[base..base + h].to_vec()
+        };
+
+        // Semantic backbone: 24-token prefill + 8 decode steps.
+        let t_prompt = 24usize;
+        let prompt: Vec<f32> = (0..t_prompt).flat_map(|i| text_row(7 * i + 3)).collect();
+        let steps: Vec<Vec<f32>> = (0..8).map(|i| audio_row(i % 16, 131 * i + 17)).collect();
+        let run_semantic = |m: &CandleV3Turbo, token_by_token: bool| -> Vec<f32> {
+            let mut cache = m.new_semantic_cache();
+            let mut out = Vec::new();
+            if token_by_token {
+                for tok in prompt.chunks_exact(h) {
+                    out = m.semantic_forward_last(tok, 1, &mut cache).unwrap();
+                }
+            } else {
+                out = m.semantic_forward_last(&prompt, t_prompt, &mut cache).unwrap();
+            }
+            for s in &steps {
+                out.extend(m.semantic_forward_last(s, 1, &mut cache).unwrap());
+            }
+            out
+        };
+        // Acoustic decoder: one full frame (2-token prefill + 15 codebook steps).
+        let ac_first: Vec<f32> = text_row(11).into_iter().chain(text_row(5)).collect();
+        let run_acoustic = |m: &CandleV3Turbo| -> Vec<f32> {
+            let mut cache = m.new_acoustic_cache();
+            let mut out = m.acoustic_forward(&ac_first, &[0, 1], &mut cache).unwrap();
+            for ch in 1..m.cfg.n_vq {
+                let emb = audio_row(ch - 1, 53 * ch + 9);
+                out.extend(m.acoustic_forward(&emb, &[(ch + 1) as u32], &mut cache).unwrap());
+            }
+            out
+        };
+
+        assert!(!model.set_host_kernels(false));
+        let sem_ref = run_semantic(&model, false);
+        let ac_ref = run_acoustic(&model);
+        assert!(model.set_host_kernels(true), "host kernels should be eligible on CPU FP32");
+        let sem_host = run_semantic(&model, false); // Candle prefill + host steps
+        let sem_host_only = run_semantic(&model, true); // host from an empty cache
+        let ac_host = run_acoustic(&model);
+
+        let (d1, c1) = max_abs_and_cos(&sem_ref, &sem_host);
+        let (d2, c2) = max_abs_and_cos(&sem_ref, &sem_host_only);
+        let (d3, c3) = max_abs_and_cos(&ac_ref, &ac_host);
+        let scale = sem_ref.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!("semantic  (prefill+host steps): max|d|={d1:.3e} cos={c1:.9} (max|x|={scale:.2})");
+        println!("semantic  (host only)         : max|d|={d2:.3e} cos={c2:.9}");
+        println!("acoustic  (host)              : max|d|={d3:.3e} cos={c3:.9}");
+        assert!(c1 > 0.999_999 && c2 > 0.999_999 && c3 > 0.999_999);
+        assert!(d1 < 2e-3 * scale.max(1.0) && d2 < 2e-3 * scale.max(1.0));
+
+        // MOSS codec decoder: windowed host attention vs Candle masked attention.
+        let moss = MossAudioCodec::load_from_dir(&codec_dir, &candle_core::Device::Cpu).unwrap();
+        let frames: Vec<Vec<i64>> = (0..70usize)
+            .map(|t| (0..16usize).map(|c| ((t * 37 + c * 101 + t * t * 3) % 1024) as i64).collect())
+            .collect();
+        crate::fast_f32::set_enabled(false);
+        let wav_ref = moss.decode_full(&frames).unwrap();
+        crate::fast_f32::set_enabled(true);
+        let wav_host = moss.decode_full(&frames).unwrap();
+        let (d4, c4) = max_abs_and_cos(&wav_ref, &wav_host);
+        println!("MOSS decode (host attention)  : max|d|={d4:.3e} cos={c4:.9}");
+        assert!(c4 > 0.999_99 && d4 < 1e-3);
     }
 }

@@ -14,8 +14,10 @@ pub mod candle_moss;
 pub mod candle_v3_turbo;
 pub mod demucs;
 pub mod engine;
+pub mod fast_f32;
 pub mod nano_ort;
 pub mod ort_runtime;
+pub mod prof;
 
 pub use candle_v3_turbo::candle_compiled_accelerators;
 pub use engine::{

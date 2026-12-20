@@ -4,6 +4,15 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Unreleased]
+
+### Cải thiện hiệu năng (Performance)
+- **Đường Candle `FP32` trên CPU nhanh hơn ~3,6× (#3), vẫn giữ nguyên độ chính xác `FP32` (không lượng tử):** kernel `FP32` SIMD riêng (AVX-512 / AVX2+FMA, tự chọn lúc chạy) cho bước decode của backbone và acoustic decoder, KV cache chỉ ghi nối, LM head vector hoá, codec MOSS chỉ tính attention trên cửa sổ hợp lệ và xả số denormal. Đo trên Xeon 4 luồng, ~7,5 s audio: synth `9,5–10,7 s → 2,6–3,0 s` (Python `vieneu 3.8.7` `fp32` cùng máy: `4,85–5,77 s`), output lệch tối đa 1 LSB.
+- **RAM `FP32` giảm ~½ và nạp model nhanh ~3×:** bỏ bản copy chuyển vị của mọi trọng số Linear (`1,28 GB → 0,71 GB`, load `1,5 s → 0,5 s`). Bản `q8` cũng được hưởng phần LM head + codec (synth `4,7 s → 3,2 s`).
+- Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật trên CPU, tắt với bản build `accelerate`), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
+
+---
+
 ## [0.2.2-beta.1] - 2026-12-20 (bản thử nghiệm)
 
 ### Sửa lỗi (Fixed)

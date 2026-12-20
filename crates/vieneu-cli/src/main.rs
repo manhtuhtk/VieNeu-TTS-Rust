@@ -755,6 +755,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
         &mut rng,
     )?;
     let synth_ms = t_synth.elapsed().as_millis();
+    vieneu_tts::prof::report();
     normalize_peak(&mut wav);
 
     if let Some(parent) = out_path.parent() {

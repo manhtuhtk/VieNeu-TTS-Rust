@@ -512,6 +512,89 @@ impl MossTransformerLayer {
         Ok((cos, sin))
     }
 
+    /// Windowed attention on host FP32 buffers. `q` is `[1, H, t, hd]`, `k_all` / `v_all` are
+    /// `[1, H, s_k, hd]`; key `ki` sits at absolute position `k_start_pos + ki` and query
+    /// `qi` at `pos_start + qi`. Applies exactly the causal / context mask of the Candle
+    /// path and returns `[1, t, H * hd]`.
+    fn host_window_attention(
+        &self,
+        q: &Tensor,
+        k_all: &Tensor,
+        v_all: &Tensor,
+        pos_start: usize,
+        k_start_pos: usize,
+        scale: f32,
+    ) -> candle_core::Result<Tensor> {
+        use crate::fast_f32 as ff;
+        let (_, heads, t, hd) = q.dims4()?;
+        let s_k = k_all.dim(2)?;
+        let d_model = heads * hd;
+        let mut qv = q.flatten_all()?.to_vec1::<f32>()?;
+        for v in qv.iter_mut() {
+            *v *= scale;
+        }
+        // K transposed to `[H, hd, stride]`: scoring a window is then `hd` long AXPYs with no
+        // horizontal reduction per key. `stride` is padded so that consecutive rows are an
+        // odd multiple of 64 bytes apart modulo 4 KiB; with a power-of-two `s_k` all `hd`
+        // row streams would otherwise fight over the same L1 cache set.
+        let stride = s_k + (208 + 256 - s_k % 256) % 256;
+        let k_flat = k_all.flatten_all()?.to_vec1::<f32>()?;
+        let mut kv = vec![0.0f32; heads * hd * stride];
+        for (h, kh) in k_flat.chunks_exact(s_k * hd).enumerate() {
+            let dst = &mut kv[h * hd * stride..(h + 1) * hd * stride];
+            for (ki, krow) in kh.chunks_exact(hd).enumerate() {
+                for (d, v) in krow.iter().enumerate() {
+                    dst[d * stride + ki] = *v;
+                }
+            }
+        }
+        let vv = v_all.flatten_all()?.to_vec1::<f32>()?;
+        let (context, causal) = (self.context, self.causal);
+
+        let mut out = vec![0.0f32; t * d_model];
+        struct OutPtr(*mut f32);
+        // SAFETY: each query row of `out` is written by exactly one chunk.
+        unsafe impl Sync for OutPtr {}
+        let out_ptr = OutPtr(out.as_mut_ptr());
+        let work = t * s_k * d_model * 2;
+        ff::par_rows(t, work, &|rows| {
+            let out_ptr = &out_ptr;
+            let mut scores = vec![0.0f32; s_k];
+            // Heads outermost: one head's K/V window stays in L2 across the chunk's queries.
+            for h in 0..heads {
+                for qi in rows.clone() {
+                    let pos_q = pos_start + qi;
+                    // Valid keys: `pos_q - context < pos_k <= pos_q` (causal) or up to the end.
+                    let lo = (pos_q + 1)
+                        .saturating_sub(context)
+                        .saturating_sub(k_start_pos)
+                        .min(s_k);
+                    let hi = if causal {
+                        (pos_q + 1).saturating_sub(k_start_pos).min(s_k)
+                    } else {
+                        s_k
+                    };
+                    if lo >= hi {
+                        continue;
+                    }
+                    // SAFETY: `[qi * d_model + h * hd ..][..hd]` lies inside `out` and is
+                    // written by exactly one chunk (query rows are disjoint across chunks).
+                    let oh = unsafe {
+                        std::slice::from_raw_parts_mut(out_ptr.0.add(qi * d_model + h * hd), hd)
+                    };
+                    let qh = &qv[(h * t + qi) * hd..(h * t + qi + 1) * hd];
+                    let kh = &kv[h * hd * stride + lo..(h + 1) * hd * stride];
+                    let vh = &vv[(h * s_k + lo) * hd..(h * s_k + hi) * hd];
+                    let p = &mut scores[..hi - lo];
+                    ff::weighted_rows_sum_strided(qh, kh, stride, hi - lo, p);
+                    ff::softmax_inplace(p);
+                    ff::weighted_rows_sum(p, vh, hd, oh);
+                }
+            }
+        });
+        Tensor::from_vec(out, (1, t, d_model), q.device())
+    }
+
     fn forward(
         &self,
         x: &Tensor,
@@ -565,6 +648,26 @@ impl MossTransformerLayer {
 
         let s_k = k_all.dim(2)?;
         let scale = 1.0 / (self.head_dim as f64).sqrt();
+
+        if b == 1 && self.context > 0 && dev.is_cpu() && crate::fast_f32::enabled() {
+            // Host FP32 path: every query only attends a contiguous window of keys, so score
+            // and mix just that window (no `[t, s_k]` score/mask/prob tensors, no work on
+            // masked positions), in parallel over queries.
+            let attn = self.host_window_attention(
+                &q_rot,
+                &k_all,
+                &v_all,
+                pos_start,
+                k_start_pos,
+                scale as f32,
+            )?;
+            let attn_out = self.out_proj.forward(&attn)?;
+            let x = (x + attn_out.broadcast_mul(&self.layer_scale_1)?)?;
+            let ff_h = self.norm2.forward(&x)?;
+            let ff_mid = self.ffn_0.forward(&ff_h)?.gelu_erf()?;
+            let ff_out = self.ffn_2.forward(&ff_mid)?;
+            return x + ff_out.broadcast_mul(&self.layer_scale_2)?;
+        }
         let mut scores = (q_rot * scale)?.matmul(&k_all.transpose(2, 3)?.contiguous()?)?;
 
         if self.causal || self.context > 0 {

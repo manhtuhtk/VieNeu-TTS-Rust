@@ -478,6 +478,17 @@ pub fn configure_candle_threads(threads: usize) {
             .map(|n| n.get())
             .unwrap_or(4)
     };
+    // The host FP32 decode kernels follow an explicit `--threads` / `CANDLE_NUM_THREADS`;
+    // otherwise they size themselves (available CPUs capped at physical cores).
+    let explicit = if threads > 0 {
+        threads
+    } else {
+        std::env::var("CANDLE_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    crate::fast_f32::set_kernel_threads(explicit);
     let set_default = |key: &str, val: String| {
         if std::env::var_os(key).is_none() {
             // SAFETY: documented contract — called at startup while the process is
