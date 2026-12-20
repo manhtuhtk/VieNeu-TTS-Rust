@@ -147,3 +147,69 @@
 | **Muốn ngữ điệu tinh chỉnh `enhanced` (repo gated)** | **`vieneu --model enhanced --backend onnx`** | Chạy tốt cả CPU (`1.70 s` / `12.16 s`) lẫn GPU CUDA (`2.17 s` / `12.24 s`). |
 | **VPS giá rẻ `1–2 vCPU / 1 GB RAM` hoặc xuất audio hàng loạt cực nhanh** | **`vieneu --model nano`** *(v3-Nano 24 kHz)* | `RTF 0.054` (~18× realtime), chỉ `~380 MB` RAM, đọc 39s audio trong `2.1 s`. |
 | **Server Linux có NVIDIA GPU chạy 24/7 (0 suy hao INT8)** | **`ghcr.io/vuisme/vieneu-tts-rust:0.2.2-cuda12`** | Chạy `Candle CUDA BF16` thuần Rust dạng daemon (`vieneu serve`), dùng ít VRAM (`~650–720 MB`) và tự giải phóng sau 20s nhàn rỗi. |
+
+---
+
+## 7. Phần 5 — Máy thứ hai: laptop AMD Ryzen 7 7445HS (chỉ CPU)
+
+Đo ngày 2026-12-20 theo cùng cách với các phần trên: cùng hai văn bản, `--seed 42`, `nano --steps 8`, bản phát hành Windows `v0.2.2` (đã đối chiếu SHA256), mỗi lượt một tiến trình mới, lấy trung vị 3 lượt. Nghe trực tiếp: [Laptop · Văn bản ngắn](https://vuisme.github.io/VieNeu-TTS-Rust/#laptop-short) · [Laptop · Đoạn văn dài](https://vuisme.github.io/VieNeu-TTS-Rust/#laptop-long).
+
+| Thành phần | Thông số |
+| :--- | :--- |
+| **CPU** | `AMD Ryzen 7 7445HS` (6 nhân / 12 luồng) |
+| **RAM** | `16 GB` (`15.3 GB` khả dụng) |
+| **Hệ điều hành** | `Windows 11 Pro 10.0.26200`, chế độ nguồn Balanced, cắm sạc |
+| **GPU** | Chưa đo. Zip Windows không kèm Candle CUDA; bộ chạy container trên máy này (Kiri `0.3.3`) chưa hỗ trợ GPU. |
+
+Mẫu `12` (Candle CPU với model `enhanced`) là chế độ bảng i7-14700F chưa có.
+
+### Bảng 5A — Văn bản ngắn
+
+| # | Chế độ chạy | Cold Load | Batch Synth (`RTF`) | Stream `TTFA` | Stream Total (`RTF` · chunks) | Peak RAM | Audio | Nghe mẫu (`.wav`) |
+| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| 05 | **Candle CPU Q8_0 GGUF** (`48 kHz`) | `178 ms` | `1,159 ms` (`0.213`) | `335 ms` | `1,283 ms` (`0.236` · 6) | `488 MB` | `5.44 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/05_candle_cpu_q8.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/05_candle_cpu_q8.wav) |
+| 06 | **Candle CPU Base FP32** (`48 kHz`) | `204 ms` | `2,075 ms` (`0.371`) | `422 ms` | `2,092 ms` (`0.374` · 7) | `719 MB` | `5.60 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/06_candle_cpu_base.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/06_candle_cpu_base.wav) |
+| 12 | **Candle CPU Enhanced FP32** (`48 kHz`) | `283 ms` | `2,127 ms` (`0.391`) | `433 ms` | `2,158 ms` (`0.397` · 7) | `955 MB` | `5.44 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/12_candle_cpu_enhanced.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/12_candle_cpu_enhanced.wav) |
+| 09 | **v3-Nano CPU** (`24 kHz`, *Minh Quân*) | `969 ms` | `723 ms` (`0.124`) | `666 ms` | `667 ms` (`0.114` · 1) | `363 MB` | `5.85 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/09_nano_cpu_24k.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/09_nano_cpu_24k.wav) |
+| 07 | **ONNX Runtime CPU** (`base`, `48 kHz`) | `2,279 ms` | `2,098 ms` (`0.386`) | `310 ms` | `2,137 ms` (`0.393` · 7) | `1,264 MB` | `5.44 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/07_onnx_cpu_base.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/07_onnx_cpu_base.wav) |
+| 08 | **ONNX Runtime CPU** (`enhanced`, `48 kHz`) | `2,472 ms` | `2,088 ms` (`0.378`) | `342 ms` | `2,134 ms` (`0.387` · 7) | `1,264 MB` | `5.52 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/short/08_onnx_cpu_enhanced.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/short/08_onnx_cpu_enhanced.wav) |
+
+### Bảng 5B — Đoạn văn dài
+
+| # | Chế độ chạy | Cold Load | Batch Synth (`RTF`) | Stream `TTFA` | Stream Total (`RTF` · chunks) | Peak RAM | Audio | Nghe mẫu (`.wav`) |
+| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| 05 | **Candle CPU Q8_0 GGUF** (`48 kHz`) | `177 ms` | `6,065 ms` (`0.175`) | `317 ms` | `6,364 ms` (`0.183` · 38) | `500 MB` | `34.74 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/05_candle_cpu_q8.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/05_candle_cpu_q8.wav) |
+| 06 | **Candle CPU Base FP32** (`48 kHz`) | `200 ms` | `11,659 ms` (`0.321`) | `377 ms` | `12,232 ms` (`0.337` · 43) | `719 MB` | `36.28 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/06_candle_cpu_base.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/06_candle_cpu_base.wav) |
+| 12 | **Candle CPU Enhanced FP32** (`48 kHz`) | `270 ms` | `12,881 ms` (`0.362`) | `400 ms` | `13,740 ms` (`0.386` · 44) | `955 MB` | `35.60 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/12_candle_cpu_enhanced.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/12_candle_cpu_enhanced.wav) |
+| 09 | **v3-Nano CPU** (`24 kHz`, *Minh Quân*) | `777 ms` | `3,753 ms` (`0.096`) | `581 ms` | `3,751 ms` (`0.096` · 11) | `388 MB` | `39.04 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/09_nano_cpu_24k.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/09_nano_cpu_24k.wav) |
+| 07 | **ONNX Runtime CPU** (`base`, `48 kHz`) | `2,163 ms` | `13,051 ms` (`0.358`) | `292 ms` | `13,142 ms` (`0.360` · 46) | `1,298 MB` | `36.50 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/07_onnx_cpu_base.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/07_onnx_cpu_base.wav) |
+| 08 | **ONNX Runtime CPU** (`enhanced`, `48 kHz`) | `2,293 ms` | `15,493 ms` (`0.434`) | `363 ms` | `16,898 ms` (`0.473` · 51) | `1,300 MB` | `35.70 s` | <audio controls preload="none" src="bench-v0.2.2-laptop/long/08_onnx_cpu_enhanced.wav"></audio> [▶ WAV](bench-v0.2.2-laptop/long/08_onnx_cpu_enhanced.wav) |
+
+### Bảng 5C — Giới hạn luồng CPU (văn bản ngắn, `speak`)
+
+| Chế độ | Cấu hình CPU | Cold Load | Batch Synth | `RTF` | Peak RAM | So với Full CPU |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Candle CPU `Q8_0`** | Full CPU (mặc định) | `178 ms` | `1,159 ms` | `0.213` | `488 MB` | `1.00×` thời gian |
+| **Candle CPU `Q8_0`** | `--threads 4` | `178 ms` | `1,131 ms` | `0.208` | `484 MB` | `0.98×` thời gian |
+| **Candle CPU `Q8_0`** | Ghim 1 core (affinity `0x1`) | `181 ms` | `1,844 ms` | `0.339` | `484 MB` | `1.59×` thời gian |
+| **Candle CPU `Base FP32`** | Full CPU (mặc định) | `204 ms` | `2,075 ms` | `0.371` | `719 MB` | `1.00×` thời gian |
+| **Candle CPU `Base FP32`** | `--threads 4` | `203 ms` | `1,913 ms` | `0.342` | `719 MB` | `0.92×` thời gian |
+| **Candle CPU `Base FP32`** | Ghim 1 core (affinity `0x1`) | `212 ms` | `2,750 ms` | `0.491` | `719 MB` | `1.33×` thời gian |
+
+### So với i7-14700F (RTF đoạn dài, thấp hơn là tốt hơn)
+
+| Chế độ | i7-14700F (20 nhân / 28 luồng) | Ryzen 7 7445HS (6 nhân / 12 luồng) |
+| :--- | :---: | :---: |
+| Candle CPU Q8_0 | `0.170` | `0.175` |
+| Candle CPU Base FP32 | `0.291` | `0.321` |
+| Candle CPU Enhanced FP32 | – | `0.362` |
+| ONNX CPU base | `0.336` | `0.358` |
+| ONNX CPU enhanced | `0.341` | `0.434` |
+| v3-Nano 24 kHz | `0.054` | `0.096` |
+
+- `q8` trên laptop 6 nhân gần bằng i7 20 nhân khi đọc đoạn dài; `nano` thì chậm hơn khoảng 1.8×.
+- Với `enhanced`, Candle FP32 nạp nhanh hơn ONNX khoảng 8× (`0.27 s` so với `2.3 s`) và dùng ít RAM hơn (`955 MB` so với `1,300 MB`); tốc độ sinh câu ngắn tương đương.
+- `enhanced` được đo ngay sau bốn chế độ kia chứ không chạy xen kẽ. Đoạn dài dao động nhiều giữa các lượt: ONNX `14.2–17.0 s`, Candle `12.4–14.2 s`.
+- Laptop dùng hằng ngày nên có ứng dụng khác chạy nền.
+
+Số liệu từng lượt: [raw.csv](bench-v0.2.2-laptop/raw.csv) · Script: [bench-studio.ps1](bench-local/bench-studio.ps1) · So `v0.2.1` với `v0.2.2` trên cùng laptop: [bench-local](bench-local/README.md).

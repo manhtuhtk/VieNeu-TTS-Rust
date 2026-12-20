@@ -87,6 +87,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 - Máy ảo dùng chung nên số đo dao động giữa các lần chạy (macOS từng chênh gần 2×); hãy so tỉ lệ cũ / mới / Python trong cùng một lần chạy.
 - **Nghe audio mẫu và xem số liệu đầy đủ** (từng nền tảng, Rust cũ/mới/Python, chạy ghim 1 core): [docs/bench](docs/bench/README.md) · [trang nghe trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/bench/).
 - **Số đo thực chiến `v0.2.2` (văn bản ngắn ~5.4s & đoạn dài ~35.5s trên i7-14700F + RTX 3060, đủ 11 chế độ):** [docs/BENCHMARK-v0.2.2.md](docs/BENCHMARK-v0.2.2.md) · [🎧 Studio nghe so sánh trực tiếp A/B](https://vuisme.github.io/VieNeu-TTS-Rust/) *(lưu trữ v0.2.0: [docs/BENCHMARK-v0.2.0.md](docs/BENCHMARK-v0.2.0.md))*.
+- **Laptop phổ thông, chỉ CPU (Ryzen 7 7445HS, 6 nhân / 12 luồng), `v0.2.2`:** đoạn dài ~35 s, `q8` sinh trong `6.1 s` (RTF `0.175`, RAM `500 MB`), `base` FP32 `11.7 s` (RTF `0.321`, RAM `719 MB`). [Bảng đầy đủ](docs/BENCHMARK-v0.2.2.md#7-phần-5--máy-thứ-hai-laptop-amd-ryzen-7-7445hs-chỉ-cpu) · [🎧 nghe mẫu](https://vuisme.github.io/VieNeu-TTS-Rust/#laptop-long) · [so với `v0.2.1`](docs/bench-local/README.md).
 
 ---
 
