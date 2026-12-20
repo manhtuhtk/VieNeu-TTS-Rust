@@ -16,7 +16,7 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 - **Sẵn để tích hợp:** HTTP API đúng chuẩn OpenAI TTS (dùng được với OpenAI SDK), streaming, tự giải phóng RAM khi nhàn rỗi.
 
 > [!TIP]
-> **Bản thử nghiệm `v0.2.2-beta`:** sinh giọng trên CPU nhanh hơn 2–3× so với `v0.2.1` (ngang hoặc nhanh hơn Python gốc ở cùng độ chính xác FP32), RAM giảm gần một nửa, sửa lỗi chậm khi VPS bị giới hạn CPU và lỗi tải model qua proxy. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
+> **Bản thử nghiệm `v0.2.2-beta`:** sinh giọng trên CPU nhanh hơn 2–3× so với `v0.2.1` (và nhanh hơn Python gốc ở cùng độ chính xác FP32 trên cả Windows, Linux, macOS), RAM giảm gần một nửa, sửa lỗi chậm khi VPS bị giới hạn CPU và lỗi tải model qua proxy. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 
@@ -64,18 +64,20 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 
 ## 2. Hiệu năng
 
-Đo tự động bằng GitHub Actions ([workflow](.github/workflows/bench.yml)) trên máy ảo CPU của GitHub: cùng một câu ~7 giây, giọng *Hải Đăng*, `--seed 7`, mỗi lượt là một tiến trình mới. Python gốc là `vieneu 3.8.7` chế độ FP32 (ONNX Runtime) — cùng độ chính xác với `base` của Rust.
+Đo tự động bằng GitHub Actions ([workflow](.github/workflows/bench.yml)) trên máy ảo CPU của GitHub: cùng một câu ~7 giây, giọng *Hải Đăng*, `--seed 7`, mỗi lượt là một tiến trình mới. Python gốc là `vieneu 3.8.7` chế độ FP32 (ONNX Runtime) — cùng độ chính xác với `base` của Rust. Số liệu từ [lần chạy commit `a8df947`](https://github.com/vuisme/VieNeu-TTS-Rust/actions/runs/50605225101).
 
 **Thời gian sinh giọng (giây, thấp hơn là tốt hơn):**
 
 | Máy (CPU của GitHub runner) | Python FP32 | Rust `v0.2.1` base | **Rust mới** base FP32 | **Rust mới** q8 |
 | :--- | :---: | :---: | :---: | :---: |
-| Linux x64 — AMD EPYC 7763, 4 luồng | 4.39 | 9.24 | **3.64** | 5.10 |
-| Windows x64 — AMD EPYC 7763, 4 luồng | 3.72 | 7.73 | **3.79** | 5.90 |
-| Linux ARM64 — Neoverse-N2, 4 nhân | 4.84 | 7.32 | **2.78** | – |
-| macOS — Apple M1 (máy ảo, 3 nhân), `--cpu` | 3.65 | 7.94 | **7.01** | – |
+| Linux x64 — AMD EPYC 7763, 2 nhân / 4 luồng | 4.36 | 9.31 | **3.52** | **3.52** |
+| Windows x64 — AMD EPYC 7763, 2 nhân / 4 luồng | 3.37 | 6.48 | **3.12** | **1.98** |
+| Linux ARM64 — Neoverse-V3, 4 nhân | 4.89 | 7.22 | **2.67** | **2.27** |
+| macOS — Apple M1 (máy ảo, 3 nhân), `--cpu` | 4.31 | 6.88 | **3.16** | **2.75** |
 
-- RAM đỉnh khi dùng `base` FP32: ~0.7 GB (Python ~1.5 GB, Rust `v0.2.1` ~1.3 GB); `q8`: ~0.5 GB.
+- RAM đỉnh: Python ~1.5 GB · Rust `v0.2.1` base ~1.3 GB · **Rust mới base ~0.7 GB, q8 ~0.4–0.7 GB**.
+- Ghim vào 1 core (VPS bị giới hạn CPU, issue #2): q8 trên Windows `110 s → 2.9 s`, trên Linux x64 `43 s → 7.4 s`.
+- Máy ảo dùng chung nên số đo dao động giữa các lần chạy (macOS từng chênh gần 2×); hãy so tỉ lệ cũ / mới / Python trong cùng một lần chạy.
 - **Nghe audio mẫu và xem số liệu đầy đủ** (từng nền tảng, Rust cũ/mới/Python, chạy ghim 1 core): [docs/bench](docs/bench/README.md) · [trang nghe trực tiếp](https://vuisme.github.io/VieNeu-TTS-Rust/bench/).
 - Số đo trên GPU RTX 3060 và 9 mẫu âm thanh so sánh chất lượng của `v0.2.0`: [docs/BENCHMARK-v0.2.0.md](docs/BENCHMARK-v0.2.0.md) · [Studio nghe A/B](https://vuisme.github.io/VieNeu-TTS-Rust/).
 
