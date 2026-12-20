@@ -10,15 +10,16 @@ use std::{
 };
 use vieneu_tts::{
     BackendPreference, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ModelVariant,
-    OrtDownloadFlavor, SeaG2pPipeline, SynthOverrides, SynthParams, VieNeuEngine, VieNeuTokenizer, VoiceProfile,
-    candle_compiled_accelerators, configure_candle_threads, cpu_threads, default_base_checkpoint_dir, default_codec_dir,
-    default_enhanced_checkpoint_dir, default_nano_checkpoint_dir, default_q8_gguf_path,
-    download_models_with_options, has_cuda_onnx_provider, is_variant_ready,
+    OrtDownloadFlavor, SeaG2pPipeline, SynthOverrides, SynthParams, VieNeuEngine, VieNeuTokenizer,
+    VoiceProfile, auto_candle_threads, candle_compiled_accelerators, configure_candle_threads,
+    cpu_threads, default_base_checkpoint_dir, default_codec_dir, default_enhanced_checkpoint_dir,
+    default_nano_checkpoint_dir, default_q8_gguf_path, detect_system_memory_mb,
+    download_models_with_options, has_cuda_onnx_provider, host_simd_label, is_variant_ready,
     load_preset_voice_catalog, load_preset_voice_catalog_for_variant, max_expected_frames,
-    normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, preclean_models_dir,
-    resolve_ffmpeg, resolve_home, resolve_nano_voices_json, resolve_onnxruntime_lib,
-    resolve_preset_voices_json, resolve_sea_g2p_dict,
-    syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
+    normalize_to_chunks_v3_with_gaps, parse_device_preference_str, phonemize_text_with_emotions,
+    preclean_models_dir, resolve_default_want_gpu_from_env, resolve_ffmpeg, resolve_home,
+    resolve_nano_voices_json, resolve_onnxruntime_lib, resolve_preset_voices_json,
+    resolve_sea_g2p_dict, syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 fn print_usage() {
@@ -42,15 +43,15 @@ CÁC LỆNH:
 TUỲ CHỌN CHUNG:
   --home <dir>                Ghi đè thư mục gốc (mặc định tự dò VIENEU_HOME / cạnh exe / cwd)
   --backend <auto|candle|onnx> Chọn runtime (mặc định: auto = ưu tiên Candle thuần Rust, 0 phụ thuộc ORT)
-  --model <base|q8|nano|enhanced|path> Chọn model (mặc định: base; q8 = GGUF 179 MB; nano = 24 kHz VPS nhẹ)
+  --model <base|q8|nano|enhanced|path> Chọn model (mặc định: base; q8 = GGUF ~186 MB; nano = 24 kHz VPS nhẹ)
   --checkpoint <path>         Trỏ tới thư mục checkpoint (.safetensors / onnx_update) hoặc tệp `.gguf`
-  --auto-download             Tự động tải model còn thiếu từ HuggingFace trước khi chạy
-  --cpu                       Ép chạy CPU (mặc định dùng GPU nếu bản build hỗ trợ: Metal trên macOS arm64,
-                              CUDA với Docker :cuda12 / tự build --features cuda / --backend onnx sau `download --ort cuda`;
-                              tệp tải về cho Windows/Linux chạy Candle trên CPU — xem `vieneu info`)
-  --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo số CPU thực được cấp, tôn trọng taskset/cgroup)
+  --auto-download             Tự động tải model còn thiếu từ HuggingFace trước khi chạy (cả tài nguyên clone nếu gọi `clone`)
+  --device <cpu|gpu>          Chọn thiết bị thực thi (mặc định: cpu — CPU-first trên mọi nền tảng; hoặc đặt VIENEU_DEVICE)
+  --cpu                       Chạy trên CPU (mặc định; dùng để ghi đè VIENEU_DEVICE=gpu)
+  --gpu, --cuda               Bật tăng tốc GPU (tuỳ chọn thêm: Apple Metal trên macOS arm64; NVIDIA CUDA với
+                              Docker :cuda12, tự build `--features cuda`, hoặc sau `download --ort cuda --backend onnx`)
+  --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo CPU thực cấp, tối đa 16 luồng)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
-  --gpu                       Dùng GPU nếu bản build hỗ trợ (mặc định)
   -b, -m                      Viết tắt của --backend, --model
 
 THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị mặc định, request ghi đè được):
@@ -74,7 +75,7 @@ VÍ DỤ NHANH:
   # 1. Tải model mặc định Pure-Rust Candle (.safetensors — KHÔNG cần tải ONNX Runtime):
   vieneu download --model base
 
-  # 2. Tải bản nén lượng tử GGUF Q8_0 gọn nhẹ (1 file duy nhất 179 MB, gồm cả model + MOSS codec):
+  # 2. Tải bản nén lượng tử GGUF Q8_0 gọn nhẹ (1 file duy nhất 179 MiB / ~186 MB tổng, gồm cả model + MOSS codec):
   vieneu download --model q8
   vieneu speak --model q8 -v hai_dang -t "Xin chào từ VieNeu GGUF thuần Rust!" -o q8.wav
 
@@ -129,7 +130,7 @@ impl Default for CommonOpts {
             home_override: None,
             variant,
             backend,
-            want_cuda: true,
+            want_cuda: resolve_default_want_gpu_from_env(),
             auto_download: false,
             threads: 0,
             idle_timeout_secs,
@@ -190,7 +191,7 @@ fn print_command_help(cmd: &str) -> bool {
         "info" => "vieneu info [--home <thư mục>]  — Kiểm tra tăng tốc, ONNX Runtime và model đã tải",
         _ => return false,
     };
-    println!("{body}\n\nTuỳ chọn chung (--home, --model, --backend, --cpu, --threads…): vieneu --help");
+    println!("{body}\n\nTuỳ chọn chung (--home, --model, --backend, --device, --gpu, --cpu, --threads…): vieneu --help");
     true
 }
 
@@ -229,6 +230,11 @@ fn try_parse_common(
         }
         "--auto-download" => {
             common.auto_download = true;
+            Ok(true)
+        }
+        "--device" => {
+            let raw = next_val(args, i, "--device")?;
+            common.want_cuda = parse_device_preference_str(raw)?;
             Ok(true)
         }
         "--cpu" => {
@@ -280,23 +286,53 @@ fn try_parse_common(
     }
 }
 
-fn ensure_models_if_requested(home: &Path, common: &CommonOpts) -> Result<(), String> {
+fn clone_aux_assets_ready(home: &Path, variant: &ModelVariant) -> bool {
+    if resolve_onnxruntime_lib(home).is_none() {
+        return false;
+    }
+    let ckpt = variant.resolve_checkpoint_dir(home);
+    let dir = if ckpt.is_file() {
+        ckpt.parent().map(Path::to_path_buf).unwrap_or(ckpt)
+    } else {
+        ckpt
+    };
+    if variant.is_nano_path(home) {
+        dir.join("speaker_encoder.onnx").is_file()
+            && dir.join("codec_encoder.onnx").is_file()
+            && dir.join("reference_encoder.onnx").is_file()
+    } else {
+        let base_dir = default_base_checkpoint_dir(home);
+        (dir.join("speaker_encoder.onnx").is_file()
+            || base_dir.join("speaker_encoder.onnx").is_file())
+            && (dir.join("denoiser.onnx").is_file() || base_dir.join("denoiser.onnx").is_file())
+    }
+}
+
+fn ensure_models_if_requested(
+    home: &Path,
+    common: &CommonOpts,
+    need_clone_assets: bool,
+) -> Result<(), String> {
     if !common.auto_download {
         return Ok(());
     }
-    if is_variant_ready(home, &common.variant, common.backend) {
+    let model_ready = is_variant_ready(home, &common.variant, common.backend);
+    let clone_ready = !need_clone_assets || clone_aux_assets_ready(home, &common.variant);
+    if model_ready && clone_ready {
         return Ok(());
     }
     eprintln!(
-        "[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} (backend={}) ...",
+        "[auto-download] Đang tải model còn thiếu từ HuggingFace vào {} (backend={}{}) ...",
         home.display(),
-        common.backend.as_str()
+        common.backend.as_str(),
+        if need_clone_assets { ", +clone" } else { "" }
     );
     let opts = DownloadOptions {
         include_enhanced: matches!(common.variant, ModelVariant::Enhanced),
         include_base: matches!(common.variant, ModelVariant::Base),
         include_q8_gguf: matches!(common.variant, ModelVariant::TurboQ8Gguf),
         include_nano: matches!(common.variant, ModelVariant::Nano),
+        include_clone_assets: need_clone_assets,
         backend: common.backend,
         ..DownloadOptions::default()
     };
@@ -461,6 +497,24 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         );
     }
     println!("Home dir        : {}", home.display());
+    println!(
+        "Default device  : {}",
+        if common.want_cuda {
+            "GPU (qua --gpu / VIENEU_DEVICE=gpu)"
+        } else {
+            "CPU (CPU-first mặc định; thêm `--gpu` hoặc `VIENEU_DEVICE=gpu` để bật GPU)"
+        }
+    );
+    let ram_str = detect_system_memory_mb()
+        .map(|(tot, avail)| format!("{avail} MB trống / {tot} MB tổng"))
+        .unwrap_or_else(|| "không rõ".to_string());
+    println!(
+        "CPU & RAM       : SIMD={} | Candle threads={} | ORT threads={} | RAM={}",
+        host_simd_label(),
+        auto_candle_threads(),
+        cpu_threads(),
+        ram_str
+    );
     println!(
         "Default backend : {} | Candle compiled: [{}]",
         common.backend.as_str(),
@@ -740,7 +794,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     let text = load_input_text(text_opt, file_opt)?;
     let out_path = out_opt.unwrap_or_else(|| PathBuf::from("output.wav"));
     let home = resolve_home(common.home_override.as_deref());
-    ensure_models_if_requested(&home, &common)?;
+    ensure_models_if_requested(&home, &common, false)?;
 
     let t_load = Instant::now();
     let mut engine = VieNeuEngine::load_variant_with_backend(
@@ -836,7 +890,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         out_opt = Some(PathBuf::from("stream.wav"));
     }
     let home = resolve_home(common.home_override.as_deref());
-    ensure_models_if_requested(&home, &common)?;
+    ensure_models_if_requested(&home, &common, false)?;
 
     let t_load = Instant::now();
     let mut engine = VieNeuEngine::load_variant_with_backend(
@@ -980,7 +1034,7 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
     };
 
     let home = resolve_home(common.home_override.as_deref());
-    ensure_models_if_requested(&home, &common)?;
+    ensure_models_if_requested(&home, &common, true)?;
 
     let t_load = Instant::now();
     let mut engine = VieNeuEngine::load_variant_with_backend(
@@ -1122,7 +1176,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let home = resolve_home(common.home_override.as_deref());
-    ensure_models_if_requested(&home, &common)?;
+    ensure_models_if_requested(&home, &common, false)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1152,7 +1206,7 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
     let home = resolve_home(common.home_override.as_deref());
-    ensure_models_if_requested(&home, &common)?;
+    ensure_models_if_requested(&home, &common, false)?;
     Ok(vieneu_tts::run_worker_stdio_with_config(
         &home,
         vieneu_tts::WorkerOptions {
@@ -1166,10 +1220,24 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
     ))
 }
 
-fn cmd_download(args: &[String]) -> Result<(), String> {
+fn parse_download_args(
+    args: &[String],
+    env_model: Option<&str>,
+    env_backend: Option<&str>,
+) -> Result<(Option<PathBuf>, DownloadOptions), String> {
     let mut home_override: Option<PathBuf> = None;
-    let mut target = "base".to_string();
+    let mut target = env_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "base".to_string());
+    let mut explicit_model_flag = false;
     let mut opts = DownloadOptions::default();
+    if let Some(raw_backend) = env_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(b) = BackendPreference::from_label(raw_backend) {
+            opts.backend = b;
+        }
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -1179,7 +1247,10 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
                 opts.backend =
                     BackendPreference::from_label(next_val(args, &mut i, "--backend")?)?;
             }
-            "--model" | "-m" => target = next_val(args, &mut i, "--model")?.to_ascii_lowercase(),
+            "--model" | "-m" => {
+                target = next_val(args, &mut i, "--model")?.to_ascii_lowercase();
+                explicit_model_flag = true;
+            }
             "--with-clone" => opts.include_clone_assets = true,
             "--hf-repo" => {
                 opts.custom_hf_repo = Some(next_val(args, &mut i, "--hf-repo")?.to_string())
@@ -1240,14 +1311,29 @@ fn cmd_download(args: &[String]) -> Result<(), String> {
                 opts.include_q8_gguf = false;
                 opts.include_nano = false;
             }
+            _ if !explicit_model_flag => {
+                // `VIENEU_MODEL` pointed to a custom local directory/file; fall back to `base`.
+                opts.include_base = true;
+                opts.include_enhanced = false;
+                opts.include_q8_gguf = false;
+                opts.include_nano = false;
+            }
             _ => {
                 return Err(
-                    "Giá trị `--model` cho `download` phải là `base` [mặc định], `q8` [GGUF 179 MB], `nano` [24 kHz siêu nhẹ], `enhanced` [cần Accept + HF_TOKEN] hoặc `all`."
+                    "Giá trị `--model` cho `download` phải là `base` [mặc định], `q8` [GGUF ~186 MB], `nano` [24 kHz siêu nhẹ], `enhanced` [cần Accept + HF_TOKEN] hoặc `all`."
                         .to_string(),
                 );
             }
         }
     }
+    Ok((home_override, opts))
+}
+
+fn cmd_download(args: &[String]) -> Result<(), String> {
+    let env_model = std::env::var("VIENEU_MODEL").ok();
+    let env_backend = std::env::var("VIENEU_BACKEND").ok();
+    let (home_override, opts) =
+        parse_download_args(args, env_model.as_deref(), env_backend.as_deref())?;
     let home = resolve_home(home_override.as_deref());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1357,5 +1443,55 @@ mod cli_tests {
             let mut i = 0;
             assert!(try_parse_common(&args_bad, &mut i, &mut opts).is_err());
         }
+    }
+
+    #[test]
+    fn test_cpu_first_default_and_device_flags() {
+        let mut opts = CommonOpts::default();
+        if std::env::var("VIENEU_DEVICE").is_err() {
+            assert!(!opts.want_cuda, "CPU-first default must not request GPU");
+        }
+
+        let gpu_args: Vec<String> = vec!["--gpu".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&gpu_args, &mut i, &mut opts).unwrap());
+        assert!(opts.want_cuda);
+
+        let cpu_args: Vec<String> = vec!["--cpu".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&cpu_args, &mut i, &mut opts).unwrap());
+        assert!(!opts.want_cuda);
+
+        let dev_gpu: Vec<String> = vec!["--device".into(), "gpu".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&dev_gpu, &mut i, &mut opts).unwrap());
+        assert!(opts.want_cuda);
+
+        let dev_cpu: Vec<String> = vec!["--device".into(), "cpu".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&dev_cpu, &mut i, &mut opts).unwrap());
+        assert!(!opts.want_cuda);
+
+        let dev_bad: Vec<String> = vec!["--device".into(), "npu".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&dev_bad, &mut i, &mut opts).is_err());
+    }
+
+    #[test]
+    fn test_download_respects_env_model_and_backend() {
+        let (_, opts_env) = parse_download_args(&[], Some("q8"), Some("onnx")).unwrap();
+        assert!(opts_env.include_q8_gguf);
+        assert!(!opts_env.include_base);
+        assert_eq!(opts_env.backend, BackendPreference::Onnx);
+
+        let cli_args: Vec<String> = vec!["--model".into(), "nano".into(), "--backend".into(), "auto".into()];
+        let (_, opts_cli) = parse_download_args(&cli_args, Some("q8"), Some("onnx")).unwrap();
+        assert!(opts_cli.include_nano);
+        assert!(!opts_cli.include_q8_gguf);
+        assert_eq!(opts_cli.backend, BackendPreference::Auto);
+
+        // Local custom path in VIENEU_MODEL falls back cleanly to `base` instead of failing.
+        let (_, opts_path) = parse_download_args(&[], Some("./models/my-finetune"), None).unwrap();
+        assert!(opts_path.include_base);
     }
 }

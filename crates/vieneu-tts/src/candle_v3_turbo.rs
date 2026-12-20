@@ -35,6 +35,11 @@ pub fn candle_compiled_accelerators() -> Vec<&'static str> {
     acc
 }
 
+/// True when this binary was compiled with a Candle GPU backend (`cuda` or `metal`).
+pub fn candle_has_compiled_gpu() -> bool {
+    cfg!(any(feature = "cuda", feature = "metal"))
+}
+
 pub fn select_candle_device(want_gpu: bool) -> (Device, DType, &'static str) {
     if want_gpu {
         #[cfg(feature = "cuda")]

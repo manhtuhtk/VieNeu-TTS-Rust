@@ -12,11 +12,14 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 
 - **33 giọng dựng sẵn** 3 miền Bắc · Trung · Nam, và **nhân bản giọng** từ 3–5 giây ghi âm.
 - **Chạy được mọi nơi:** Windows, Linux x64/ARM64, macOS, Docker; CPU, NVIDIA CUDA hoặc Apple Metal.
-- **Nhẹ:** mặc định là Rust thuần (thư viện [Candle](https://github.com/huggingface/candle)); bản `q8` chỉ là 1 file 179 MB. ONNX Runtime chỉ cần cho nhân bản giọng, model `nano` hoặc `--backend onnx`.
+- **Nhẹ & CPU-first mặc định:** mặc định chạy **Rust thuần trên CPU** (thư viện [Candle](https://github.com/huggingface/candle)) trên mọi nền tảng; tăng tốc **GPU (Metal / CUDA)** là tuỳ chọn bật thêm qua `--gpu` hoặc `VIENEU_DEVICE=gpu`. Bản `q8` chỉ là 1 file ~186 MB (179 MiB GGUF). ONNX Runtime chỉ cần cho nhân bản giọng, model `nano` hoặc `--backend onnx`.
 - **Sẵn để tích hợp:** HTTP API đúng chuẩn OpenAI TTS (dùng được với OpenAI SDK), streaming, tự giải phóng RAM khi nhàn rỗi.
 
 > [!TIP]
-> **Có gì mới ở `v0.2.2`:** sinh giọng trên CPU nhanh hơn 2–3× so với `v0.2.1` (và nhanh hơn Python gốc ở cùng độ chính xác FP32 trên cả Windows, Linux, macOS), RAM giảm gần một nửa, sửa lỗi chậm khi VPS bị giới hạn CPU và lỗi tải model qua proxy. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
+> **Có gì mới ở `v0.2.3`:**
+> - **Mặc định CPU-first trên mọi nền tảng** (`--gpu` / `VIENEU_DEVICE=gpu` là tuỳ chọn bật thêm; riêng Docker `:cuda12` bật sẵn `VIENEU_DEVICE=gpu`), đồng bộ bộ tham số tổng hợp cho CLI / HTTP API / `worker`.
+> - **Cảnh báo thông minh khi chạy model mặc định `base`** trên máy thiếu AVX2 (`kvm64`), RAM thấp (< 1.8 GB) hoặc khi truyền `--gpu` nhưng chưa đủ runtime GPU; tự định tuyến sang ONNX CUDA khi truyền `--gpu` trên máy đã cài `download --ort cuda --backend onnx`.
+> - Giữ trọn tốc độ CPU nhanh hơn 2–3× so với `v0.2.1` (nhanh hơn Python FP32 gốc trên Windows/Linux/macOS), RAM giảm gần một nửa, kẹp trần 16 luồng tự động cho CPU nhiều nhân. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 
@@ -26,21 +29,24 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 
 Tải gói cho máy của bạn từ [Releases](https://github.com/vuisme/VieNeu-TTS-Rust/releases/latest) (đã kèm 33 giọng và ONNX Runtime CPU):
 
-| Máy | Tệp | Tăng tốc có sẵn |
-| :--- | :--- | :--- |
-| Windows 10/11 x64 | `vieneu-windows-x86_64.zip` | CPU (GPU NVIDIA: xem ghi chú dưới bảng) |
-| Linux x64 (glibc 2.27+) | `vieneu-linux-x86_64.tar.gz` | CPU (GPU NVIDIA: xem ghi chú dưới bảng) |
-| Linux ARM64 (Ampere, Graviton…) | `vieneu-linux-arm64.tar.gz` | CPU |
-| macOS Apple Silicon | `vieneu-macos-arm64.tar.gz` | Metal GPU + Accelerate |
-| macOS Intel | `vieneu-macos-x86_64.tar.gz` | Accelerate |
-| Docker | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | xem [Docker](#9-docker) |
+| Máy | Tệp | Mặc định (0 cờ) | Tuỳ chọn GPU (`--gpu` / `VIENEU_DEVICE=gpu`) |
+| :--- | :--- | :--- | :--- |
+| Windows 10/11 x64 | `vieneu-windows-x86_64.zip` | Candle CPU (AVX2 / AVX-512) | ONNX CUDA sau `download --ort cuda --backend onnx` hoặc tự build `--features cuda` |
+| Linux x64 (glibc 2.27+) | `vieneu-linux-x86_64.tar.gz` | Candle CPU (AVX2 / AVX-512) | ONNX CUDA sau `download --ort cuda --backend onnx` hoặc Docker `:cuda12` |
+| Linux ARM64 (Ampere, Graviton…) | `vieneu-linux-arm64.tar.gz` | Candle CPU (NEON / dotprod) | – |
+| macOS Apple Silicon | `vieneu-macos-arm64.tar.gz` | Candle CPU (Accelerate + NEON) | **Apple Metal GPU (F16)** — thêm `--gpu` hoặc `VIENEU_DEVICE=gpu` |
+| macOS Intel | `vieneu-macos-x86_64.tar.gz` | Candle CPU (Accelerate + AVX2) | – *(chủ đích giữ CPU ổn định, không bật Metal trên iGPU Intel/AMD cũ)* |
+| Docker | `ghcr.io/vuisme/vieneu-tts-rust:latest` / `:cuda12` | `:latest` = CPU · `:cuda12` = **CUDA BF16** | `:cuda12` đặt sẵn `VIENEU_DEVICE=gpu` (xem [Docker](#9-docker)) |
 
-> **GPU NVIDIA:** tệp tải về cho Windows/Linux **không** build kèm Candle CUDA, nên engine Candle (mặc định) luôn chạy trên CPU dù máy có GPU. Muốn chạy GPU NVIDIA, chọn một trong ba cách:
-> - ONNX Runtime CUDA với chính tệp tải về: `vieneu download --ort cuda` rồi chạy kèm `--backend onnx`.
-> - Docker `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (Candle CUDA BF16, xem [Docker](#9-docker)).
-> - Tự build: `cargo build --release --features cuda --bin vieneu` (xem [mục 10](#10-cập-nhật--build-từ-mã-nguồn)).
->
-> `vieneu info` cho biết bản đang dùng hỗ trợ gì (dòng `Candle compiled`).
+> [!NOTE]
+> **Triết lý CPU-first & cách bật GPU khi cần:**
+> - Khi gõ lệnh mặc định không cờ (`vieneu speak`, `vieneu serve`, `vieneu worker`), chương trình luôn chạy **CPU-first** (nhanh, ổn định, không tốn VRAM, nhất quán trên mọi máy).
+> - **Bật GPU trên macOS Apple Silicon:** chỉ cần thêm `--gpu` (hoặc `export VIENEU_DEVICE=gpu`) — dùng thẳng **Apple Metal F16** đã tích hợp sẵn trong gói `macos-arm64`.
+> - **Bật GPU NVIDIA trên Windows/Linux** (chọn 1 trong 3 cách):
+>   1. **Dùng chính gói tải sẵn (ONNX CUDA):** chạy `vieneu download --ort cuda` + `vieneu download --backend onnx`, rồi thêm `--gpu` (khi có sẵn đồ thị ONNX + ORT CUDA, `--backend auto --gpu` sẽ tự định tuyến sang ONNX CUDA).
+>   2. **Docker `:cuda12` (Candle CUDA BF16):** kéo `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (đã đặt sẵn `VIENEU_DEVICE=gpu`; dành cho GPU NVIDIA Ampere trở lên: RTX 30xx/40xx/50xx/A100/L4, `sm >= 8.0`).
+>   3. **Tự biên dịch từ mã nguồn:** `cargo build --release --features cuda --bin vieneu` (hỗ trợ cả đời GPU Turing `sm_75` như RTX 20xx / T4), sau đó chạy kèm `--gpu` hoặc `VIENEU_DEVICE=gpu`.
+> - Nếu truyền `--gpu` nhưng máy thiếu driver/runtime GPU, chương trình sẽ **in `[cảnh báo]` cụ thể** ra `stderr` kèm hướng dẫn và tự lùi an toàn về CPU. Chạy `vieneu info` để kiểm tra chi tiết SIMD, RAM, GPU và model đã tải.
 
 **Linux / macOS** (đổi tên tệp theo máy; ví dụ dưới là Linux x64):
 
@@ -93,13 +99,22 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 
 ## 3. Chọn model
 
-| `--model` | Dùng khi | Chất lượng | Tải về | RAM khi chạy CPU |
+| `--model` | Dùng khi | Chất lượng & độ chính xác | Tải về | RAM khi chạy CPU |
 | :--- | :--- | :--- | :---: | :---: |
-| **`base`** *(mặc định)* | Muốn chất lượng gốc | 48 kHz, FP32 trên CPU, BF16 trên CUDA | ~343 MB | ~0.7 GB |
-| **`q8`** | Máy yếu, cần nhẹ và nhanh | 48 kHz, lượng tử Q8_0 (1 file `.gguf`) | ~186 MB | ~0.5 GB |
-| **`nano`** | VPS 1–2 vCPU / 1 GB RAM | 24 kHz, 11 giọng riêng, cần ONNX Runtime | ~285 MB | ~0.36 GB |
-| **`enhanced`** | Muốn giọng tự nhiên hơn | 48 kHz, bản tinh chỉnh (repo gated) | ~585 MB | – |
+| **`base`** *(mặc định ưu tiên)* | Chất lượng giọng gốc tốt nhất trên PC / Mac / Server (RAM ≥ 2 GB, có AVX2) | 48 kHz · FP32 trên CPU · F16 trên Metal · BF16/F16 trên CUDA | ~343 MB | ~0.7 GB |
+| **`q8`** | Máy RAM thấp (< 2 GB), VPS KVM thiếu AVX2 (có SSSE3), hoặc ARM64 cần nhanh & nhẹ | 48 kHz · lượng tử Q8_0 (1 file 179 MiB GGUF + từ điển) | ~186 MB | ~0.45–0.5 GB |
+| **`nano`** | VPS siêu nhỏ 1–2 vCPU / 1 GB RAM | 24 kHz · 11 giọng riêng, chỉ chạy CPU qua ONNX Runtime | ~285 MB | ~0.36 GB |
+| **`enhanced`** | Muốn giọng tự nhiên/biểu cảm hơn nữa | 48 kHz · bản tinh chỉnh (repo gated) | ~585 MB | ~0.7 GB |
 | `--hf-repo owner/repo` | Model fine-tune của cộng đồng | tự nhận diện `.safetensors` / `.gguf` / ONNX / Nano | tuỳ repo | – |
+
+> [!IMPORTANT]
+> **Luồng mặc định ưu tiên `base` & cảnh báo tự động theo phần cứng:**
+> - Khi không truyền `--model`, cả `vieneu download` lẫn `vieneu speak`/`serve` đều ưu tiên **`base`** để đảm bảo chất lượng giọng gốc 48 kHz tốt nhất *(nếu bạn chưa tải `base` mà chỉ tải `q8`, chương trình vẫn tự nhận file `q8` trong `models/vieneu-tts-v3-turbo/gguf/`)*.
+> - Chương trình sẽ **tự phát hiện và in `[cảnh báo]` ra `stderr`** kèm lệnh chuyển đổi nếu chạy `base` trên môi trường chưa thuận lợi:
+>   - **RAM thấp (< 1.8 GB tổng hoặc < 800 MB trống):** gợi ý chuyển sang `--model q8` (~450 MB RAM) hoặc `--model nano` (~360 MB RAM).
+>   - **CPU x86_64 thiếu `AVX2+FMA`** *(thường gặp trên VPS KVM cấu hình `kvm64` / `x86-64-v2`)*: cảnh báo `base` FP32 đang chạy nhân vô hướng chậm hơn ~2–3× và gợi ý chuyển sang `--model q8` (có tăng tốc SIMD `SSSE3`) hoặc bật `host-passthrough`.
+>   - **Thiếu `base` nhưng trên máy đã có sẵn `nano` hoặc `enhanced`:** báo rõ tên model đã có sẵn để thêm `--model nano` / `VIENEU_MODEL=nano` ngay.
+> - Đặt `VIENEU_MODEL=q8` (hoặc `nano`) để **cả `vieneu download` lẫn `vieneu speak`/`serve`** cùng dùng model đó mà không cần lặp lại `--model`.
 
 ```bash
 ./vieneu download                                  # base
@@ -129,9 +144,11 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 ./vieneu speak --model ./models/user--vieneu-finetune -v hai_dang -t "Model tự train." -o ft.wav
 ./vieneu speak --model nano -v minh_quan --steps 8 -t "Bản Nano 24 kHz." -o nano.wav
 
-# Chọn backend / thiết bị
-./vieneu speak --backend onnx -v hai_dang -t "Chạy bằng ONNX Runtime." -o o.wav   # mặc định: auto (ưu tiên Candle)
-./vieneu speak --cpu -v hai_dang -t "Ép chạy CPU dù có GPU." -o cpu.wav
+# Chọn thiết bị / backend (mặc định: CPU-first & Candle thuần Rust)
+./vieneu speak --gpu -v hai_dang -t "Bật GPU (Metal trên Mac M-series / CUDA nếu có)." -o gpu.wav
+./vieneu speak --backend onnx -v hai_dang -t "Chạy bằng ONNX Runtime CPU." -o o.wav
+./vieneu speak --backend onnx --gpu -v hai_dang -t "Chạy ONNX CUDA (sau download --ort cuda)." -o oc.wav
+./vieneu speak --cpu -v hai_dang -t "Ép chạy CPU (ghi đè VIENEU_DEVICE=gpu)." -o cpu.wav
 
 # Tiện ích
 ./vieneu voices --region Nam --gender nu        # lọc giọng; --json để xuất JSON
@@ -208,7 +225,7 @@ echo '{"id":"1","directory":"/tmp/out","scenes":[{"narration":"Xin chào.","voic
   | ./vieneu worker --model q8
 ```
 
-- Request: `directory` (thư mục ghi `scene-<n>.wav`, phải tồn tại), `scenes` (1–60 phần tử `{narration, voice?}`, mỗi đoạn ≤ 600 ký tự), `voice` mặc định, `outputOffset`, `stream`, `referenceAudio` (đường dẫn mẫu để nhân bản), `voiceProfile` (hồ sơ `.json`), `options` (tham số ở bảng trên, thêm `threads` 0–16 chỉ có tác dụng ở request nạp model). `{"action":"unload"}` giải phóng model ngay.
+- Request: `directory` (thư mục ghi `scene-<n>.wav`, phải tồn tại), `scenes` (1–60 phần tử `{narration, voice?}`, mỗi đoạn ≤ 600 ký tự), `voice` mặc định, `outputOffset`, `stream`, `referenceAudio` (đường dẫn mẫu để nhân bản), `voiceProfile` (hồ sơ `.json`), `options` (tham số ở bảng trên; `threads` 0–16 trong JSON chỉ áp dụng cho session ONNX lúc nạp model — với backend mặc định Candle hãy truyền `--threads <N>` khi khởi chạy `vieneu worker`). `{"action":"unload"}` giải phóng model ngay.
 - Sự kiện: `loading`, `loaded`, `scene` (xong một đoạn), `audio` (khi `stream`: PCM base64 từng phần), `timing`, `complete`, `error`, `unloaded`.
 
 ---
@@ -251,17 +268,19 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 
 | Biến môi trường | Mặc định | Ý nghĩa |
 | :--- | :---: | :--- |
-| `VIENEU_MODEL` | `base` | Model mặc định (`base`, `q8`, `nano`, `enhanced`, đường dẫn thư mục hoặc `.gguf`) |
-| `VIENEU_BACKEND` | `auto` | `auto` (ưu tiên Candle) · `candle` · `onnx` |
+| `VIENEU_DEVICE` | `cpu` | Thiết bị mặc định: `cpu` (CPU-first) · `gpu` / `cuda` / `metal` (bật GPU; Docker `:cuda12` đặt sẵn `gpu`) |
+| `VIENEU_MODEL` | `base` | Model mặc định cho mọi lệnh kể cả `download` (`base`, `q8`, `nano`, `enhanced`, đường dẫn thư mục hoặc `.gguf`) |
+| `VIENEU_BACKEND` | `auto` | `auto` (ưu tiên Candle; tự sang ONNX CUDA khi có `--gpu` + ORT CUDA) · `candle` · `onnx` |
 | `VIENEU_HOME` | cạnh file chạy | Thư mục chứa `models/`, `voices/`, `runtime/` |
 | `VIENEU_IDLE_TIMEOUT` | `20` | Giây nhàn rỗi trước khi giải phóng model (`0` = giữ luôn) |
 | `VIENEU_API_KEY` | – | Khoá `Bearer` cho HTTP API |
 | `HF_TOKEN` · `HF_ENDPOINT` | – | Token HuggingFace (model gated) · mirror HuggingFace |
 | `HTTPS_PROXY` · `ALL_PROXY` · `NO_PROXY` · `SSL_CERT_FILE` | – | Tải model qua proxy HTTP hoặc SOCKS5 (`socks5h://`) / chứng chỉ của proxy |
-| `CANDLE_NUM_THREADS` | tự động | Số luồng CPU (tương đương `--threads`; `--threads` thắng nếu đặt cả hai); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`) |
-| `VIENEU_KERNEL_THREADS` | số CPU được cấp | Số luồng của kernel giải mã từng token |
+| `CANDLE_NUM_THREADS` | tự động (≤ 16) | Số luồng CPU (tương đương `--threads`; `--threads` thắng nếu đặt cả hai); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`, tự kẹp tối đa 16 luồng) |
+| `VIENEU_KERNEL_THREADS` | tự động (≤ 16) | Số luồng của kernel giải mã từng token |
 | `VIENEU_HOST_KERNELS` | `1` | `0` = tắt kernel CPU tối ưu, quay về đồ thị Candle gốc (để đối chiếu/gỡ lỗi) |
 | `VIENEU_KERNEL_SPIN_US` | `100` | Số µs luồng kernel chờ quay trước khi ngủ |
+| `VIENEU_SUPPRESS_WARNINGS` | – | `1` = tắt các dòng `[cảnh báo]` phần cứng/RAM/GPU in ra `stderr` |
 | `VIENEU_PROFILE` | – | `1` = in thời gian từng giai đoạn (prefill, decode, codec…) |
 | `ORT_DYLIB_PATH` · `VIENEU_FFMPEG_PATH` | tự dò | Đường dẫn thư viện ONNX Runtime / `ffmpeg` nếu đặt ở chỗ khác |
 | `VIENEU_VOICES_JSON` · `VIENEU_NANO_VOICES_JSON` | tự dò | Danh mục giọng có sẵn tuỳ chỉnh |
@@ -276,7 +295,7 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 
 ## 9. Docker
 
-Image dựng sẵn trên GHCR (có `ffmpeg`, healthcheck): `:latest` (CPU, amd64 + arm64) và `:cuda12` (NVIDIA, CUDA 12 + Candle BF16).
+Image dựng sẵn trên GHCR (có `ffmpeg`, healthcheck): `:latest` (CPU-first, `amd64` + `arm64`) và `:cuda12` (đặt sẵn `VIENEU_DEVICE=gpu`, CUDA 12 + Candle BF16 cho GPU NVIDIA Ampere trở lên — RTX 30xx/40xx/50xx/A100/L4, `sm >= 8.0`; card cũ hơn như RTX 20xx / Tesla T4 dùng `--backend onnx` hoặc tự build từ mã nguồn).
 
 ```bash
 curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml

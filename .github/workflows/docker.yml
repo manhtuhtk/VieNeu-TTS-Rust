@@ -117,6 +117,7 @@ jobs:
             BUILDER_IMAGE=${{ matrix.builder_image }}
             RUNTIME_IMAGE=${{ matrix.runtime_image }}
             ORT_FLAVOR=${{ matrix.flavor }}
+            VIENEU_DEVICE=${{ matrix.flavor == 'cpu' && 'cpu' || 'gpu' }}
             CUDA_COMPUTE_CAP=80
           cache-from: type=gha,scope=docker-${{ matrix.flavor }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.flavor }}

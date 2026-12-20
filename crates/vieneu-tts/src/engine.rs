@@ -2981,6 +2981,9 @@ impl VieNeuEngine {
                 &mut default_voice,
             )?;
             let nano = OnnxV3NanoEngine::load(root, checkpoint_path, effective_threads)?;
+            if want_cuda {
+                crate::ort_runtime::emit_gpu_fallback_warning_once(false, true);
+            }
             let sr = nano.sample_rate;
             return Ok(Self {
                 root: root.to_path_buf(),
@@ -3097,19 +3100,32 @@ impl VieNeuEngine {
         };
         let onnx_codec_ok = onnx_codec_files_ready(&codec_dir);
 
+        let onnx_cuda_ready = want_cuda
+            && !crate::candle_v3_turbo::candle_has_compiled_gpu()
+            && !explicit_gguf_file
+            && dir_gguf.is_none()
+            && onnx_sub.is_some()
+            && onnx_codec_ok
+            && has_cuda_onnx_provider(root);
+
         let use_candle = match backend {
             BackendPreference::Candle => true,
             BackendPreference::Onnx => false,
             BackendPreference::Auto => {
-                explicit_gguf_file
-                    || (has_safetensors && candle_moss_dir.is_some())
-                    || dir_gguf.is_some()
-                    || !(onnx_sub.is_some() && onnx_codec_ok)
+                if onnx_cuda_ready {
+                    false
+                } else {
+                    explicit_gguf_file
+                        || (has_safetensors && candle_moss_dir.is_some())
+                        || dir_gguf.is_some()
+                        || !(onnx_sub.is_some() && onnx_codec_ok)
+                }
             }
         };
 
         if use_candle {
-            let (model, codec, cfg_raw, tok_raw) = if explicit_gguf_file || dir_gguf.is_some() {
+            let is_gguf = explicit_gguf_file || dir_gguf.is_some();
+            let (model, codec, cfg_raw, tok_raw) = if is_gguf {
                 let gguf_path = if explicit_gguf_file {
                     checkpoint_path.to_path_buf()
                 } else {
@@ -3128,8 +3144,31 @@ impl VieNeuEngine {
                             checkpoint_path.display()
                         ));
                     }
+                    let mut installed_alt: Vec<&str> = Vec::new();
+                    if default_nano_checkpoint_dir(root)
+                        .join("vector_estimator.onnx")
+                        .is_file()
+                    {
+                        installed_alt.push("nano");
+                    }
+                    let enh_dir = default_enhanced_checkpoint_dir(root);
+                    if enh_dir.join("update").join("model.safetensors").is_file()
+                        || enh_dir.join("model.safetensors").is_file()
+                        || resolve_onnx_turbo_subdir(&enh_dir).is_some()
+                    {
+                        installed_alt.push("enhanced");
+                    }
+                    let alt_hint = if installed_alt.is_empty() {
+                        String::new()
+                    } else {
+                        let first = installed_alt[0];
+                        format!(
+                            " (Phát hiện trên máy đã có sẵn model `{}` — thêm `--model {first}` hoặc đặt `VIENEU_MODEL={first}` để dùng ngay.)",
+                            installed_alt.join("`, `")
+                        )
+                    };
                     return Err(format!(
-                        "Chưa tải model Pure-Rust Candle (.safetensors) tại {}. Hãy chạy: vieneu download (hoặc dùng `--backend onnx` nếu bạn chỉ có bản ONNX cũ).",
+                        "Chưa tải model Pure-Rust Candle (.safetensors) tại {}. Hãy chạy: vieneu download (hoặc dùng `--backend onnx` nếu bạn chỉ có bản ONNX cũ).{alt_hint}",
                         checkpoint_path.display()
                     ));
                 }
@@ -3144,6 +3183,17 @@ impl VieNeuEngine {
                 let codec = MossAudioCodec::load_from_dir(&moss_dir, &model.device)?;
                 (model, codec, cfg_raw, tok_raw)
             };
+
+            let on_gpu = matches!(
+                model.device,
+                candle_core::Device::Cuda(_) | candle_core::Device::Metal(_)
+            );
+            if want_cuda && !on_gpu {
+                crate::ort_runtime::emit_gpu_fallback_warning_once(false, false);
+            }
+            if !on_gpu && !is_gguf {
+                crate::ort_runtime::emit_base_env_warnings_once(true, false);
+            }
 
             let cfg = VieNeuConfig::from_json_str(&cfg_raw)?;
             let tokenizer = VieNeuTokenizer::from_json_str(&tok_raw)?;
@@ -3216,6 +3266,12 @@ impl VieNeuEngine {
         let tokenizer = VieNeuTokenizer::from_file(&onnx_dir.join("tokenizer.json"))?;
 
         let use_cuda = want_cuda && has_cuda_onnx_provider(root);
+        if want_cuda && !use_cuda {
+            crate::ort_runtime::emit_gpu_fallback_warning_once(true, false);
+        }
+        if !use_cuda {
+            crate::ort_runtime::emit_base_env_warnings_once(true, true);
+        }
         let backend_label = if use_cuda {
             "ONNX / CUDA / FP32".to_string()
         } else {
@@ -6698,6 +6754,9 @@ pub async fn download_models_with_options(
         .map_err(|e| format!("Không tạo được thư mục models: {e}"))?;
 
     let use_onnx_turbo = opts.backend == BackendPreference::Onnx;
+    if opts.include_base || opts.include_enhanced {
+        crate::ort_runtime::emit_base_env_warnings_once(true, use_onnx_turbo);
+    }
 
     // Guardrail: `enhanced` is a Gated Repo on HuggingFace; require HF_TOKEN if missing locally.
     if opts.include_enhanced {

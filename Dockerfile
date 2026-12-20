@@ -4,6 +4,7 @@ ARG BUILDER_IMAGE=ubuntu:24.04
 ARG RUNTIME_IMAGE=ubuntu:24.04
 ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
+ARG VIENEU_DEVICE=cpu
 ARG CUDA_COMPUTE_CAP=80
 
 # -----------------------------------------------------------------------------
@@ -17,6 +18,7 @@ ARG BUILDARCH
 ARG TARGETARCH
 ARG ORT_VERSION=1.31.1
 ARG ORT_FLAVOR=cpu
+ARG VIENEU_DEVICE=cpu
 ARG CUDA_COMPUTE_CAP=80
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -97,6 +99,8 @@ RUN set -eu; \
 # -----------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
 
+ARG VIENEU_DEVICE=cpu
+
 LABEL org.opencontainers.image.title="VieNeu-TTS-Rust" \
       org.opencontainers.image.description="Pure-Rust VieNeu-TTS v3 Turbo 48 kHz Vietnamese TTS & Zero-Shot Voice Cloning (CLI & OpenAI HTTP API)" \
       org.opencontainers.image.source="https://github.com/vuisme/VieNeu-TTS-Rust" \
@@ -105,6 +109,7 @@ LABEL org.opencontainers.image.title="VieNeu-TTS-Rust" \
 
 ENV DEBIAN_FRONTEND=noninteractive \
     VIENEU_HOME=/app \
+    VIENEU_DEVICE=${VIENEU_DEVICE} \
     VIENEU_IDLE_TIMEOUT=20
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

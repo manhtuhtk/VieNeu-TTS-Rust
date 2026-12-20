@@ -4,16 +4,28 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
-## [Chưa phát hành]
+## [0.2.3] - 2026-12-21
 
-### Đồng bộ tham số CLI / HTTP API / worker
+### Triết lý CPU-first mặc định & Cảnh báo phần cứng thông minh
+- **Mặc định CPU-first trên mọi nền tảng (Windows, Linux, macOS Intel & Apple Silicon):** chạy không cờ (`vieneu speak`, `stream`, `serve`, `worker`, `clone`) luôn chạy trên **CPU** nhất quán, không chiếm VRAM. Tăng tốc GPU được bật tường minh qua cờ **`--gpu` / `--cuda` / `--device gpu`** hoặc biến môi trường **`VIENEU_DEVICE=gpu`**. Riêng Docker image **`:cuda12`** (và dịch vụ `vieneu-gpu` trong `docker-compose.yml`) đặt sẵn `VIENEU_DEVICE=gpu`.
+- **Tự định tuyến `--backend auto --gpu` sang ONNX CUDA:** trên các gói binary tải sẵn Windows/Linux (Candle chỉ biên dịch CPU), nếu máy đã có sẵn đồ thị ONNX và ONNX Runtime CUDA (`vieneu download --ort cuda` + `vieneu download --backend onnx`), truyền `--gpu` sẽ tự động chuyển sang `ONNX / CUDA / FP32` thay vì kẹt trên Candle CPU.
+- **Cảnh báo cụ thể ra `stderr` (không làm bẩn `stdout` / `--raw-stdout` / JSON `worker`):**
+  - Cảnh báo chi tiết kèm lệnh khắc phục khi truyền `--gpu` / `VIENEU_DEVICE=gpu` nhưng thiết bị/runtime GPU chưa sẵn sàng và phải lùi về CPU (tách riêng hướng dẫn cho Windows/Linux, macOS ARM64, macOS Intel, ONNX và `nano`).
+  - Cảnh báo khi tải hoặc nạp model mặc định **`base`** (FP32) trên máy RAM thấp (< 1.8 GB tổng hoặc < 800 MB trống; có đọc giới hạn cgroup Docker/K8s trên Linux) hoặc CPU `x86_64` thiếu `AVX2+FMA` (VPS KVM `kvm64` / `x86-64-v2`), gợi ý rõ cách chuyển sang `--model q8` (SIMD `SSSE3`, ~450 MB RAM) hoặc `--model nano` (~360 MB RAM).
+  - Gợi ý trực tiếp khi thiếu `base` nhưng trên máy đã tải sẵn `nano` hoặc `enhanced`. Có thể tắt cảnh báo qua `VIENEU_SUPPRESS_WARNINGS=1`.
+- **`vieneu info`** hiển thị thêm thiết bị mặc định (`CPU-first` / `GPU`), tập lệnh SIMD phát hiện được (`AVX-512` / `AVX2+FMA` / `SSSE3` / `ARM NEON + dotprod`), số luồng tự động và RAM trống/tổng.
+- **Trần luồng CPU tự động (`<= 16`):** khi không đặt `--threads` hay `CANDLE_NUM_THREADS`, Candle và kernel decode tự kẹp tối đa **16 luồng** (tránh nghẽn E-core / đồng bộ NUMA trên PC 28–32 luồng và server 64–128 luồng, đồng thời giữ nguyên hiệu năng tối đa trên máy 1–16 luồng).
+
+### Sửa lỗi & Đồng nhất CLI / HTTP API / worker
+- **`vieneu download` nay tôn trọng `VIENEU_MODEL` và `VIENEU_BACKEND`** khi không truyền `--model` / `--backend` trên dòng lệnh (khớp hoàn toàn với `speak`, `serve`, `worker`).
+- **`vieneu clone --auto-download`** tự bật `--with-clone` để tải kèm `speaker_encoder.onnx`, `denoiser.onnx` và ONNX Runtime khi còn thiếu.
 - **Một bộ tham số tổng hợp dùng chung** cho CLI, HTTP API và `worker`, cùng tên, cùng khoảng giá trị; giá trị ngoài khoảng được kẹp về biên, giá trị sai kiểu bị từ chối (bảng đầy đủ trong README mục 5).
 - **`vieneu serve` / `vieneu worker` nay dùng các cờ `--temp`, `--top-k`, `--seed`, `--no-denoise`, `--steps`…** làm giá trị mặc định (trước đây nhận rồi bỏ qua); request ghi đè được. `worker` dùng `--threads` khi request không đặt `options.threads`.
 - **HTTP API:** thêm `speed` (chuẩn OpenAI) và `steps` / `cfg` / `sway` cho model `nano`, cùng `babble_retries`, `repetition_window`, `max_new_frames`. Header `X-VieNeu-Warning` khi `speed` không có tác dụng (model Turbo), `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac`.
 - `/v1/audio/clone` và `/v1/voices/clone` nhận cùng một bộ trường ở cả JSON lẫn multipart; tệp mẫu ở trường `audio`, `file` hoặc `ref`.
 - **worker:** nhận cả tên trường snake_case (như HTTP API) lẫn camelCase cũ; `maxChars` 60–400 như nơi khác; `seed` nhận mọi số nguyên ≥ 0; dùng được giọng clone đã lưu (`voices/<id>.json`) và tên giọng OpenAI.
-- **CLI:** `-v alloy` / `nova`… như HTTP API; thêm `--rep-window`, `--max-new-frames`; `vieneu <lệnh> --help` in tuỳ chọn riêng từng lệnh; `--help` liệt kê đủ tham số; `--version` in `VieNeu-TTS-Rust v…`.
-- Thư viện: thêm `vieneu_tts::synth_opts` (`SynthOverrides`, ánh xạ giọng OpenAI, đọc giọng đã lưu) và `run_worker_stdio_with_config`.
+- **CLI:** `-v alloy` / `nova`… như HTTP API; thêm `--device <cpu|gpu>`, `--rep-window`, `--max-new-frames`; `vieneu <lệnh> --help` in tuỳ chọn riêng từng lệnh; `--help` liệt kê đủ tham số; `--version` in `VieNeu-TTS-Rust v…`.
+- Thư viện: thêm `vieneu_tts::synth_opts` (`SynthOverrides`, ánh xạ giọng OpenAI, đọc giọng đã lưu), `run_worker_stdio_with_config`, `parse_device_preference_str`, `resolve_default_want_gpu_from_env`, `detect_system_memory_mb`, `host_simd_label`, `candle_has_compiled_gpu`, và bộ hàm cảnh báo phần cứng.
 
 ## [0.2.2] - 2026-12-20
 

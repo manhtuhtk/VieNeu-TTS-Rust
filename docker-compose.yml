@@ -18,9 +18,11 @@ services:
     ports:
       - "${VIENEU_PORT:-8080}:8080"
     environment:
+      # CPU-first mặc định (`cpu`); dịch vụ GPU riêng ở dưới đặt sẵn `gpu`
+      VIENEU_DEVICE: ${VIENEU_DEVICE:-cpu}
       # Backend mặc định `auto` (ưu tiên Candle thuần Rust; đổi `onnx` nếu muốn chạy ONNX v3-Turbo)
       VIENEU_BACKEND: ${VIENEU_BACKEND:-auto}
-      # Model mặc định `base` (Candle .safetensors mở); hỗ trợ `q8` (GGUF 179 MB), `nano` (24 kHz VPS siêu nhẹ), `enhanced` (cần HF_TOKEN)
+      # Model mặc định `base` (Candle .safetensors mở); hỗ trợ `q8` (GGUF ~186 MB), `nano` (24 kHz VPS siêu nhẹ), `enhanced` (cần HF_TOKEN)
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
       # Tự giải phóng model khỏi RAM sau 20 giây nhàn rỗi; đặt 0 để giữ nóng liên tục
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
@@ -49,12 +51,14 @@ services:
     #     BUILDER_IMAGE: nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
     #     RUNTIME_IMAGE: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
     #     ORT_FLAVOR: cuda12
+    #     VIENEU_DEVICE: gpu
     #     CUDA_COMPUTE_CAP: 80
     container_name: vieneu-tts-gpu
     restart: unless-stopped
     ports:
       - "${VIENEU_PORT:-8080}:8080"
     environment:
+      VIENEU_DEVICE: ${VIENEU_DEVICE:-gpu}
       VIENEU_BACKEND: ${VIENEU_BACKEND:-auto}
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}

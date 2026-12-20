@@ -50,6 +50,49 @@ fn simd_level() -> Simd {
     })
 }
 
+/// Human-readable label for the highest host SIMD path detected at runtime.
+pub fn host_simd_label() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match simd_level() {
+            Simd::Avx512 => "AVX-512",
+            Simd::Avx2Fma => "AVX2+FMA",
+            Simd::Generic => {
+                if q8_ssse3() {
+                    "SSSE3 (thiếu AVX2+FMA)"
+                } else {
+                    "Generic scalar (thiếu AVX2/SSSE3)"
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            "ARM NEON + dotprod"
+        } else {
+            "ARM NEON"
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "Generic"
+    }
+}
+
+/// True on `x86_64` hosts that lack `AVX2 + FMA` (e.g. KVM `kvm64` / `x86-64-v2`),
+/// where dense FP32 decode kernels fall back to the scalar generic loop.
+pub fn x86_missing_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Whether the host kernels may replace Candle graphs for CPU decode steps (also with the
 /// `accelerate` feature: Accelerate only speeds up the batched prefill matmuls, while the
 /// per-token GEMVs dominate decode). `VIENEU_HOST_KERNELS=0` forces the
@@ -86,11 +129,21 @@ pub fn set_kernel_threads(threads: usize) {
     THREADS_OVERRIDE.store(threads, Ordering::Relaxed);
 }
 
+/// Upper cap for automatic Candle / host-kernel thread sizing when no explicit `--threads`
+/// or thread env var is given. Keeps 1–16 vCPU VMs & laptops using all logical CPUs while
+/// preventing hybrid 28–32T desktops and 64–128T NUMA servers from oversubscribing tiny GEMVs.
+pub const MAX_AUTO_KERNEL_THREADS: usize = 16;
+
+/// Automatic Candle / host-kernel thread count: all usable logical CPUs capped at 16.
+pub fn auto_candle_threads() -> usize {
+    usable_cpus().min(MAX_AUTO_KERNEL_THREADS).max(1)
+}
+
 /// Number of threads (caller included) the kernels split large GEMVs over: an explicit
-/// [`set_kernel_threads`] / `VIENEU_KERNEL_THREADS`, else every CPU this process may use,
-/// SMT siblings included: on 2-core / 4-thread cloud VMs one thread per logical CPU was
-/// measured up to 1.45x faster than one per physical core (the pool never blocks the caller
-/// on a descheduled worker, so extra threads cost little when they do not help).
+/// [`set_kernel_threads`] / `VIENEU_KERNEL_THREADS`, else [`auto_candle_threads`] (`usable_cpus().min(16)`):
+/// on 2-core / 4-thread cloud VMs one thread per logical CPU was measured up to 1.45x faster
+/// than one per physical core, while capping at 16 avoids E-core / NUMA sync overhead on
+/// many-core workstations and servers.
 pub fn kernel_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -105,7 +158,7 @@ pub fn kernel_threads() -> usize {
         {
             return n;
         }
-        usable_cpus()
+        auto_candle_threads()
     })
 }
 

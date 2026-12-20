@@ -483,15 +483,15 @@ pub fn configure_candle_threads(threads: usize) {
             .filter(|n| *n > 0)
     };
     // Thread count every pool should agree on: explicit flag, else what the user already
-    // configured, else the CPUs this process may actually use.
+    // configured, else the CPUs this process may actually use (capped at 16 automatically).
     let explicit = if threads > 0 {
         Some(threads)
     } else {
         env_threads("CANDLE_NUM_THREADS").or_else(|| env_threads("RAYON_NUM_THREADS"))
     };
-    let n = explicit.unwrap_or_else(crate::fast_f32::usable_cpus);
+    let n = explicit.unwrap_or_else(crate::fast_f32::auto_candle_threads);
     // The host decode kernels follow an explicit count; otherwise they size themselves
-    // from the usable CPUs (`fast_f32::kernel_threads`).
+    // from `fast_f32::auto_candle_threads()`.
     crate::fast_f32::set_kernel_threads(explicit.unwrap_or(0));
     let put = |key: &str, val: String, force: bool| {
         if force || std::env::var_os(key).is_none() {
@@ -1175,5 +1175,358 @@ pub fn trim_process_memory() {
         unsafe {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
+    }
+}
+
+// ============================================================================
+// 5. CPU-First Device Preference, System Memory Detection & Runtime Warnings
+// ============================================================================
+
+/// Parses a device selection label (`cpu`, `gpu`, `cuda`, `metal`, `0`/`1`, `false`/`true`).
+/// Empty string defaults to `false` (CPU-first).
+pub fn parse_device_preference_str(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "cpu" | "0" | "false" | "off" => Ok(false),
+        "gpu" | "cuda" | "metal" | "1" | "true" | "on" => Ok(true),
+        other => Err(format!(
+            "Giá trị thiết bị `{other}` không hợp lệ (hỗ trợ: `cpu` [mặc định], `gpu`, `cuda`, `metal`)."
+        )),
+    }
+}
+
+/// Resolves the default GPU opt-in state from `VIENEU_DEVICE` (defaults to `false` = CPU-first).
+pub fn resolve_default_want_gpu_from_env() -> bool {
+    let Ok(raw) = std::env::var("VIENEU_DEVICE") else {
+        return false;
+    };
+    match parse_device_preference_str(&raw) {
+        Ok(want_gpu) => want_gpu,
+        Err(msg) => {
+            if !warnings_suppressed() {
+                eprintln!("[cảnh báo] Biến môi trường VIENEU_DEVICE: {msg} Đang chạy mặc định trên CPU.");
+            }
+            false
+        }
+    }
+}
+
+fn warnings_suppressed() -> bool {
+    matches!(
+        std::env::var("VIENEU_SUPPRESS_WARNINGS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+/// Best-effort detection of `(total_mb, available_mb)` physical RAM (accounting for Linux
+/// cgroup memory limits when running inside Docker / Kubernetes containers).
+pub fn detect_system_memory_mb() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: `dw_length` is initialized to the exact struct size as required by Win32.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 && st.ull_total_phys > 0 {
+            return Some((
+                st.ull_total_phys / (1024 * 1024),
+                st.ull_avail_phys / (1024 * 1024),
+            ));
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total_kb: Option<u64> = None;
+        let mut avail_kb: Option<u64> = None;
+        let mut free_kb: u64 = 0;
+        let mut buffers_kb: u64 = 0;
+        let mut cached_kb: u64 = 0;
+        for line in raw.lines() {
+            let mut parts = line.split_whitespace();
+            let key = parts.next().unwrap_or("");
+            let val = parts.next().and_then(|s| s.parse::<u64>().ok());
+            match (key, val) {
+                ("MemTotal:", Some(v)) => total_kb = Some(v),
+                ("MemAvailable:", Some(v)) => avail_kb = Some(v),
+                ("MemFree:", Some(v)) => free_kb = v,
+                ("Buffers:", Some(v)) => buffers_kb = v,
+                ("Cached:", Some(v)) => cached_kb = v,
+                _ => {}
+            }
+        }
+        let mut total_bytes = total_kb?.saturating_mul(1024);
+        let mut avail_bytes = avail_kb
+            .unwrap_or_else(|| free_kb.saturating_add(buffers_kb).saturating_add(cached_kb))
+            .saturating_mul(1024);
+
+        // Honour container cgroup v2 or v1 memory limits when finite (< 1 PiB).
+        const MAX_SANE_LIMIT: u64 = 1u64 << 50;
+        let cg_limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .filter(|&lim| lim > 0 && lim < MAX_SANE_LIMIT);
+        if let Some(lim) = cg_limit {
+            if lim < total_bytes {
+                total_bytes = lim;
+                let cg_used = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .or_else(|| {
+                        std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(0);
+                avail_bytes = avail_bytes.min(lim.saturating_sub(cg_used));
+            }
+        }
+        Some((total_bytes / (1024 * 1024), avail_bytes / (1024 * 1024)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int};
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> c_int;
+        }
+        let mut mem_bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: NUL-terminated ASCII sysctl key writing into a stack-allocated u64.
+        let rc = unsafe {
+            sysctlbyname(
+                b"hw.memsize\0".as_ptr().cast::<c_char>(),
+                (&mut mem_bytes as *mut u64).cast::<c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && mem_bytes > 0 {
+            let mb = mem_bytes / (1024 * 1024);
+            Some((mb, mb))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Formats actionable runtime warnings when running/downloading the default dense FP32 model
+/// (`base` / `enhanced`) on low-RAM or non-AVX2 x86_64 hosts.
+pub fn format_base_env_warnings(
+    is_dense_fp32: bool,
+    is_onnx: bool,
+    mem_mb: Option<(u64, u64)>,
+    x86_no_avx2: bool,
+) -> Vec<String> {
+    if !is_dense_fp32 {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if let Some((total_mb, avail_mb)) = mem_mb {
+        let min_avail = if is_onnx { 1350 } else { 800 };
+        if total_mb < 1800 || avail_mb < min_avail {
+            let est = if is_onnx { "~1.3 GB" } else { "~700–900 MB" };
+            warnings.push(format!(
+                "[cảnh báo] Bộ nhớ RAM khả dụng thấp (~{avail_mb} MB / tổng {total_mb} MB) cho model FP32 mặc định `base` (cần {est} RAM). Nếu máy chậm hoặc tràn bộ nhớ (OOM), hãy chuyển sang `--model q8` (~450 MB RAM: `vieneu download --model q8`) hoặc `--model nano` (~360 MB RAM: `vieneu download --model nano`)."
+            ));
+        }
+    }
+    if !is_onnx && x86_no_avx2 {
+        warnings.push(
+            "[cảnh báo] CPU x86_64 hiện tại không hỗ trợ tập lệnh AVX2+FMA (thường gặp trên VPS KVM cấu hình `kvm64` / `x86-64-v2`), khiến model `base` FP32 chạy nhân vô hướng chậm hơn ~2–3×. Khuyến nghị: dùng `--model q8` (hỗ trợ SIMD SSSE3 nhanh hơn nhiều: `vieneu download --model q8`) hoặc bật CPU `host-passthrough` trên VPS."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// Formats an explicit warning when the user opted into GPU (`--gpu` / `--cuda` / `VIENEU_DEVICE=gpu`)
+/// and execution fell back to CPU.
+pub fn format_gpu_fallback_warning(
+    target_os: &str,
+    target_arch: &str,
+    used_onnx: bool,
+    is_nano: bool,
+    candle_gpu_compiled: bool,
+) -> String {
+    if is_nano {
+        return "[cảnh báo] Model `nano` (24 kHz siêu nhẹ) được thiết kế chuyên cho CPU nên bỏ qua `--gpu`; đang chạy trên ONNX CPU."
+            .to_string();
+    }
+    if used_onnx {
+        return "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) trên backend ONNX nhưng chưa sẵn sàng CUDAExecutionProvider; đang lùi về ONNX CPU. Hãy chạy `vieneu download --ort cuda` và đảm bảo đã cài CUDA 12/13 + cuDNN 9 (kiểm tra bằng `vieneu info`)."
+            .to_string();
+    }
+    match (target_os, target_arch) {
+        ("macos", "x86_64") => {
+            "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) nhưng bản macOS Intel không bật GPU Metal cho Candle (tránh lỗi shader trên iGPU Intel / AMD cũ); đang chạy tối ưu trên CPU (Accelerate + SIMD)."
+                .to_string()
+        }
+        ("macos", "aarch64") => {
+            if candle_gpu_compiled {
+                "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) nhưng không khởi tạo được Apple Metal; đang lùi về chạy CPU (Accelerate). Kiểm tra lại bằng `vieneu info`."
+                    .to_string()
+            } else {
+                "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) nhưng bản chạy hiện tại không biên dịch kèm Apple Metal (`--features metal`); đang chạy trên CPU. Tải bản `vieneu-macos-arm64.tar.gz` chính thức hoặc build kèm `--features metal,accelerate`."
+                    .to_string()
+            }
+        }
+        _ => {
+            if candle_gpu_compiled {
+                "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) nhưng không kết nối được NVIDIA CUDA device 0 (kiểm tra driver NVIDIA hoặc cờ `--gpus all` trong Docker); đang lùi về chạy CPU."
+                    .to_string()
+            } else {
+                "[cảnh báo] Đã yêu cầu GPU (`--gpu` / `VIENEU_DEVICE=gpu`) nhưng bản chạy hiện tại không biên dịch kèm Candle CUDA (`Candle compiled: [CPU]`), nên đang chạy trên CPU. Để dùng GPU NVIDIA: (1) Chạy `vieneu download --ort cuda` + `vieneu download --backend onnx` rồi chạy kèm `--gpu` (hoặc `--backend onnx --gpu`), (2) Dùng Docker `ghcr.io/vuisme/vieneu-tts-rust:cuda12` (RTX 30xx/40xx+, sm >= 8.0), hoặc (3) Tự build `cargo build --release --features cuda --bin vieneu`."
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// Emits dense-FP32 low-RAM / non-AVX2 warnings to `stderr` at most once per process.
+pub fn emit_base_env_warnings_once(is_dense_fp32: bool, is_onnx: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if warnings_suppressed() || !is_dense_fp32 {
+        return;
+    }
+    let warnings = format_base_env_warnings(
+        is_dense_fp32,
+        is_onnx,
+        detect_system_memory_mb(),
+        !is_onnx && crate::fast_f32::x86_missing_avx2_fma(),
+    );
+    if warnings.is_empty() {
+        return;
+    }
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        for w in warnings {
+            eprintln!("{w}");
+        }
+    }
+}
+
+/// Emits a GPU-to-CPU fallback warning to `stderr` at most once per process.
+pub fn emit_gpu_fallback_warning_once(used_onnx: bool, is_nano: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if warnings_suppressed() {
+        return;
+    }
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        let msg = format_gpu_fallback_warning(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            used_onnx,
+            is_nano,
+            crate::candle_v3_turbo::candle_has_compiled_gpu(),
+        );
+        eprintln!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod env_warning_tests {
+    use super::*;
+
+    #[test]
+    fn device_preference_defaults_cpu_and_parses_gpu() {
+        assert!(!parse_device_preference_str("").unwrap());
+        assert!(!parse_device_preference_str("cpu").unwrap());
+        assert!(!parse_device_preference_str("CPU").unwrap());
+        assert!(!parse_device_preference_str("0").unwrap());
+        assert!(!parse_device_preference_str("false").unwrap());
+        assert!(parse_device_preference_str("gpu").unwrap());
+        assert!(parse_device_preference_str("CUDA").unwrap());
+        assert!(parse_device_preference_str("metal").unwrap());
+        assert!(parse_device_preference_str("1").unwrap());
+        assert!(parse_device_preference_str("true").unwrap());
+        assert!(parse_device_preference_str("tpu").is_err());
+    }
+
+    #[test]
+    fn base_env_warnings_trigger_for_low_ram_and_missing_avx2() {
+        assert!(format_base_env_warnings(true, false, Some((16_000, 8_000)), false).is_empty());
+        assert!(format_base_env_warnings(false, false, Some((1024, 400)), true).is_empty());
+
+        let low_ram = format_base_env_warnings(true, false, Some((1024, 600)), false);
+        assert_eq!(low_ram.len(), 1);
+        assert!(low_ram[0].contains("--model q8") && low_ram[0].contains("--model nano"));
+
+        let no_avx = format_base_env_warnings(true, false, Some((8192, 4096)), true);
+        assert_eq!(no_avx.len(), 1);
+        assert!(no_avx[0].contains("AVX2+FMA") && no_avx[0].contains("SSSE3"));
+
+        let both = format_base_env_warnings(true, false, Some((1024, 512)), true);
+        assert_eq!(both.len(), 2);
+
+        // ONNX does not warn about Candle's AVX2 host kernel, but does warn on low RAM (< 1350 MB avail).
+        let onnx_low = format_base_env_warnings(true, true, Some((4096, 1100)), true);
+        assert_eq!(onnx_low.len(), 1);
+        assert!(onnx_low[0].contains("RAM"));
+    }
+
+    #[test]
+    fn gpu_fallback_warnings_are_platform_specific() {
+        let win_cpu_bin = format_gpu_fallback_warning("windows", "x86_64", false, false, false);
+        assert!(win_cpu_bin.contains("Candle compiled: [CPU]") && win_cpu_bin.contains("--ort cuda"));
+
+        let lin_cuda_bin = format_gpu_fallback_warning("linux", "x86_64", false, false, true);
+        assert!(lin_cuda_bin.contains("NVIDIA CUDA device 0") && lin_cuda_bin.contains("--gpus all"));
+
+        let mac_intel = format_gpu_fallback_warning("macos", "x86_64", false, false, false);
+        assert!(mac_intel.contains("macOS Intel") && mac_intel.contains("Accelerate"));
+
+        let mac_arm = format_gpu_fallback_warning("macos", "aarch64", false, false, true);
+        assert!(mac_arm.contains("Apple Metal"));
+
+        let onnx = format_gpu_fallback_warning("linux", "x86_64", true, false, false);
+        assert!(onnx.contains("CUDAExecutionProvider"));
+
+        let nano = format_gpu_fallback_warning("linux", "x86_64", false, true, true);
+        assert!(nano.contains("nano") && nano.contains("CPU"));
     }
 }
