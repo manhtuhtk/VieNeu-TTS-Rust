@@ -1,0 +1,139 @@
+name: Benchmark (A/B vs v0.2.1)
+
+# Runs the old release (v0.2.1) and the current commit side by side on several
+# runner types, plus Python vieneu 3.8.7 (fp32) as a reference, and checks that
+# the optimized FP32 kernels still match the Candle graph on the real checkpoint.
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: "Baseline ref"
+        required: false
+        default: "v0.2.1"
+  push:
+    branches:
+      - "claude/**"
+    paths:
+      - "crates/**"
+      - "Cargo.lock"
+      - ".github/workflows/bench.yml"
+      - ".github/bench/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  OLD_REF: ${{ inputs.old_ref || 'v0.2.1' }}
+
+jobs:
+  bench:
+    name: Bench ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            exe: .exe
+            features: ""
+          - os: ubuntu-latest
+            label: linux-x64
+            exe: ""
+            features: ""
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            exe: ""
+            features: ""
+          - os: macos-latest
+            label: macos-arm64 (release features metal,accelerate)
+            exe: ""
+            features: "--features metal,accelerate"
+    steps:
+      - name: Checkout current commit
+        uses: actions/checkout@v4
+        with:
+          path: new
+
+      - name: Checkout baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.OLD_REF }}
+          path: old
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            new -> target
+            old -> target
+
+      - name: Build baseline and current
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd old && cargo build --release -p vieneu-cli ${{ matrix.features }})
+          (cd new && cargo build --release -p vieneu-cli ${{ matrix.features }})
+          mkdir -p bin
+          cp "old/target/release/vieneu${{ matrix.exe }}" "bin/vieneu_old${{ matrix.exe }}"
+          cp "new/target/release/vieneu${{ matrix.exe }}" "bin/vieneu_new${{ matrix.exe }}"
+          "bin/vieneu_new${{ matrix.exe }}" --version
+
+      - name: Cache models
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: models-home
+          key: vieneu-models-base-q8-v1
+          enableCrossOsArchive: true
+
+      - name: Download models (base + q8)
+        if: steps.models.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models-home
+          "bin/vieneu_new${{ matrix.exe }}" download --model base --home models-home
+          "bin/vieneu_new${{ matrix.exe }}" download --model q8 --home models-home
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps (vieneu 3.8.7 reference)
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install psutil py-cpuinfo vieneu==3.8.7 "tokenizers<1"
+
+      - name: Run benchmark
+        shell: bash
+        run: |
+          python new/.github/bench/bench.py \
+            --old "bin/vieneu_old${{ matrix.exe }}" \
+            --new "bin/vieneu_new${{ matrix.exe }}" \
+            --home "$PWD/models-home" \
+            --out bench-out --runs 3 --python \
+            --label "${{ matrix.label }}"
+
+      - name: FP32 kernel parity on the real checkpoint
+        if: always()
+        shell: bash
+        env:
+          VIENEU_HOME: ${{ github.workspace }}/models-home
+        run: |
+          cd new
+          cargo test --release -p vieneu-tts ${{ matrix.features }} -- --ignored --nocapture test_host_fp32_kernels_match_candle_graph
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-out
