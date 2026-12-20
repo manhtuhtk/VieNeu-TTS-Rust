@@ -219,7 +219,7 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 | `HF_TOKEN` · `HF_ENDPOINT` | – | Token HuggingFace (model gated) · mirror HuggingFace |
 | `HTTPS_PROXY` · `SSL_CERT_FILE` | – | Tải model qua proxy / chứng chỉ của proxy |
 | `CANDLE_NUM_THREADS` | tự động | Số luồng CPU (tương đương `--threads`); mặc định theo số CPU thực được cấp (tôn trọng `taskset`, cgroup, `docker --cpus`) |
-| `VIENEU_KERNEL_THREADS` | số nhân vật lý | Số luồng của kernel giải mã từng token |
+| `VIENEU_KERNEL_THREADS` | số CPU được cấp | Số luồng của kernel giải mã từng token |
 | `VIENEU_HOST_KERNELS` | `1` | `0` = tắt kernel CPU tối ưu, quay về đồ thị Candle gốc (để đối chiếu/gỡ lỗi) |
 | `VIENEU_PROFILE` | – | `1` = in thời gian từng giai đoạn (prefill, decode, codec…) |
 

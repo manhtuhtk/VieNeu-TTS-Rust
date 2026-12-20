@@ -130,6 +130,22 @@ jobs:
             --out bench-out --runs 3 --python --onnx \
             --label "${{ matrix.label }}"
 
+      - name: Stage profile (new build)
+        if: always()
+        shell: bash
+        run: |
+          B="bin/vieneu_new${{ matrix.exe }}"
+          X=""; [ "${{ runner.os }}" = "macOS" ] && X="--cpu"
+          T="Hôm nay trời Hà Nội se lạnh, nhiệt độ khoảng mười tám độ. Người dân đổ ra đường đi làm từ sáng sớm, các quán phở ven đường đông khách hơn mọi ngày."
+          run() { echo "### $1"; shift; env "$@" VIENEU_PROFILE=1 "$B" speak --home models-home -v hai_dang --seed 7 -t "$T" -o prof.wav $X 2>&1 | grep -E "^PROF|Hoàn tất" | sed 's/^/    /'; }
+          {
+            echo "## Profile từng giai đoạn (${{ matrix.label }})"
+            run "base" VIENEU_MODEL=base
+            run "q8" VIENEU_MODEL=q8
+            run "base, VIENEU_HOST_KERNELS=0 (đồ thị Candle gốc)" VIENEU_MODEL=base VIENEU_HOST_KERNELS=0
+            run "base, VIENEU_KERNEL_THREADS=1" VIENEU_MODEL=base VIENEU_KERNEL_THREADS=1
+          } | tee -a "$GITHUB_STEP_SUMMARY" bench-out/profile.md
+
       - name: FP32 kernel parity on the real checkpoint
         if: always()
         shell: bash

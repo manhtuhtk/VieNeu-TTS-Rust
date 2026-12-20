@@ -87,8 +87,10 @@ pub fn set_kernel_threads(threads: usize) {
 }
 
 /// Number of threads (caller included) the kernels split large GEMVs over: an explicit
-/// [`set_kernel_threads`] / `VIENEU_KERNEL_THREADS`, else the CPUs this process may use
-/// capped at the physical core count (GEMV is memory-bound, SMT siblings do not help).
+/// [`set_kernel_threads`] / `VIENEU_KERNEL_THREADS`, else every CPU this process may use,
+/// SMT siblings included: on 2-core / 4-thread cloud VMs one thread per logical CPU was
+/// measured up to 1.45x faster than one per physical core (the pool never blocks the caller
+/// on a descheduled worker, so extra threads cost little when they do not help).
 pub fn kernel_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -103,7 +105,7 @@ pub fn kernel_threads() -> usize {
         {
             return n;
         }
-        usable_cpus().min(num_cpus::get_physical().max(1)).max(1)
+        usable_cpus()
     })
 }
 

@@ -12,7 +12,8 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 - **Đường `--backend onnx` (#2):** giải mã MOSS theo cửa sổ 25 frame bằng `decode_step` (giống Python `vieneu 3.8.7`, #241) thay vì `decode_full` một lượt — output không đổi (±1 LSB), RAM giảm (`1,49 → 1,32 GB` câu 7 s; `1,58 → 1,34 GB` câu 22 s). Số luồng ORT mặc định = số core vật lý trong số CPU được cấp (tối đa 8) thay vì `min(CPU, 6)`. Đo trên Xeon 4 luồng: synth `5,5 s → 3,4 s`.
 - **`q8` GGUF chạy trên kernel riêng (Q8_0 × Q8_0 tích nguyên AVX2 / ARM `sdot`, cùng cách tính với Candle/GGML):** bước decode của `q8` không còn đi qua thread pool của Candle (pool này spin không giới hạn khi chờ, sập hiệu năng khi bị ghim ít core — nặng nhất trên Windows). Xeon 4 luồng: synth `3,4 s → 2,3 s`, nay nhanh hơn `base` FP32 như kỳ vọng.
 - **macOS:** bật kernel decode riêng cho cả bản build `accelerate` (trước đây chỉ dùng Accelerate cho mọi phép tính nên chạy `--cpu` chậm gần gấp đôi Python).
-- **Windows:** số luồng tôn trọng CPU affinity của tiến trình (`start /affinity`, Task Manager).
+- **Windows:** số luồng tôn trọng CPU affinity của tiến trình (`start /affinity`, Task Manager). Ghim 1 core, `q8`: `111,8 s → 7,3 s`.
+- **Máy có SMT (vd. 2 nhân / 4 luồng):** kernel decode mặc định dùng mọi CPU logic được cấp thay vì chỉ số nhân vật lý (Windows 2c/4t: `base` `4,6 s → 3,7 s`, `q8` `5,3 s → 3,6 s`).
 - Biến môi trường mới: `VIENEU_HOST_KERNELS=0|1` (tắt/bật kernel mới; mặc định bật), `VIENEU_KERNEL_THREADS`, `VIENEU_KERNEL_SPIN_US`, `VIENEU_PROFILE=1` (in thời gian từng giai đoạn).
 
 ### Tài liệu & kiểm thử
