@@ -124,16 +124,31 @@ def main():
             f"| {num(g('old_q8'))} → **{num(g('new_q8'))}** "
             f"| {num(g('old_onnx'))} → **{num(g('new_onnx'))}** |"
         )
+    md += ["", "## Thời gian nạp model (ms, trung vị)", "",
+           "Python tính cả `import vieneu` và lần nạp đầu tiên trong một tiến trình (1 mẫu); "
+           "Rust là thời gian nạp model do CLI in ra (`load=`), trung vị 3 lượt.", "",
+           "| Nền tảng | Python FP32 | base FP32 cũ → **mới** | q8 cũ → **mới** | ONNX cũ → **mới** |",
+           "|---|---|---|---|---|"]
+    for d in plats:
+        r = d["results"]
+        g = lambda k: (r.get(k) or {}).get("load")
+        py = (d.get("python") or {}).get("load")
+        md.append(
+            f"| {d['slug']} | {num(py)} | {num(g('old_base'))} → **{num(g('new_base'))}** "
+            f"| {num(g('old_q8'))} → **{num(g('new_q8'))}** "
+            f"| {num(g('old_onnx'))} → **{num(g('new_onnx'))}** |"
+        )
     for d in plats:
         i = d["info"]
         md += ["", f"## {i['label']}", "",
                f"`{i['cpu']}` · {i['logical']} luồng / {i['physical']} nhân · RAM {i['ram_gb']} GB"
                + (f" · Rust chạy `{' '.join(i['extra_args'])}`" if i.get("extra_args") else ""),
-               "", "| Bản | Sinh giọng (ms) | RTF | RAM đỉnh (MB) | Audio |", "|---|---|---|---|---|"]
+               "", "| Bản | Sinh giọng (ms) | RTF | Nạp model (ms) | RAM đỉnh (MB) | Audio |",
+               "|---|---|---|---|---|---|"]
         for key, label, v in rows_of(d):
             link = f"[▶ mp3]({d['audio'][key]})" if key in d.get("audio", {}) else ""
             md.append(f"| {label} | {num(v.get('synth'))} | {num(v.get('rtf'), 3)} "
-                      f"| {num(v.get('rss'))} | {link} |")
+                      f"| {num(v.get('load'))} | {num(v.get('rss'))} | {link} |")
         if d.get("pinned"):
             pin = d["pinned"]
             cells = []
@@ -163,13 +178,27 @@ def main():
             f"<td>{num(g('old_q8'))} → <b>{num(g('new_q8'))}</b></td>"
             f"<td>{num(g('old_onnx'))} → <b>{num(g('new_onnx'))}</b></td></tr>")
     body.append("</tbody></table>")
+    body.append("<h2>Thời gian nạp model (ms)</h2><p class='muted'>Python tính cả "
+                "<code>import vieneu</code> và lần nạp đầu tiên (1 mẫu).</p>")
+    body.append("<table><thead><tr><th>Nền tảng</th><th>Python FP32</th><th>base FP32 cũ → mới</th>"
+                "<th>q8 cũ → mới</th><th>ONNX cũ → mới</th></tr></thead><tbody>")
+    for d in plats:
+        r = d["results"]
+        g = lambda k: (r.get(k) or {}).get("load")
+        py = (d.get("python") or {}).get("load")
+        body.append(
+            f"<tr><td>{e(d['slug'])}</td><td>{num(py)}</td>"
+            f"<td>{num(g('old_base'))} → <b>{num(g('new_base'))}</b></td>"
+            f"<td>{num(g('old_q8'))} → <b>{num(g('new_q8'))}</b></td>"
+            f"<td>{num(g('old_onnx'))} → <b>{num(g('new_onnx'))}</b></td></tr>")
+    body.append("</tbody></table>")
     for d in plats:
         i = d["info"]
         body.append(f"<h2 id='{e(d['slug'])}'>{e(i['label'])}</h2>")
         body.append(f"<p class='muted'><code>{e(i['cpu'])}</code> · {i['logical']} luồng / "
                     f"{i['physical']} nhân · RAM {i['ram_gb']} GB</p>")
         body.append("<table><thead><tr><th>Bản</th><th>Sinh giọng (ms)</th><th>RTF</th>"
-                    "<th>RAM (MB)</th><th>Nghe</th></tr></thead><tbody>")
+                    "<th>Nạp (ms)</th><th>RAM (MB)</th><th>Nghe</th></tr></thead><tbody>")
         for key, label, v in rows_of(d):
             lbl = e(label).replace("**", "")
             if "mới" in label:
@@ -177,7 +206,8 @@ def main():
             src = d.get("audio", {}).get(key)
             player = (f"<audio controls preload='none' src='{e(src)}'></audio>" if src else "")
             body.append(f"<tr><td>{lbl}</td><td>{num(v.get('synth'))}</td>"
-                        f"<td>{num(v.get('rtf'), 3)}</td><td>{num(v.get('rss'))}</td>"
+                        f"<td>{num(v.get('rtf'), 3)}</td><td>{num(v.get('load'))}</td>"
+                        f"<td>{num(v.get('rss'))}</td>"
                         f"<td>{player}</td></tr>")
         body.append("</tbody></table>")
     page = f"""<!DOCTYPE html>

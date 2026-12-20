@@ -17,6 +17,10 @@ on:
         type: boolean
         required: false
         default: true
+      report_run_id:
+        description: "Only rebuild docs/bench from this earlier run's artifacts (skips benchmarking)"
+        required: false
+        default: ""
   push:
     branches:
       - "claude/**"
@@ -36,6 +40,7 @@ env:
 jobs:
   bench:
     name: Bench ${{ matrix.label }}
+    if: ${{ !inputs.report_run_id }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -168,10 +173,11 @@ jobs:
   publish:
     name: Publish tables + audio to docs/bench
     needs: bench
-    if: ${{ always() && (github.event_name == 'push' || inputs.publish) }}
+    if: ${{ always() && (github.event_name == 'push' || inputs.publish || inputs.report_run_id) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Checkout branch
         uses: actions/checkout@v4
@@ -183,13 +189,19 @@ jobs:
         with:
           pattern: bench-*
           path: artifacts
+          run-id: ${{ inputs.report_run_id || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Build docs/bench
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.report_run_id || github.run_id }}
         run: |
+          SHA=$(gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID" --jq .head_sha)
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           python .github/bench/report.py artifacts docs/bench \
-            --commit "${{ github.sha }}" \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --commit "$SHA" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/$RUN_ID"
           cat docs/bench/README.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit
@@ -198,7 +210,7 @@ jobs:
           git config user.email "96235876+vuisme@users.noreply.github.com"
           git add docs/bench
           if git diff --cached --quiet; then echo "no changes"; exit 0; fi
-          git commit -m "bench: update docs/bench for ${GITHUB_SHA::7}"
+          git commit -m "bench: update docs/bench"
           for i in 1 2 3 4; do
             git push origin "HEAD:${{ github.ref_name }}" && exit 0
             git pull --rebase origin "${{ github.ref_name }}"
