@@ -1,4 +1,4 @@
-# VieNeu-TTS — Cheatsheet tham số (v0.2.1)
+# VieNeu-TTS — Cheatsheet tham số (v0.2.2)
 
 Tra nhanh mọi lệnh, tham số, biến môi trường và HTTP API của `vieneu`.
 Giá trị mặc định lấy từ mã nguồn (`SynthParams` trong `crates/vieneu-tts/src/engine.rs`).
@@ -9,9 +9,19 @@ cargo build --release --bin vieneu --features metal,accelerate
 alias vieneu="$PWD/target/release/vieneu"
 ```
 
-> **Lưu ý trên Mac:** `--backend auto` ưu tiên Candle khi có file safetensors. Trên M3,
-> Candle Metal chậm hơn ONNX CPU khoảng 50% (RTF 0.41 so với 0.27). Hãy chỉ định
-> `--backend onnx` hoặc đặt `export VIENEU_BACKEND=onnx`.
+> **Lưu ý trên Mac:** luôn dùng `--backend candle --cpu`. `--backend auto` chọn Candle trên
+> Metal, mà Metal lại chậm nhất. Không có biến môi trường nào thay cho `--cpu`, nên phải ghi
+> cờ này vào mỗi lệnh. Số đo trên M3 (v0.2.2, câu 10 giây):
+>
+> | Model | Candle CPU | ONNX | Candle Metal |
+> | :--- | :--- | :--- | :--- |
+> | `q8` | **RTF 0.107**, 0.7 GB | — | 0.303 |
+> | `base` | 0.190, 1.0 GB | 0.193, 1.3 GB | 0.325 |
+> | `enhanced` | **0.194**, 0.8 GB | 0.194, 1.3 GB | 0.326 |
+>
+> Candle CPU nhanh ngang ONNX, có tiếng sớm hơn (khoảng 125 ms so với 160 ms) và nạp model
+> nhanh hơn (0.2 s so với 1.6 s). Bản Candle của `enhanced` cần tải riêng file safetensors:
+> `vieneu download --model enhanced` (không kèm `--backend onnx`).
 
 ## 1. Các lệnh
 
@@ -39,7 +49,7 @@ Dùng được cho `speak`, `stream`, `clone`, `serve`, `worker`.
 | `--backend`, `-b` | `auto` | `onnx`, `candle` hoặc `auto` (ưu tiên Candle nếu có safetensors) |
 | `--checkpoint <path>` | | Trỏ thẳng tới thư mục checkpoint tuỳ chỉnh |
 | `--cpu` | GPU nếu có | Ép Candle chạy CPU, không dùng Metal |
-| `--threads <N>` | `0` (tự chọn, tối đa 6) | Số luồng CPU cho ONNX. Đặt 4 để máy còn sức làm việc khác |
+| `--threads <N>` | `0` (số nhân vật lý, tối đa 8) | Số luồng CPU cho Candle và ONNX. Đặt 4 để máy còn sức làm việc khác |
 | `--home <dir>` | cạnh file chạy / thư mục hiện tại | Thư mục gốc chứa `models/`, `runtime/`, `voices/` |
 | `--auto-download` | tắt | Tự tải model còn thiếu |
 | `--idle-timeout <giây>` | `20` | Chỉ cho `serve`/`worker`: rảnh bao lâu thì giải phóng model. `0` = luôn giữ trong RAM |
@@ -178,6 +188,9 @@ Header trả về: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`.
 | `HF_TOKEN`, `HF_ENDPOINT` | `--hf-token`, `--hf-endpoint` |
 | `VIENEU_FFMPEG_PATH` | Đường dẫn ffmpeg |
 | `ORT_DYLIB_PATH` | Đường dẫn thư viện ONNX Runtime |
+| `VIENEU_PROFILE` | `1` = in thời gian từng giai đoạn (prefill, decode, codec...) |
+| `VIENEU_KERNEL_THREADS` | Số luồng của kernel decode trên CPU (mặc định: số CPU được cấp) |
+| `VIENEU_HOST_KERNELS` | `0` = tắt kernel CPU tối ưu, quay về Candle gốc (để đối chiếu hoặc gỡ lỗi) |
 | `VIENEU_VOICES_JSON` | File danh mục giọng tuỳ chỉnh |
 
 ## 6. Thẻ cảm xúc trong văn bản
@@ -235,21 +248,24 @@ Nghe thử từng giọng với từng sắc thái ở trang mẫu nghe `samples
 
 ```bash
 # Đọc một câu với model enhanced
-vieneu speak -b onnx -m enhanced -v thien_minh -t "Xin chào các bạn." -o out.wav
+vieneu speak -b candle --cpu -m enhanced -v thien_minh -t "Xin chào các bạn." -o out.wav
 
 # Đọc cả file văn bản, giọng ổn định và lặp lại được
-vieneu speak -b onnx -m enhanced -v mai_anh -f kich_ban.txt --seed 7 --temp 0.65 -o kich_ban.wav
+vieneu speak -b candle --cpu -m enhanced -v mai_anh -f kich_ban.txt --seed 7 --temp 0.65 -o kich_ban.wav
 
 # Nghe ngay trong lúc sinh
-vieneu stream -b onnx -v ngoc_huyen -t "Thử nghe trực tiếp." --raw-stdout | ffplay -f s16le -ar 48000 -ch_layout mono -nodisp -autoexit -
+vieneu stream -b candle --cpu -v ngoc_huyen -t "Thử nghe trực tiếp." --raw-stdout | ffplay -f s16le -ar 48000 -ch_layout mono -nodisp -autoexit -
 
 # Clone giọng rồi dùng lại
 vieneu clone --ref mau.wav --id giong_toi --name "Giọng tôi" -t "Câu đọc thử." -o thu.wav
 vieneu speak -v giong_toi -t "Từ giờ dùng giọng này." -o a.wav
 
 # Đọc nhanh hơn 20%, hoặc ép một câu dài đúng 3.2 giây
-vieneu speak -b onnx -v thien_minh --speed 1.2 -t "Nhanh lên nào!" -o nhanh.wav
-vieneu speak -b onnx -v thien_minh --duration 3.2 -t "Câu thoại phải vừa khung phụ đề." -o vua_khung.wav
+vieneu speak -b candle --cpu -v thien_minh --speed 1.2 -t "Nhanh lên nào!" -o nhanh.wav
+vieneu speak -b candle --cpu -v thien_minh --duration 3.2 -t "Câu thoại phải vừa khung phụ đề." -o vua_khung.wav
+
+# Nhanh và nhẹ nhất: q8 (bản nén 8 bit của base, 1 file 188 MB)
+vieneu speak -m q8 -b candle --cpu -v hai_dang -t "Bản GGUF gọn nhẹ." -o q8.wav
 
 # Lọc giọng nữ miền Nam
 vieneu voices --gender nu --region nam
@@ -258,7 +274,7 @@ vieneu voices --gender nu --region nam
 ### Lồng tiếng phim (server giữ model trong RAM)
 
 ```bash
-VIENEU_BACKEND=onnx vieneu serve --model enhanced --idle-timeout 0 --port 8080
+vieneu serve --model enhanced --backend candle --cpu --idle-timeout 0 --port 8080
 
 curl -s http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" \
   -d '{"input":"Câu thoại...","voice":"thien_minh","seed":7,"temperature":0.65,"duration":2.8}' -o line_001.wav
