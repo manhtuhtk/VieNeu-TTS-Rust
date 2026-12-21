@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use vieneu_tts::{
     BackendPreference, ModelVariant, NANO_MODEL_REPO, PresetVoiceInfo, SynthParams, VOICE_MODEL,
     VOICE_MODEL_ENHANCED, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
-    normalize_to_chunks_v3_with_gaps, phonemize_text_with_emotions, resolve_ffmpeg,
+    phonemize_text_with_emotions, resolve_ffmpeg,
     syllable_count, trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
@@ -110,6 +110,12 @@ struct G2pChunkInfo {
     syllables: usize,
     frame_cap: usize,
     token_ids: Vec<i64>,
+    context: String,
+    emotion: String,
+    style_weights: [f32; 3],
+    varispeed: f32,
+    acoustic: String,
+    gap_secs: f64,
 }
 
 enum EngineCmd {
@@ -154,7 +160,7 @@ enum EngineCmd {
     },
     G2p {
         text: String,
-        max_chars: usize,
+        params: SynthParams,
         reply: oneshot::Sender<Result<Vec<G2pChunkInfo>, String>>,
     },
     Unload {
@@ -367,33 +373,42 @@ fn spawn_engine_worker(
                     }
                     EngineCmd::G2p {
                         text,
-                        max_chars,
+                        params,
                         reply,
                     } => {
                         let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).map(
                             |engine| {
-                                let (chunks, _) = normalize_to_chunks_v3_with_gaps(
+                                let planned = vieneu_tts::plan_prosody_chunks(
                                     engine.g2p(),
                                     &text,
-                                    max_chars,
-                                    20,
+                                    params.max_chars,
+                                    [1.0, 0.0, 0.0],
+                                    params.prosody_mode,
+                                    params.style_override,
+                                    params.emotion_override,
                                 );
-                                chunks
+                                planned
                                     .into_iter()
-                                    .map(|normalized| {
+                                    .map(|chunk| {
                                         let phonemes = phonemize_text_with_emotions(
                                             engine.g2p(),
-                                            &normalized,
+                                            &chunk.text,
                                         );
                                         let syllables = syllable_count(&phonemes);
                                         let frame_cap = max_expected_frames(&phonemes);
                                         let token_ids = engine.encode_phonemes(&phonemes);
                                         G2pChunkInfo {
-                                            normalized,
+                                            normalized: chunk.text,
                                             phonemes,
                                             syllables,
                                             frame_cap,
                                             token_ids,
+                                            context: chunk.context_label.to_string(),
+                                            emotion: chunk.emotion.as_str().to_string(),
+                                            style_weights: chunk.style_weights,
+                                            varispeed: chunk.varispeed,
+                                            acoustic: chunk.acoustic.as_str().to_string(),
+                                            gap_secs: chunk.post_gap_secs,
                                         }
                                     })
                                     .collect()
@@ -1625,8 +1640,10 @@ async fn handle_audio_clone(
 
 #[derive(Deserialize)]
 struct G2pRequest {
+    #[serde(alias = "input")]
     text: String,
-    max_chars: Option<usize>,
+    #[serde(flatten)]
+    opts: SynthOverrides,
 }
 
 async fn handle_g2p(State(state): State<ApiState>, Json(req): Json<G2pRequest>) -> Response {
@@ -1634,17 +1651,14 @@ async fn handle_g2p(State(state): State<ApiState>, Json(req): Json<G2pRequest>) 
     if text.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "Trường `text` không được để trống.");
     }
+    let (params, _) = resolve_params(&state.meta, &req.opts);
+    let prosody_label = params.prosody_mode.as_str();
     let (reply_tx, reply_rx) = oneshot::channel();
     if state
         .tx
         .send(EngineCmd::G2p {
             text,
-            max_chars: resolve_params(
-                &state.meta,
-                &SynthOverrides { max_chars: req.max_chars, ..Default::default() },
-            )
-            .0
-            .max_chars,
+            params,
             reply: reply_tx,
         })
         .await
@@ -1663,10 +1677,16 @@ async fn handle_g2p(State(state): State<ApiState>, Json(req): Json<G2pRequest>) 
                         "syllables": c.syllables,
                         "frame_cap": c.frame_cap,
                         "token_ids": c.token_ids,
+                        "context": c.context,
+                        "emotion": c.emotion,
+                        "style_weights": c.style_weights,
+                        "varispeed": c.varispeed,
+                        "acoustic": c.acoustic,
+                        "gap_secs": c.gap_secs,
                     })
                 })
                 .collect();
-            Json(json!({ "chunks": items })).into_response()
+            Json(json!({ "prosody": prosody_label, "chunks": items })).into_response()
         }
         Ok(Err(e)) => err_json(StatusCode::BAD_REQUEST, e),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "Worker bị gián đoạn."),
@@ -1904,6 +1924,36 @@ mod tests {
             serde_json::from_str(r#"{"input":"x","voice":"alloy","emotion_ref":"none"}"#).unwrap();
         let (p_cleared, _) = resolve_params(&state.meta, &req_clear.opts);
         assert_eq!(p_cleared.emotion_ref, None);
+        assert_eq!(
+            p_cleared.prosody_mode,
+            vieneu_tts::ProsodyMode::Auto,
+            "HTTP speech defaults to prosody=auto"
+        );
+
+        // /v1/g2p accepts `text` or `input` + prosody/style/emotion overrides and defaults to auto
+        let g2p_def: G2pRequest = serde_json::from_str(r#"{"text":"Xin chào?"}"#).unwrap();
+        let (gp_def, _) = resolve_params(&state.meta, &g2p_def.opts);
+        assert_eq!(gp_def.prosody_mode, vieneu_tts::ProsodyMode::Auto);
+
+        let g2p_exp: G2pRequest = serde_json::from_str(
+            r#"{"input":"Đã quá hai giờ sáng…","prosody":"expressive","style":"doc_truyen","emotion":"kinh_di"}"#,
+        )
+        .unwrap();
+        let (gp_exp, _) = resolve_params(&state.meta, &g2p_exp.opts);
+        assert_eq!(gp_exp.prosody_mode, vieneu_tts::ProsodyMode::Expressive);
+        assert_eq!(gp_exp.style_override, vieneu_tts::StyleChoice::DocTruyen);
+        assert_eq!(gp_exp.emotion_override, vieneu_tts::SpanEmotion::Horror);
+
+        // /v1/audio/clone JSON accepts prosody/emotion/emotion_ref as well
+        let clone_req: OneShotCloneJson = serde_json::from_str(
+            r#"{"input":"Chào","audio_base64":"AAAA","prosody":"expressive","emotion":"vui","emotionRef":"adam_bua"}"#,
+        )
+        .unwrap();
+        let (cp, _) = resolve_params(&state.meta, &clone_req.opts);
+        assert_eq!(cp.prosody_mode, vieneu_tts::ProsodyMode::Expressive);
+        assert_eq!(cp.emotion_override, vieneu_tts::SpanEmotion::Happy);
+        assert_eq!(cp.emotion_ref.as_deref(), Some("adam_bua"));
+        assert!(!cp.emotion_ref_allow_paths);
     }
 
     #[test]

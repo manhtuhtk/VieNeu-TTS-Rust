@@ -95,9 +95,9 @@ pub struct SynthOverrides {
     pub cfg: Option<f32>,
     /// v3-Nano sway sampling coefficient.
     pub sway: Option<f32>,
-    /// [Experimental] Context-aware prosody mode (`auto`, `expressive`, `off`).
+    /// Context-aware prosody mode (`auto` [default], `expressive`, `off`).
     pub prosody: Option<ProsodyMode>,
-    /// [Experimental] Speaking style override (`auto`, `tu_nhien`, `tin_tuc`, `doc_truyen`).
+    /// Speaking style override (`auto` [default], `tu_nhien`, `tin_tuc`, `doc_truyen`).
     pub style: Option<StyleChoice>,
     /// [Experimental] Global span emotion override (`neutral`, `happy`, `sad`, `whisper`, `story`, `horror`, `serious`, `urgent`).
     pub emotion: Option<SpanEmotion>,

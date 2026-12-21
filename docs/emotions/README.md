@@ -1,18 +1,30 @@
-# 🎭 So sánh giọng đọc & Cảm xúc `v0.2.5` *(Tính năng thử nghiệm — Experimental)*
+# 🎭 Studio Ngữ cảnh & Cảm xúc `v0.2.5`
 
-> **🎧 Nghe đối chiếu trực tiếp A/B/C/D trên trình duyệt (WAV 48 kHz gốc không nén):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/
+> **🎧 Nghe đối chiếu trực tiếp A/B/C/D + bảng so sánh tương tác (WAV 48 kHz gốc không nén):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/
 >
 > Quay lại [README](../../README.md) · [Studio Tốc độ & Model v0.2.2](https://vuisme.github.io/VieNeu-TTS-Rust/) · [Benchmark CI đa OS](../bench/README.md)
 
 > [!NOTE]
-> **Lưu ý tính năng thử nghiệm (`Experimental`):** Các tham số `--prosody <auto|expressive|off>`, `--style`, `--emotion`, `--emotion-ref` và bộ tag cảm xúc mở rộng (`[vui]`, `[buồn]`, `[thì thầm]`, `[kinh dị]`, `[cười lạnh]`, `[nghỉ 0.7s]`…) ở bản `v0.2.5` hiện đang ở trạng thái **thử nghiệm**. Toàn bộ 32 mẫu dưới đây được tổng hợp cùng cấu hình **Candle CPU FP32 (`base`, `48 kHz`)**, `--seed 42`, đạt chuẩn Clean-Voice (`On10 = 0.0000`, `Harsh ≤ -20.5 dB`). Trong đó `auto` là mặc định tự điều phối ngữ cảnh, `expressive` đẩy mạnh tương phản văn xuôi không tag, còn `--prosody off` tắt về đọc phẳng truyền thống.
+> **Phân biệt trạng thái tính năng ở `v0.2.5`:**
+> - **Ngữ cảnh → Ngữ điệu (`--prosody auto` mặc định bật · `expressive` · `off`, `--style`)**: **Chính thức**, bật sẵn `auto` trên mọi lệnh CLI, HTTP API và `worker`.
+> - **Riêng Cảm xúc mở rộng (`--emotion`, `--emotion-ref`, tag `[vui]`/`[buồn]`/`[kinh dị]`/`[cười lạnh]`/…)**: **🧪 Đang thử nghiệm (Experimental)** và tiếp tục được tinh chỉnh.
+> - Toàn bộ **32 mẫu WAV 48 kHz** dưới đây chạy cùng cấu hình **Candle CPU FP32 (`base`)**, `--seed 42`, đạt chuẩn Clean-Voice (`On10 = 0.0000`, `Harsh ≤ -20.5 dB`).
 
-- **Tổng số mẫu:** 32 tệp WAV 48 kHz PCM16 gốc (46.30 MB) trên **4 giọng đại diện** (`Hải Đăng` Nam Bắc · `Trúc Ly` Nữ Bắc · `Thiện Minh` Nam Bắc Kể chuyện · `Thùy Dung` Nữ Nam Tin tức).
-- **Các cột số đo:** `Thời lượng` (giây) · `F0 TB` (tần số cơ bản trung vị theo giới tính, Hz) · `On10` (RMS 10 ms đầu file — `0.0000` nghĩa là khởi âm sạch, không nuốt chữ) · `Harsh` (tỉ lệ năng lượng vùng gắt `2.5–5.5 kHz`, thấp hơn là êm tai hơn).
+## 📊 Bảng so sánh tổng quan các chế độ Ngữ cảnh & Cảm xúc
+
+| Chế độ (CLI) | Tham số HTTP API / Tag | Trạng thái | Biến tốc & Cao độ | Nhịp nghỉ & Âm học | Thực đo cùng văn bản (Hải Đăng · Trúc Ly) | Gợi ý sử dụng |
+| :--- | :--- | :---: | :---: | :--- | :--- | :--- |
+| `--prosody auto` | `prosody: "auto"` | **✓ Mặc định bật** | 0.985× – 1.010× | Tự nhận diện …, ?, !, lời thoại —; nhịp nghỉ 8 tầng tự nhiên | Hải Đăng: 13.62s · 163 Hz | Trúc Ly: 12.80s · 257 Hz | Đọc hằng ngày, tin tức, chatbot — bật sẵn không cần cờ |
+| `--prosody expressive` | `prosody: "expressive"` | **✓ Chính thức** | 0.965× – 1.030× | Tách riêng câu trầm tư (nghỉ 1.3×, StoryWarm) ↔ nhấn cảm thán (HappyBright) | Hải Đăng: 14.53s · 157 Hz | Trúc Ly: 14.27s · 244 Hz | Đọc truyện, lồng tiếng video từ văn xuôi không cần gắn tag |
+| `--prosody off` | `prosody: "off" / false` | **✓ Chính thức** | 1.000× (0.0 st) | Chia đoạn phẳng cổ điển, giữ nguyên âm sắc Clean-Voice | Hải Đăng: 13.22s · 164 Hz | Trúc Ly: 12.77s · 257 Hz | Đọc đều nhịp tuyệt đối hoặc làm mốc đối chiếu A/B |
+| `--emotion vui` | `emotion: "vui" / [vui]` | **🧪 Thử nghiệm** | 1.045× (+0.76 st) | Nghỉ gọn 0.78×, HappyBright sáng giọng; hỗ trợ [khúc khích] | Hải Đăng: 12.56s · 168 Hz | Trúc Ly: 11.96s · 260 Hz | Thông báo tin vui, quảng cáo, hội thoại năng lượng cao |
+| `--emotion buon` | `emotion: "buon" / [buồn]` | **🧪 Thử nghiệm** | 0.935× (-1.16 st) | Tách câu nghỉ sâu 1.50×, SadWarm trầm ấm; hỗ trợ [thở dài], [nức nở] | Hải Đăng: 14.99s · 152 Hz | Trúc Ly: 14.60s · 240 Hz | Tâm sự, hồi ức, trích đoạn cảm xúc lắng đọng |
+| `--emotion kinh_di` | `emotion: "kinh_di" / [kinh dị]` | **🧪 Thử nghiệm** | 0.895× (-1.92 st) | Tách vế hồi hộp 0.48–1.50s, HorrorDark trầm gần mic + echo tối 89/149 ms | Hải Đăng: 17.00s · 146 Hz | Trúc Ly: 15.90s · 231 Hz | Kể truyện ma đêm khuya, bí ẩn, kết hợp [cười lạnh] & [thì thầm] |
+| `--emotion-ref <giọng>` | `emotion_ref: "thien_minh"` | **🧪 Thử nghiệm** | Theo sắc thái / tag | Giữ nguyên màu giọng -v, mượn nhịp & sắc thái từ giọng/WAV khác | Hải Đăng ← Adam bựa (12.80s) | Trúc Ly ← Thiện Minh (13.97s) | Đa cảnh nối tiếp hoặc mượn nhịp đọc trầm/nhanh liên giọng |
 
 ## 1. Cùng 1 đoạn văn × 6 chế độ trên 4 giọng (24 mẫu)
 
-So sánh trực tiếp cùng một văn bản không tag trên 4 giọng khác vùng miền & giới tính: đọc phẳng `--prosody off`, ngữ cảnh tự động mặc định `--prosody auto`, ngữ cảnh nhấn mạnh `--prosody expressive`, cùng `--emotion vui`, `--emotion buon` và `--emotion kinh_di`.
+So sánh trực tiếp cùng một văn bản không tag trên 4 giọng khác vùng miền & giới tính: đọc phẳng `--prosody off`, ngữ cảnh tự động mặc định `--prosody auto`, ngữ cảnh nhấn mạnh `--prosody expressive`, cùng nhóm cảm xúc thử nghiệm `--emotion vui`, `--emotion buon` và `--emotion kinh_di`.
 
 **Văn bản dùng chung cho bảng này:**
 > Đêm mùa đông năm ấy, gió lạnh thổi qua từng khe cửa sổ cũ kỹ. Ông ngồi lặng lẽ bên tách trà đã nguội từ bao giờ, ánh mắt hướng ra khoảng sân tối mịt đầy hoài niệm…
@@ -45,7 +57,7 @@ So sánh trực tiếp cùng một văn bản không tag trên 4 giọng khác v
 | [`thuy_dung_03_buon.wav`](./audio/thuy_dung_03_buon.wav) · [▶ nghe](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/#thuy_dung_03_buon) | **Thùy Dung** (Nữ · Nam · Tin tức) | `-v thuy_dung --emotion buon` | Đêm mùa đông năm ấy, gió lạnh thổi qua từng khe cửa sổ cũ kỹ. Ông ngồi lặng lẽ bên tách trà đã nguội từ bao giờ, ánh mắt hướng ra khoảng sân tối mịt đầy hoài niệm…<br>— Con đã về rồi đấy à? — Giọng ông khẽ run lên, nghẹn ngào như không dám tin vào mắt mình. | 14.57 s | 200.0 Hz | 0.0000 | -25.3 dB |
 | [`thuy_dung_04_kinh_di.wav`](./audio/thuy_dung_04_kinh_di.wav) · [▶ nghe](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/#thuy_dung_04_kinh_di) | **Thùy Dung** (Nữ · Nam · Tin tức) | `-v thuy_dung --emotion kinh_di` | Đêm mùa đông năm ấy, gió lạnh thổi qua từng khe cửa sổ cũ kỹ. Ông ngồi lặng lẽ bên tách trà đã nguội từ bao giờ, ánh mắt hướng ra khoảng sân tối mịt đầy hoài niệm…<br>— Con đã về rồi đấy à? — Giọng ông khẽ run lên, nghẹn ngào như không dám tin vào mắt mình. | 16.20 s | 191.2 Hz | 0.0000 | -25.2 dB |
 
-## 2. Kể chuyện kinh dị đêm khuya — `[kinh dị]` + `[cười lạnh]` + `[thì thầm]` (4 mẫu)
+## 2. Kể chuyện kinh dị đêm khuya — `[kinh dị]` + `[cười lạnh]` + `[thì thầm]` (4 mẫu · 🧪 Thử nghiệm)
 
 So sánh kịch bản truyện ma chuyên biệt giữa **Hải Đăng**, **Hải Đăng + `--emotion-ref thien_tam_duc`**, **Thiện Minh** và **Trúc Ly**.
 
@@ -62,7 +74,7 @@ So sánh kịch bản truyện ma chuyên biệt giữa **Hải Đăng**, **Hả
 | [`horror_03_thien_minh.wav`](./audio/horror_03_thien_minh.wav) · [▶ nghe](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/#horror_03_thien_minh) | **Thiện Minh** (Nam · Bắc · Kể chuyện) | `-v thien_minh` | [kinh dị] Đã quá hai giờ sáng, cả dãy hành lang bệnh viện cũ chìm trong màn sương lạnh lẽo…<br>Ngoài khung cửa sổ cuối dãy, tiếng gió rít qua khe gỗ mục nghe hệt như tiếng ai đó đang khóc thầm trong bóng tối…<br>[cười lạnh] Đừng vội mừng vì tưởng căn phòng này không có người.<br>Hãy nín thở và lắng nghe thật kỹ tiếng sột soạt ngay sau gáy bạn… [thì thầm] đừng quay đầu lại nhé, có ai đó đang đứng sát sau lưng bạn đấy! | 25.15 s | 111.0 Hz | 0.0000 | -34.7 dB |
 | [`horror_04_truc_ly.wav`](./audio/horror_04_truc_ly.wav) · [▶ nghe](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/#horror_04_truc_ly) | **Trúc Ly** (Nữ · Bắc · Tự nhiên) | `-v truc_ly` | [kinh dị] Đã quá hai giờ sáng, cả dãy hành lang bệnh viện cũ chìm trong màn sương lạnh lẽo…<br>Ngoài khung cửa sổ cuối dãy, tiếng gió rít qua khe gỗ mục nghe hệt như tiếng ai đó đang khóc thầm trong bóng tối…<br>[cười lạnh] Đừng vội mừng vì tưởng căn phòng này không có người.<br>Hãy nín thở và lắng nghe thật kỹ tiếng sột soạt ngay sau gáy bạn… [thì thầm] đừng quay đầu lại nhé, có ai đó đang đứng sát sau lưng bạn đấy! | 22.88 s | 240.0 Hz | 0.0000 | -26.1 dB |
 
-## 3. Đa cảnh nội tuyến & Mượn nhịp cảm xúc liên giọng `--emotion-ref` (4 mẫu)
+## 3. Đa cảnh nội tuyến & Mượn nhịp cảm xúc liên giọng `--emotion-ref` (4 mẫu · 🧪 Thử nghiệm)
 
 Chuyển liền mạch 5 trạng thái cảm xúc trong một lượt đọc (`[kể chuyện]` → `[vui] [khúc khích]` → `[giật mình]` → `[thì thầm] [suỵt]` → `[gấp gáp]`) và đối chiếu mượn nhịp liên giọng `--emotion-ref` (giữ nguyên màu giọng `-v`).
 

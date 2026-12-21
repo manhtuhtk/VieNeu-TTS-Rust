@@ -17,11 +17,11 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 
 > [!TIP]
 > **Có gì mới ở `v0.2.5`:**
-> - **Chất lượng âm thanh Clean-Voice 48 kHz:** lấy mẫu RVQ phân cấp, chống nuốt chữ đầu câu (tự kiểm tra frame & phụ âm đầu câu + fade-in 4 ms), khử chói dải `2.5–5.5 kHz` + de-esser êm tai, giữ nguyên ngữ điệu câu hỏi ngắn (`?`) / cảm thán (`!`) và cắt khoảng lặng thông minh cho mẫu tham chiếu dài.
-> - **🧪 Ngữ cảnh → Ngữ điệu & Cảm xúc mở rộng *(Tính năng thử nghiệm / Experimental)*:** bổ sung điều phối nhịp nghỉ tự động (`--prosody <auto|expressive|off>`), sắc thái cảm xúc (`--emotion vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap`), các tag kể chuyện (`[kinh dị]`, `[cười lạnh]`, `[thì thầm]`, `[nghỉ 0.8s]`…) và mượn nhịp liên giọng `--emotion-ref <giọng|id|tệp>` (có thể tắt về đọc phẳng truyền thống bằng `--prosody off`). 🎧 [Nghe so sánh trực tiếp các giọng & cảm xúc](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/) · [bảng chi tiết](docs/emotions/README.md).
+> - **Ngữ cảnh → Ngữ điệu tự động (Chính thức · mặc định bật `--prosody auto`) & Clean-Voice 48 kHz:** tự nhận diện lời thoại (`— …`), câu hỏi (`?`), cảm thán (`!`), dấu lửng (`…`), số liệu để ngắt nghỉ có hồn mà không cần gắn tag (`--prosody expressive` nhấn mạnh hơn, `--prosody off` đọc phẳng); lấy mẫu RVQ phân cấp, chống nuốt chữ đầu câu (`On10 = 0.0000`) và khử chói dải `2.5–5.5 kHz`.
+> - **🧪 Cảm xúc mở rộng & Mượn nhịp `--emotion-ref` *(Đang thử nghiệm / Experimental)*:** bổ sung 8 sắc thái (`--emotion vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap`), bộ tag nội tuyến (`[kinh dị]`, `[cười lạnh]`, `[thì thầm]`, `[nghỉ 0.8s]`…) và mượn nhịp liên giọng `--emotion-ref <giọng|id|tệp>`. 🎧 [Studio nghe so sánh 32 mẫu + bảng đối chiếu](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/) · [bảng Markdown](docs/emotions/README.md).
 > - **Tuỳ chỉnh tốc độ `--speed <0.5–2.0>` giữ nguyên cao độ** (từ `v0.2.4`), **mặc định CPU-first** (từ `v0.2.3`) và tốc độ CPU nhanh hơn Python FP32 gốc trên Windows/Linux/macOS. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
-**Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
+**Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc, Ngữ cảnh & Cảm xúc](#6-giọng-đọc-ngữ-cảnh--cảm-xúc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 
 ---
 
@@ -158,29 +158,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 
 Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên cao độ giọng), `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu, đủ bảng ở [mục 5](#5-http-api-chuẩn-openai)), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). `vieneu <lệnh> --help` liệt kê tuỳ chọn riêng của từng lệnh. Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
 
-**Chuẩn hoá văn bản:** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Hỗ trợ sẵn các tiếng đệm gốc của model: `[cười]`, `[thở dài]`, `[hắng giọng]`.
-
-> [!NOTE]
-> **🧪 Ngữ điệu theo ngữ cảnh & Cảm xúc mở rộng *(Tính năng thử nghiệm — Experimental)*:**
-> - **3 chế độ điều phối ngữ cảnh `--prosody <auto|expressive|off>`** *(áp dụng tự động cho cả văn xuôi không gắn tag)*:
->   - `auto` *(mặc định)*: tự nhận diện lời thoại (`— …`), câu hỏi (`?`), câu cảm thán (`!`), dấu lửng (`…`), tin tức/số liệu để phân bổ nhịp nghỉ tự nhiên.
->   - `expressive`: tách câu sâu hơn và đẩy mạnh tương phản trầm ấm (`…`) ↔ hào hứng (`!`), phù hợp đọc truyện / làm video không cần chèn tag thủ công.
->   - `off`: tắt tự điều phối ngữ cảnh, quay về luồng chia đoạn phẳng truyền thống như các bản trước.
-> - **Sắc thái cảm xúc & mượn nhịp:** `--style <auto|tu_nhien|tin_tuc|doc_truyen>`, `--emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>`, `--emotion-ref <giọng|id|tệp>` cùng bộ tag nội tuyến (`[vui]`, `[buồn]`, `[thì thầm]`, `[kể chuyện]`, `[kinh dị]`, `[gấp gáp]`, `[trang trọng]`, `[khúc khích]`, `[cười lạnh]`, `[nức nở]`, `[ừm]`, `[suỵt]`, `[nghỉ 0.8s]`…). Độ chênh sắc thái phụ thuộc từng giọng đọc / ngữ cảnh và đang tiếp tục được tinh chỉnh.
-> - 🎧 **Nghe đối chiếu trực tiếp (32 mẫu `off / auto / expressive / vui / buon / kinh_di / --emotion-ref` trên 4 giọng Nam/Nữ, WAV 48 kHz gốc):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/ ([bảng số đo & nội dung truyền đi](docs/emotions/README.md)).
-> ```bash
-> # Ngữ cảnh tự động mặc định (`auto`) vs nhấn mạnh tương phản (`expressive`) trên văn bản không tag:
-> ./vieneu speak -v hai_dang --prosody auto       -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đừng đi mà, ở lại đây đi!" -o auto.wav
-> ./vieneu speak -v hai_dang --prosody expressive -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đừng đi mà, ở lại đây đi!" -o expressive.wav
->
-> # Kể chuyện kinh dị đêm khuya (hạ trầm + tách nhịp hồi hộp + đuôi vang tối nhẹ):
-> ./vieneu speak -v hai_dang --emotion-ref thien_tam_duc \
->   -t "[kinh dị] Đã quá hai giờ sáng… [cười lạnh] Đừng vội mừng. [thì thầm] Có ai đó sau lưng bạn đấy!" -o horror.wav
->
-> # Đổi sắc thái vui tươi hoặc tắt điều phối ngữ cảnh về đọc phẳng:
-> ./vieneu speak -v truc_ly --emotion vui -t "[vui] [khúc khích] Kế hoạch thành công rồi!" -o happy.wav
-> ./vieneu speak -v hai_dang --prosody off -t "Đọc phẳng truyền thống." -o flat.wav
-> ```
+**Chuẩn hoá văn bản & Ngữ cảnh tự động (mặc định bật `auto`):** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Khi chạy `speak` / `stream` / `serve` / `worker` không truyền cờ, hệ thống **tự bật `--prosody auto`** để ngắt nghỉ theo ngữ cảnh câu thoại, câu hỏi và dấu lửng (`--prosody expressive` để nhấn mạnh hơn, `--prosody off` để đọc phẳng). Xem hướng dẫn chi tiết, bảng tag cảm xúc *(🧪 thử nghiệm)* và ví dụ đầy đủ ở [mục 6](#6-giọng-đọc-ngữ-cảnh--cảm-xúc) hoặc nghe thử 32 mẫu tại [Emotion Studio](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/).
 
 ---
 
@@ -204,7 +182,7 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application
 | `GET /v1/voices` · `GET /v1/voices/{id}` | Danh sách / chi tiết giọng (cả giọng nhân bản) |
 | `POST /v1/voices/clone` · `DELETE /v1/voices/{id}` | Lưu / xoá giọng nhân bản (`voices/<id>.json`) |
 | `GET /v1/models` · `POST /v1/models/unload` | Danh sách model / giải phóng model khỏi RAM ngay |
-| `POST /v1/g2p` | Chuẩn hoá văn bản, phiên âm IPA, token |
+| `POST /v1/g2p` | Chuẩn hoá văn bản, kế hoạch chia đoạn ngữ cảnh (`prosody`/`emotion`/`varispeed`/`gap_secs`), phiên âm IPA, token |
 | `GET /health` | Trạng thái (không đánh thức model đang ngủ) |
 
 Dùng với OpenAI SDK — các tên giọng OpenAI được ánh xạ sẵn (`alloy`→Hải Đăng, `echo`→Minh Đức, `fable`→Thanh Bình, `onyx`→Đức Trí, `nova`→Ngọc Huyền, `shimmer`→Mai Anh):
@@ -235,10 +213,10 @@ Chạy dưới `systemd`: `ExecStart=/opt/vieneu/vieneu serve --host 0.0.0.0 --p
 | `denoise` · `use_ref_codes` (`useRefCodes`) | `--no-denoise` · `--no-ref-codes` | true/false (true) |
 | `seed` | `--seed` | số nguyên ≥ 0 |
 | `speed` | `--speed` | 0.5–2 (1, giữ nguyên cao độ giọng — mọi model) |
-| `prosody` | `--prosody` | `auto` · `expressive` · `off` (`auto`) — *thử nghiệm* |
-| `style` | `--style` | `auto` · `tu_nhien` · `tin_tuc` · `doc_truyen` (`auto`) — *thử nghiệm* |
-| `emotion` | `--emotion` | `neutral` · `vui` · `buon` · `thi_tham` · `ke_chuyen` · `kinh_di` · `trang_trong` · `gap_gap` (`neutral`) — *thử nghiệm* |
-| `emotion_ref` · `emotionRef` | `--emotion-ref` | tên giọng / `id` giọng clone (`none` để xoá; CLI/server default nhận thêm tệp `.wav`/`.json`) — *thử nghiệm* |
+| `prosody` | `--prosody` | `auto` *(mặc định bật)* · `expressive` · `off` (cũng nhận `true`/`false`) |
+| `style` | `--style` | `auto` *(mặc định)* · `tu_nhien` · `tin_tuc` · `doc_truyen` |
+| `emotion` | `--emotion` | `neutral` · `vui` · `buon` · `thi_tham` · `ke_chuyen` · `kinh_di` · `trang_trong` · `gap_gap` (`neutral`) — *🧪 thử nghiệm* |
+| `emotion_ref` · `emotionRef` | `--emotion-ref` | tên giọng / `id` giọng clone (`none` để xoá; CLI/server default nhận thêm tệp `.wav`/`.json`; HTTP request chặn tệp cục bộ) — *🧪 thử nghiệm* |
 | `steps` · `cfg` · `sway` | `--steps` · `--cfg` · `--sway` | chỉ model `nano`: 1–64 (16) · 0–10 (3) · -2–2 (0) |
 
 - Trường `voice` nhận: tên/slug có sẵn, tên giọng OpenAI, hoặc id giọng clone đã lưu (cả CLI `-v` và `worker`).
@@ -252,12 +230,14 @@ echo '{"id":"1","directory":"/tmp/out","scenes":[{"narration":"Xin chào.","voic
   | ./vieneu worker --model q8
 ```
 
-- Request: `directory` (thư mục ghi `scene-<n>.wav`, phải tồn tại), `scenes` (1–60 phần tử `{narration, voice?}`, mỗi đoạn ≤ 600 ký tự), `voice` mặc định, `outputOffset`, `stream`, `referenceAudio` (đường dẫn mẫu để nhân bản), `voiceProfile` (hồ sơ `.json`), `options` (tham số ở bảng trên; `threads` 0–16 trong JSON chỉ áp dụng cho session ONNX lúc nạp model — với backend mặc định Candle hãy truyền `--threads <N>` khi khởi chạy `vieneu worker`). `{"action":"unload"}` giải phóng model ngay.
+- Request: `directory` (thư mục ghi `scene-<n>.wav`, phải tồn tại), `scenes` (1–60 phần tử `{narration, voice?, prosody?, style?, emotion?, emotionRef?, options?}`, mỗi đoạn ≤ 600 ký tự), `voice` mặc định, `outputOffset`, `stream`, `referenceAudio` (đường dẫn mẫu để nhân bản), `voiceProfile` (hồ sơ `.json`), `options` (tham số ở bảng trên, mặc định `prosody: "auto"`; `threads` 0–16 trong JSON chỉ áp dụng cho session ONNX lúc nạp model — với backend mặc định Candle hãy truyền `--threads <N>` khi khởi chạy `vieneu worker`). `{"action":"unload"}` giải phóng model ngay.
 - Sự kiện: `loading`, `loaded`, `scene` (xong một đoạn), `audio` (khi `stream`: PCM base64 từng phần), `timing`, `complete`, `error`, `unloaded`.
 
 ---
 
-## 6. Giọng đọc
+## 6. Giọng đọc, Ngữ cảnh & Cảm xúc
+
+### 6.1 Danh mục 33 giọng dựng sẵn
 
 33 giọng dùng chung cho `base`, `q8`, `enhanced` (21 Bắc · 2 Trung · 10 Nam; 18 nam · 15 nữ). Gọi bằng tên có dấu (`"Hải Đăng"`), slug (`hai_dang`) hoặc bí danh. ⭐ = giọng nổi bật.
 
@@ -268,6 +248,75 @@ echo '{"id":"1","directory":"/tmp/out","scenes":[{"narration":"Xin chào.","voic
 | **Nam** | `adam` Adam · `gia_huy` Gia Huy · `minh_triet` Minh Triết · `thai_son` Thái Sơn · `duc_tri` Đức Trí | ⭐ `thuy_dung` Thùy Dung · `kim_oanh` Kim Oanh · `kim_thanh` Kim Thanh · `my_duyen` Mỹ Duyên · `thuc_doan` Thục Đoan |
 
 Phong cách (tự nhiên / tin tức / kể chuyện / đọc truyện) và bí danh: `./vieneu voices` hoặc `--style tin_tuc`. Model `nano` có 11 giọng riêng: `./vieneu voices --model nano`.
+
+### 6.2 Ngữ cảnh → Ngữ điệu *(Chính thức · Mặc định bật `auto`)*
+
+Từ `v0.2.5`, mọi lệnh (`speak`, `stream`, `clone`, `serve`, `worker`, `g2p`) đều **tự bật `--prosody auto` theo mặc định**. Hệ thống phân tích văn bản tiếng Việt trước khi gấp dấu câu để tự nhận diện: lời thoại (`— …`), câu hỏi (`?`), câu cảm thán (`!`), câu lắng đọng/dấu lửng (`…`), câu dẫn truyện và câu tin tức/số liệu — từ đó chia nhịp nghỉ đa tầng và điều chỉnh nhịp đọc tự nhiên **mà không cần chèn thêm tag**.
+
+| Chế độ (`--prosody` / JSON `prosody`) | Trạng thái | Cơ chế xử lý | Khi nào nên dùng |
+| :--- | :---: | :--- | :--- |
+| **`auto`** *(hoặc `true`)* | **Mặc định bật** | Tự nhận diện dấu `…`, `?`, `!`, lời thoại `— …`, số liệu; điều phối nhịp nghỉ 8 tầng & co giãn nhẹ (`0.985×–1.010×`), giữ màu âm gốc tự nhiên | Dùng hàng ngày cho đọc bài, tin tức, hội thoại, chatbot — không cần thêm cờ |
+| **`expressive`** *(alias: `vivid`, `manh`)* | Chính thức | Tự tách riêng câu trầm tư (`…`, `0.965×`, nghỉ `1.30×`, âm ấm `StoryWarm`) và đẩy rõ lời thoại / cảm thán (`!`, `1.030×`, sáng giọng `HappyBright`) | Đọc truyện dài, lồng tiếng video Reels/YouTube từ văn xuôi không cần gõ tag |
+| **`off`** *(hoặc `false`, `flat`)* | Chính thức | Tắt tự điều phối ngữ cảnh, chia đoạn phẳng như `v0.2.4` *(các tag gõ tay vẫn hoạt động)* | Khi cần giọng đọc đều nhịp tuyệt đối hoặc so sánh A/B với bản cũ |
+
+```bash
+# 1. Mặc định không cần truyền cờ -> tự chạy --prosody auto:
+./vieneu speak -v hai_dang -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đi đâu thế? Quay lại đây đi!" -o auto.wav
+
+# 2. Nhấn mạnh tương phản ngữ cảnh cho đọc truyện / video không gắn tag:
+./vieneu speak -v hai_dang --prosody expressive -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đừng đi mà, ở lại đây đi!" -o expressive.wav
+
+# 3. Tắt điều phối ngữ cảnh về đọc phẳng & xem kế hoạch chia đoạn bằng `g2p`:
+./vieneu speak -v hai_dang --prosody off -t "Đọc phẳng truyền thống." -o flat.wav
+./vieneu g2p --prosody expressive -f truyen.txt
+
+# 4. Qua HTTP API (`prosody` mặc định là "auto" nếu không gửi):
+curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"voice":"hai_dang","input":"Đêm mùa đông năm ấy… — Con đã về rồi đấy à?","prosody":"expressive"}' -o story.wav
+```
+
+### 6.3 Cảm xúc mở rộng & Mượn nhịp `--emotion-ref` *(🧪 Đang thử nghiệm)*
+
+> [!NOTE]
+> **Tính năng đang thử nghiệm (`Experimental`):** Các tiếng đệm gốc của model (`[cười]`, `[thở dài]`, `[hắng giọng]`) hoạt động ổn định sẵn; riêng nhóm **cảm xúc mở rộng (`--emotion`, tag cảm xúc `[vui]`/`[kinh dị]`/…, và `--emotion-ref`)** hiện đang ở trạng thái **thử nghiệm** — mức độ tương phản phụ thuộc vào từng chất giọng và đang tiếp tục được tinh chỉnh. Nghe đối chiếu trực tiếp 32 mẫu WAV 48 kHz + bảng số đo tại **[🎧 Studio Ngữ cảnh & Cảm xúc](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/)** ([bảng Markdown](docs/emotions/README.md)).
+
+**Các sắc thái cảm xúc (`--emotion` / JSON `emotion` / tag trong văn bản):**
+
+| Giá trị `--emotion` | Tag trong văn bản | Biến tốc & Cao độ (Windowed-Sinc) | Nhịp nghỉ & Âm học |
+| :--- | :--- | :---: | :--- |
+| `neutral` *(mặc định)* | `[bình thường]`, `[/emotion]` | `1.000×` (`0.0 st`) | Theo chế độ `--prosody` |
+| `vui` *(alias: `happy`)* | `[vui]`, `[hào hứng]` | `1.045×` (`+0.76 st`) | Nghỉ gọn `0.78×`, `HappyBright` sáng giọng |
+| `buon` *(alias: `sad`)* | `[buồn]`, `[trầm lắng]` | `0.935×` (`-1.16 st`) | Tách câu nghỉ sâu `1.50×`, `SadWarm` trầm ấm |
+| `ke_chuyen` *(alias: `story`)* | `[kể chuyện]`, `[đọc truyện]` | `0.960×` (`-0.71 st`) | Tách câu `1.28×`, `StoryWarm` ấm giọng |
+| `thi_tham` *(alias: `whisper`)* | `[thì thầm]`, `[nói nhỏ]` | `0.945×` (`-0.98 st`) | Nghỉ `1.30×`, `WhisperSoft` dịu nhẹ |
+| **`kinh_di`** *(alias: `horror`)* | `[kinh dị]`, `[ma mị]`, `[truyện ma]` | **`0.895×` (`-1.92 st`)** | Tự tách vế hồi hộp (`0.48s–1.50s`), `HorrorDark` trầm gần mic + vang phòng tối nhẹ `89/149 ms` |
+| `trang_trong` *(alias: `serious`)* | `[trang trọng]`, `[nghiêm túc]` | `0.985×` (`-0.26 st`) | Nhịp chững chạc `0.92×`, rõ chữ |
+| `gap_gap` *(alias: `urgent`)* | `[gấp gáp]`, `[khẩn cấp]` | `1.065×` (`+1.09 st`) | Nhịp dồn dập `0.62×`, `UrgentCrisp` |
+
+**Tiếng đệm & ngắt nghỉ nội tuyến (tự khớp whitelist — các cụm thường như `[1]`, `[TP.HCM]` vẫn đọc bình thường):**
+- Tiếng đệm gốc: `[cười]`, `[thở dài]`, `[hắng giọng]`.
+- Biến thể thử nghiệm: `[khúc khích]`, `[cười lạnh]`, `[cười ma mị]`, `[haizz]`, `[rùng mình]`, `[ừm]`, `[ồ]`, `[suỵt]`, `[giật mình]`, `[nức nở]`.
+- Ngắt nghỉ chủ động: `[nghỉ]`, `[nghỉ 0.8s]`, `[pause:500ms]`.
+
+**Mượn nhịp cảm xúc liên giọng (`--emotion-ref` / JSON `emotion_ref` · `emotionRef`):** ghép mã nhịp đọc từ một giọng preset khác, `id` giọng clone hoặc tệp `.wav` (mã hoá thuần Rust 48 kHz, 0 cần ORT) trong khi **giữ nguyên màu giọng `-v`**. Vì lý do bảo mật, các request gửi qua HTTP API chỉ nhận tên giọng preset / `id` giọng clone (chặn đọc tệp cục bộ; truyền `"none"` để xoá mặc định server).
+
+```bash
+# Kể chuyện kinh dị đêm khuya (giữ giọng Hải Đăng, mượn nhịp trầm chậm từ Thiền Tâm Đức):
+./vieneu speak -v hai_dang --emotion-ref thien_tam_duc \
+  -t "[kinh dị] Đã quá hai giờ sáng… [cười lạnh] Đừng vội mừng. [thì thầm] Có ai đó đang đứng sát sau lưng bạn đấy!" -o horror.wav
+
+# Chuyển nhiều sắc thái trong cùng một câu lệnh:
+./vieneu speak -v truc_ly \
+  -t "[vui] [khúc khích] Kế hoạch thành công rồi! [nghỉ 0.6s] [thì thầm] [suỵt] Đừng nói lớn tiếng nhé." -o multi.wav
+
+# HTTP API (kết hợp emotion + emotion_ref):
+curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" \
+  -d '{"voice":"hai_dang","input":"[kinh dị] Đã quá hai giờ sáng…","emotion":"kinh_di","emotion_ref":"thien_tam_duc"}' -o horror_api.wav
+
+# Kiểm tra kế hoạch chia đoạn ngữ cảnh & cảm xúc qua API /v1/g2p:
+curl -X POST http://127.0.0.1:8080/v1/g2p -H "Content-Type: application/json" \
+  -d '{"text":"[kinh dị] Đã quá hai giờ sáng…","prosody":"expressive"}'
+```
 
 ---
 

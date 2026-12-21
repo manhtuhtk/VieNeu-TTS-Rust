@@ -67,9 +67,9 @@ THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị 
   --no-denoise                Tắt khử nhiễu giọng mẫu khi nhân bản
   --no-ref-codes              Không dùng mã tham chiếu của giọng
   --speed <0.5–2>             Tốc độ đọc giữ nguyên cao độ giọng (mặc định 1.0; hỗ trợ mọi model)
-  --prosody <auto|expressive|off>  [Thử nghiệm] Ngữ cảnh -> ngữ điệu tự động (mặc định: auto)
-  --style <auto|tu_nhien|tin_tuc|doc_truyen>  [Thử nghiệm] Phong cách đọc neural cho v3-Turbo
-  --emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>  [Thử nghiệm] Sắc thái cảm xúc mặc định cho toàn văn bản
+  --prosody <auto|expressive|off>  Ngữ cảnh -> ngữ điệu tự động (chính thức; mặc định bật: auto)
+  --style <auto|tu_nhien|tin_tuc|doc_truyen>  Phong cách đọc neural cho v3-Turbo (mặc định: auto)
+  --emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>  [Thử nghiệm] Sắc thái cảm xúc toàn văn bản
   --emotion-ref <giọng|id|tệp>  [Thử nghiệm] Mượn nhịp đọc/cảm xúc từ giọng khác hoặc tệp WAV (giữ nguyên màu giọng -v)
   --steps <1–64> --cfg <0–10> --sway <-2–2>  Flow-matching cho `--model nano`
   Giá trị ngoài khoảng được tự kẹp về biên; giá trị sai kiểu báo lỗi.
@@ -190,8 +190,11 @@ fn print_command_help(cmd: &str) -> bool {
   --json                      Xuất JSON
   --delete <voice_id>         Xoá giọng clone đã lưu
   -m, --model nano            Giọng của model nano"#,
-        "g2p" => r#"vieneu g2p [tuỳ chọn] <văn bản>  — Chuẩn hoá, chia đoạn, phiên âm IPA, token
+        "g2p" => r#"vieneu g2p [tuỳ chọn] <văn bản>  — Chuẩn hoá, chia đoạn ngữ cảnh, phiên âm IPA, token
   -t, --text <văn bản>        Văn bản (hoặc truyền trực tiếp sau lệnh)
+  -f, --file <tệp.txt>        Đọc văn bản từ tệp
+  --prosody <auto|expressive|off>  Chế độ ngữ cảnh (mặc định: auto)
+  --style / --emotion         Xem kế hoạch chia đoạn theo phong cách / cảm xúc [thử nghiệm]
   --max-chars <60–400>        Độ dài tối đa mỗi đoạn"#,
         "info" => "vieneu info [--home <thư mục>]  — Kiểm tra tăng tốc, ONNX Runtime và model đã tải",
         _ => return false,
@@ -716,6 +719,7 @@ fn cmd_voices(args: &[String]) -> Result<(), String> {
 fn cmd_g2p(args: &[String]) -> Result<(), String> {
     let mut common = CommonOpts::default();
     let mut text_parts: Vec<String> = Vec::new();
+    let mut file_opt: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if try_parse_common(args, &mut i, &mut common)? {
@@ -724,6 +728,7 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
         }
         match args[i].as_str() {
             "-t" | "--text" => text_parts.push(next_val(args, &mut i, "--text")?.to_string()),
+            "-f" | "--file" => file_opt = Some(PathBuf::from(next_val(args, &mut i, "--file")?)),
             other if other.starts_with('-') => {
                 return Err(format!("Tham số không hỗ trợ cho `g2p`: {other}"));
             }
@@ -731,10 +736,14 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let text = text_parts.join(" ").trim().to_string();
-    if text.is_empty() {
-        return Err("Cần truyền văn bản cho lệnh `g2p`, ví dụ: vieneu g2p \"Xin chào!\"".to_string());
-    }
+    let joined = text_parts.join(" ").trim().to_string();
+    let text = if !joined.is_empty() {
+        joined
+    } else if file_opt.is_some() {
+        load_input_text(None, file_opt)?
+    } else {
+        return Err("Cần truyền văn bản cho lệnh `g2p`, ví dụ: vieneu g2p \"Xin chào!\" hoặc `vieneu g2p -f input.txt`.".to_string());
+    };
     let home = resolve_home(common.home_override.as_deref());
     let dict = resolve_sea_g2p_dict(&home)
         .ok_or_else(|| "Không tìm thấy models/sea_g2p.bin (chạy `vieneu download`).".to_string())?;
@@ -1532,5 +1541,74 @@ mod cli_tests {
         // Local custom path in VIENEU_MODEL falls back cleanly to `base` instead of failing.
         let (_, opts_path) = parse_download_args(&[], Some("./models/my-finetune"), None).unwrap();
         assert!(opts_path.include_base);
+    }
+
+    #[test]
+    fn test_prosody_default_is_auto_and_all_cli_emotion_flags() {
+        use vieneu_tts::{ProsodyMode, SpanEmotion, StyleChoice};
+
+        let mut opts = CommonOpts::default();
+        assert_eq!(opts.params.prosody_mode, ProsodyMode::Auto, "default prosody must be auto");
+        assert_eq!(opts.params.style_override, StyleChoice::Auto);
+        assert_eq!(opts.params.emotion_override, SpanEmotion::Neutral);
+        assert_eq!(opts.params.emotion_ref, None);
+
+        for (flag, val, check) in [
+            ("--prosody", "auto", "auto"),
+            ("--prosody", "expressive", "expressive"),
+            ("--prosody", "off", "off"),
+        ] {
+            let args: Vec<String> = vec![flag.into(), val.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.params.prosody_mode.as_str(), check);
+        }
+
+        for (val, expected) in [
+            ("auto", StyleChoice::Auto),
+            ("tu_nhien", StyleChoice::TuNhien),
+            ("tin_tuc", StyleChoice::TinTuc),
+            ("doc_truyen", StyleChoice::DocTruyen),
+        ] {
+            let args: Vec<String> = vec!["--style".into(), val.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.params.style_override, expected);
+        }
+
+        for (val, expected) in [
+            ("neutral", SpanEmotion::Neutral),
+            ("vui", SpanEmotion::Happy),
+            ("buon", SpanEmotion::Sad),
+            ("thi_tham", SpanEmotion::Whisper),
+            ("ke_chuyen", SpanEmotion::Story),
+            ("kinh_di", SpanEmotion::Horror),
+            ("trang_trong", SpanEmotion::Serious),
+            ("gap_gap", SpanEmotion::Urgent),
+        ] {
+            let args: Vec<String> = vec!["--emotion".into(), val.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.params.emotion_override, expected);
+        }
+
+        let er_set: Vec<String> = vec!["--emotion-ref".into(), "thien_tam_duc".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&er_set, &mut i, &mut opts).unwrap());
+        assert_eq!(opts.params.emotion_ref.as_deref(), Some("thien_tam_duc"));
+
+        let er_clear: Vec<String> = vec!["--emotion-ref".into(), "none".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&er_clear, &mut i, &mut opts).unwrap());
+        assert_eq!(opts.params.emotion_ref, None);
+
+        for bad in [
+            vec!["--prosody".into(), "unknown".into()],
+            vec!["--style".into(), "unknown".into()],
+            vec!["--emotion".into(), "unknown".into()],
+        ] {
+            let mut i = 0;
+            assert!(try_parse_common(&bad, &mut i, &mut opts).is_err());
+        }
     }
 }

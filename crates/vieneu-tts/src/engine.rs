@@ -5893,6 +5893,31 @@ fn validate_and_parse_options(
     Ok((merged.apply(&SynthParams::default()), threads, merged.seed))
 }
 
+/// Merge optional per-scene `options` or top-level `prosody`/`style`/`emotion`/`emotion_ref`
+/// overrides on top of the request's base [`SynthParams`].
+fn resolve_worker_scene_params(base_params: &SynthParams, scene: &Value) -> Result<SynthParams, String> {
+    let mut ov = crate::synth_opts::SynthOverrides::default();
+    if let Some(scene_opts) = scene.get("options").filter(|v| v.is_object()) {
+        let parsed: crate::synth_opts::SynthOverrides = serde_json::from_value(scene_opts.clone())
+            .map_err(|e| format!("Invalid scene options: {e}"))?;
+        ov.merge(&parsed);
+    }
+    if let Some(obj) = scene.as_object() {
+        for key in ["prosody", "style", "emotion", "emotion_ref", "emotionRef"] {
+            if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+                let raw = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    other => return Err(format!("Invalid scene `{key}`: {other}")),
+                };
+                ov.set_from_str(key, &raw)
+                    .map_err(|e| format!("Invalid scene `{key}`: {e}"))?;
+            }
+        }
+    }
+    Ok(ov.apply(base_params))
+}
+
 /// Defaults and runtime settings of the JSON-lines `worker`.
 #[derive(Debug, Clone)]
 pub struct WorkerOptions {
@@ -6085,6 +6110,7 @@ fn execute_worker_request(
                 scene_voices[index].clone()
             };
 
+        let scene_params = resolve_worker_scene_params(&params, scene)?;
         let wav_path = directory.join(format!("scene-{}.wav", index + output_offset));
         let started = Instant::now();
 
@@ -6098,7 +6124,7 @@ fn execute_worker_request(
                 &spk_emb,
                 ref_codes.as_deref(),
                 nano_style.as_deref(),
-                &params,
+                &scene_params,
                 &mut rng,
                 |chunk| {
                     if chunk.iter().any(|x| !x.is_finite())
@@ -6173,7 +6199,7 @@ fn execute_worker_request(
                 &spk_emb,
                 ref_codes.as_deref(),
                 nano_style.as_deref(),
-                &params,
+                &scene_params,
                 scene_cloning,
                 &mut rng,
             )?;
@@ -8735,5 +8761,29 @@ mod tests {
             .sqrt();
         assert!(tail_rms < 1e-4, "expected silent tail (< 1e-4), got {tail_rms}");
         assert!(trimmed.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_worker_options_default_auto_and_per_scene_overrides() {
+        let (base_p, _, _) =
+            validate_and_parse_options(&json!({}), &crate::synth_opts::SynthOverrides::default(), 0)
+                .unwrap();
+        assert_eq!(base_p.prosody_mode, crate::prosody::ProsodyMode::Auto);
+        assert_eq!(base_p.emotion_override, crate::prosody::SpanEmotion::Neutral);
+
+        let sc = json!({
+            "narration": "Đã quá hai giờ sáng…",
+            "prosody": "expressive",
+            "emotion": "kinh_di",
+            "emotionRef": "thien_tam_duc"
+        });
+        let sp = resolve_worker_scene_params(&base_p, &sc).unwrap();
+        assert_eq!(sp.prosody_mode, crate::prosody::ProsodyMode::Expressive);
+        assert_eq!(sp.emotion_override, crate::prosody::SpanEmotion::Horror);
+        assert_eq!(sp.emotion_ref.as_deref(), Some("thien_tam_duc"));
+
+        let sc_off = json!({ "narration": "Đọc phẳng.", "prosody": false });
+        let sp_off = resolve_worker_scene_params(&base_p, &sc_off).unwrap();
+        assert_eq!(sp_off.prosody_mode, crate::prosody::ProsodyMode::Off);
     }
 }
