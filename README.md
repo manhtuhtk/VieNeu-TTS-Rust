@@ -18,7 +18,7 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 > [!TIP]
 > **Có gì mới ở `v0.2.5`:**
 > - **Chất lượng âm thanh Clean-Voice 48 kHz:** lấy mẫu RVQ phân cấp, chống nuốt chữ đầu câu (tự kiểm tra frame & phụ âm đầu câu + fade-in 4 ms), khử chói dải `2.5–5.5 kHz` + de-esser êm tai, giữ nguyên ngữ điệu câu hỏi ngắn (`?`) / cảm thán (`!`) và cắt khoảng lặng thông minh cho mẫu tham chiếu dài.
-> - **🧪 Ngữ cảnh → Ngữ điệu & Cảm xúc mở rộng *(Tính năng thử nghiệm / Experimental)*:** bổ sung điều phối nhịp nghỉ tự động (`--prosody <auto|expressive|off>`), sắc thái cảm xúc (`--emotion vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap`), các tag kể chuyện (`[kinh dị]`, `[cười lạnh]`, `[thì thầm]`, `[nghỉ 0.8s]`…) và mượn nhịp liên giọng `--emotion-ref <giọng|id|tệp>` (có thể tắt về đọc phẳng truyền thống bằng `--prosody off`).
+> - **🧪 Ngữ cảnh → Ngữ điệu & Cảm xúc mở rộng *(Tính năng thử nghiệm / Experimental)*:** bổ sung điều phối nhịp nghỉ tự động (`--prosody <auto|expressive|off>`), sắc thái cảm xúc (`--emotion vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap`), các tag kể chuyện (`[kinh dị]`, `[cười lạnh]`, `[thì thầm]`, `[nghỉ 0.8s]`…) và mượn nhịp liên giọng `--emotion-ref <giọng|id|tệp>` (có thể tắt về đọc phẳng truyền thống bằng `--prosody off`). 🎧 [Nghe so sánh trực tiếp các giọng & cảm xúc](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/) · [bảng chi tiết](docs/emotions/README.md).
 > - **Tuỳ chỉnh tốc độ `--speed <0.5–2.0>` giữ nguyên cao độ** (từ `v0.2.4`), **mặc định CPU-first** (từ `v0.2.3`) và tốc độ CPU nhanh hơn Python FP32 gốc trên Windows/Linux/macOS. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
@@ -164,6 +164,7 @@ Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên ca
 > **🧪 Ngữ điệu theo ngữ cảnh & Cảm xúc mở rộng *(Tính năng thử nghiệm — Experimental)*:**
 > - Các tham số `--prosody <auto|expressive|off>`, `--style <auto|tu_nhien|tin_tuc|doc_truyen>`, `--emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>`, `--emotion-ref <giọng|id|tệp>` cùng bộ tag nội tuyến mở rộng (`[vui]`, `[buồn]`, `[thì thầm]`, `[kể chuyện]`, `[kinh dị]`, `[gấp gáp]`, `[trang trọng]`, `[khúc khích]`, `[cười lạnh]`, `[nức nở]`, `[ừm]`, `[suỵt]`, `[nghỉ 0.8s]`…) hiện là **tính năng thử nghiệm**. Độ chênh sắc thái phụ thuộc từng giọng đọc / ngữ cảnh và đang tiếp tục được tinh chỉnh.
 > - Nếu muốn tắt tự điều phối ngữ điệu để đọc phẳng như các bản trước, truyền `--prosody off`.
+> - 🎧 **Nghe đối chiếu trực tiếp (4 giọng Nam/Nữ × các cảm xúc, WAV 48 kHz gốc):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/ ([bảng số đo & nội dung truyền đi](docs/emotions/README.md)).
 > ```bash
 > # Kể chuyện kinh dị đêm khuya (hạ trầm + tách nhịp hồi hộp + đuôi vang tối nhẹ):
 > ./vieneu speak -v hai_dang --emotion-ref thien_tam_duc \

@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VieNeu-TTS-Rust v0.2.5 — Studio So Sánh Giọng Đọc &amp; Cảm Xúc (Thử Nghiệm)</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #131a2a;
+      --surface-2: #1b253b;
+      --border: #26334d;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.16);
+      --cyan: #22d3ee;
+      --green: #10b981;
+      --purple: #a78bfa;
+      --rose: #fb7185;
+      --amber: #fbbf24;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at top right, #1c1836 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 28px 18px 80px;
+    }
+
+    header {
+      background: linear-gradient(135deg, rgba(167, 139, 250, 0.14), rgba(249, 115, 22, 0.12), rgba(34, 211, 238, 0.1));
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px 26px;
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 1.38rem;
+      letter-spacing: -0.02em;
+    }
+
+    .badge-ver {
+      background: var(--accent);
+      color: #0b0f19;
+      font-size: 0.76rem;
+      font-weight: 800;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .badge-exp {
+      background: rgba(251, 191, 36, 0.16);
+      color: var(--amber);
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .repo-link {
+      color: var(--cyan);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.86rem;
+      padding: 7px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(34, 211, 238, 0.35);
+      background: rgba(34, 211, 238, 0.08);
+      transition: background 0.15s ease;
+    }
+
+    .repo-link:hover { background: rgba(34, 211, 238, 0.18); }
+
+    .subtitle {
+      color: var(--muted);
+      margin: 6px 0 14px;
+      font-size: 0.94rem;
+    }
+
+    .exp-banner {
+      background: rgba(251, 191, 36, 0.09);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      border-radius: 12px;
+      padding: 12px 15px;
+      margin-bottom: 16px;
+      font-size: 0.87rem;
+      color: #fde68a;
+    }
+
+    .exp-banner code {
+      background: rgba(11, 15, 25, 0.55);
+      color: #fff;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 0.84em;
+    }
+
+    .filter-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .filter-label {
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      min-width: 78px;
+    }
+
+    .pill {
+      background: rgba(11, 15, 25, 0.75);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font: inherit;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .pill:hover { border-color: var(--cyan); }
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0f19;
+      font-weight: 700;
+    }
+
+    .summary-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin: 18px 2px 14px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .summary-bar strong { color: var(--text); }
+
+    .section-block {
+      margin-bottom: 28px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin: 0 2px 10px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 800;
+    }
+
+    .section-head span {
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .script-box {
+      background: rgba(19, 26, 42, 0.85);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--cyan);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
+      font-size: 0.88rem;
+    }
+
+    .script-box-label {
+      display: block;
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--cyan);
+      margin-bottom: 5px;
+    }
+
+    .script-box p {
+      margin: 0;
+      white-space: pre-line;
+      color: #dbeafe;
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 540px), 1fr));
+      gap: 12px;
+    }
+
+    .track {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+      scroll-margin: 24px 0 130px;
+    }
+
+    .track:hover { border-color: #3a4f78; }
+    .track.playing { border-color: var(--green); background: rgba(16, 185, 129, 0.08); }
+    .track.targeted { box-shadow: 0 0 0 2px var(--accent); }
+
+    .track-top {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 12px;
+    }
+
+    .t-play {
+      width: 44px;
+      height: 44px;
+      border: 0;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #0b0f19;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .t-play:hover { filter: brightness(1.12); }
+    .t-play svg { width: 18px; height: 18px; fill: currentColor; }
+    .t-play .i-pause { display: none; }
+    .track.playing .t-play { background: var(--green); }
+    .track.playing .i-pause { display: block; }
+    .track.playing .i-play { display: none; }
+
+    .t-title {
+      margin: 0 0 4px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .tag {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .tag-voice { background: rgba(34, 211, 238, 0.14); color: #67e8f9; border: 1px solid rgba(34, 211, 238, 0.35); }
+    .tag-off { background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
+    .tag-vui { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.38); }
+    .tag-buon { background: rgba(96, 165, 250, 0.16); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.38); }
+    .tag-kinh_di { background: rgba(251, 113, 133, 0.16); color: #fda4af; border: 1px solid rgba(251, 113, 133, 0.4); }
+    .tag-multi_ref { background: rgba(167, 139, 250, 0.16); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.38); }
+
+    .t-desc {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    .inline-text {
+      background: rgba(11, 15, 25, 0.55);
+      border: 1px solid rgba(38, 51, 77, 0.8);
+      border-radius: 9px;
+      padding: 8px 11px;
+      font-size: 0.81rem;
+      color: #cbd5e1;
+      white-space: pre-line;
+    }
+
+    .inline-text b {
+      color: var(--cyan);
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: block;
+      margin-bottom: 3px;
+    }
+
+    .cli-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 10px;
+    }
+
+    .cli-row code {
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+      color: #e2e8f0;
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+
+    .btn-mini {
+      background: none;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 9px;
+      font: inherit;
+      font-size: 0.74rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-mini:hover { color: var(--text); border-color: var(--cyan); }
+
+    .metrics-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(38, 51, 77, 0.7);
+    }
+
+    .m-item span {
+      display: block;
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .m-item strong {
+      font-size: 0.84rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .m-item strong.good { color: #34d399; }
+
+    .t-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .t-pick {
+      background: none;
+      color: var(--cyan);
+      border: 1px solid rgba(34, 211, 238, 0.42);
+      border-radius: 9px;
+      padding: 7px 10px;
+      font: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .t-pick:hover { background: rgba(34, 211, 238, 0.12); }
+    .t-pick.active { background: var(--cyan); border-color: var(--cyan); color: #0b0f19; }
+    .t-pick:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    .wav-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.75rem;
+      padding: 6px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .wav-link:hover { color: var(--text); border-color: var(--cyan); }
+
+    /* Sticky bottom player & compare tray */
+    .dock {
+      position: fixed;
+      inset: auto 0 0;
+      z-index: 20;
+      background: var(--surface-2);
+      box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.48);
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+
+    .player, .tray { border-top: 1px solid var(--border); padding: 10px 18px; }
+    .tray[hidden], .player[hidden] { display: none; }
+
+    .tray-inner {
+      max-width: 1144px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      font-size: 0.88rem;
+    }
+
+    .tray-text { flex: 1 1 200px; }
+
+    .primary-btn {
+      background: var(--accent);
+      color: #0b0f19;
+      border: 0;
+      border-radius: 10px;
+      padding: 9px 16px;
+      font: inherit;
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .primary-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .ghost-btn {
+      background: none;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 14px;
+      font: inherit;
+      font-size: 0.84rem;
+      cursor: pointer;
+    }
+
+    .ghost-btn:hover { color: var(--text); border-color: var(--cyan); }
+
+    .player-inner {
+      max-width: 1144px;
+      margin: 0 auto;
+      display: grid;
+      grid-template: "info audio close" auto / minmax(0, 1fr) minmax(0, 1.35fr) 38px;
+      align-items: center;
+      gap: 6px 16px;
+    }
+
+    .player-info { grid-area: info; min-width: 0; font-size: 0.79rem; color: var(--muted); }
+    .player-info strong { display: block; font-size: 0.92rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .player-info span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .player audio { grid-area: audio; width: 100%; height: 40px; }
+
+    .player-close {
+      grid-area: close;
+      width: 38px;
+      height: 38px;
+      border: 0;
+      border-radius: 10px;
+      background: none;
+      color: var(--muted);
+      font-size: 1.15rem;
+      cursor: pointer;
+    }
+
+    .player-close:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+
+    /* A/B/C/D Compare Modal */
+    dialog.compare {
+      width: min(740px, calc(100vw - 24px));
+      max-height: calc(100dvh - 32px);
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    }
+
+    dialog.compare::backdrop { background: rgba(5, 8, 15, 0.78); backdrop-filter: blur(4px); }
+
+    .cmp-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .cmp-top h2 { margin: 0; font-size: 1.05rem; }
+
+    .cmp-body { padding: 16px 20px 22px; overflow-y: auto; max-height: calc(100dvh - 110px); }
+
+    .cmp-hint { margin: 0 0 12px; font-size: 0.85rem; color: var(--muted); }
+
+    .cmp-transport {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+    }
+
+    .cmp-transport .t-play { width: 42px; height: 42px; }
+    .cmp-transport.playing .t-play { background: var(--green); }
+    .cmp-transport.playing .i-pause { display: block; }
+    .cmp-transport.playing .i-play { display: none; }
+    .cmp-transport input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .cmp-time { font-size: 0.82rem; font-variant-numeric: tabular-nums; color: var(--muted); min-width: 82px; text-align: right; }
+
+    .cmp-switch {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .cmp-switch button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      font: inherit;
+      font-size: 0.92rem;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .cmp-switch button.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0f19;
+    }
+
+    .cmp-item {
+      display: grid;
+      grid-template-columns: 30px minmax(0, 1fr) 34px;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
+
+    .cmp-item.on { border-color: var(--green); background: rgba(16, 185, 129, 0.09); }
+    .cmp-letter {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.86rem;
+      color: var(--cyan);
+    }
+
+    .cmp-item strong { display: block; font-size: 0.9rem; }
+    .cmp-item span { display: block; font-size: 0.78rem; color: var(--muted); }
+
+    .cmp-metrics {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+
+    .cmp-metric {
+      background: rgba(11, 15, 25, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+    }
+
+    .cmp-metric h3 { margin: 0 0 8px; font-size: 0.82rem; color: var(--cyan); }
+    .cmp-row {
+      display: grid;
+      grid-template-columns: 20px minmax(0, 1fr) 70px;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.8rem;
+      margin-bottom: 5px;
+    }
+
+    .bar { height: 7px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+    .bar i { display: block; height: 100%; border-radius: 4px; background: var(--cyan); }
+
+    footer {
+      margin-top: 32px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.84rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    footer a { color: var(--cyan); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 680px) {
+      .container { padding: 14px 12px 96px; }
+      header { padding: 16px; }
+      .metrics-row { grid-template-columns: repeat(2, 1fr); }
+      .player-inner { grid-template: "info close" auto "audio audio" auto / minmax(0, 1fr) 38px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="top-bar">
+        <div class="brand">
+          <span>🎭 VieNeu-TTS-Rust</span>
+          <span class="badge-ver">v0.2.5 Emotion Studio</span>
+          <span class="badge-exp">🧪 Tính năng thử nghiệm</span>
+        </div>
+        <div class="nav-links">
+          <a class="repo-link" href="../">⚡ Studio Tốc độ v0.2.2</a>
+          <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust/blob/main/docs/emotions/README.md">📊 Bảng chi tiết (.md)</a>
+          <a class="repo-link" href="../bench/">🌍 Benchmark CI</a>
+          <a class="repo-link" href="https://github.com/vuisme/VieNeu-TTS-Rust#readme">← README</a>
+        </div>
+      </div>
+
+      <p class="subtitle">
+        Nghe và so sánh trực tiếp <strong>24 mẫu WAV 48 kHz không nén</strong> trên 4 giọng đọc đại diện (Nam/Nữ · Bắc/Nam) × các sắc thái cảm xúc mới của <code>v0.2.5</code>. Bấm <strong>So sánh</strong> ở 2–4 mẫu để chuyển đổi A/B/C/D tức thì ngay khi đang phát (phím 1–4).
+      </p>
+
+      <div class="exp-banner">
+        <strong>🧪 Lưu ý tính năng thử nghiệm (Experimental):</strong> Nhóm tính năng ngữ điệu &amp; cảm xúc (<code>--prosody</code>, <code>--style</code>, <code>--emotion</code>, <code>--emotion-ref</code> và các tag <code>[kinh dị]</code>, <code>[cười lạnh]</code>, <code>[thì thầm]</code>…) đang ở giai đoạn thử nghiệm và tiếp tục tinh chỉnh. Nếu cần đọc phẳng truyền thống, thêm <code>--prosody off</code>.
+      </div>
+
+      <div class="filter-group">
+        <div class="filter-row" id="groupFilters">
+          <span class="filter-label">Kịch bản</span>
+          <button type="button" class="pill active" data-group="all">Tất cả (24)</button>
+          <button type="button" class="pill" data-group="same_text">Cùng 1 đoạn × 4 cảm xúc (16)</button>
+          <button type="button" class="pill" data-group="horror_story">Truyện kinh dị đêm khuya (4)</button>
+          <button type="button" class="pill" data-group="multi_and_ref">Đa cảnh &amp; --emotion-ref (4)</button>
+        </div>
+        <div class="filter-row" id="voiceFilters">
+          <span class="filter-label">Giọng đọc</span>
+          <button type="button" class="pill active" data-voice="all">Tất cả (4 giọng)</button>
+          <button type="button" class="pill" data-voice="hai_dang">Hải Đăng (Nam · Bắc)</button>
+          <button type="button" class="pill" data-voice="truc_ly">Trúc Ly (Nữ · Bắc)</button>
+          <button type="button" class="pill" data-voice="thien_minh">Thiện Minh (Nam · Kể chuyện)</button>
+          <button type="button" class="pill" data-voice="thuy_dung">Thùy Dung (Nữ · Nam)</button>
+        </div>
+        <div class="filter-row" id="emotionFilters">
+          <span class="filter-label">Sắc thái</span>
+          <button type="button" class="pill active" data-emo="all">Tất cả</button>
+          <button type="button" class="pill" data-emo="off">Đọc phẳng (off)</button>
+          <button type="button" class="pill" data-emo="vui">Vui tươi (vui)</button>
+          <button type="button" class="pill" data-emo="buon">Trầm buồn (buon)</button>
+          <button type="button" class="pill" data-emo="kinh_di">Kinh dị (kinh_di)</button>
+          <button type="button" class="pill" data-emo="multi_ref">Đa cảnh / --emotion-ref</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="summary-bar">
+      <div id="countText">Đang hiện <strong>24 / 24</strong> mẫu WAV 48 kHz (Candle CPU FP32 · Clean-Voice <code>On10 = 0.0000</code>).</div>
+      <div>Mẹo: chọn 4 cảm xúc của cùng 1 giọng (vd. Hải Đăng <code>off / vui / buon / kinh_di</code>) rồi bấm <strong>Mở so sánh</strong>.</div>
+    </div>
+
+    <main id="sections"></main>
+
+    <footer>
+      <div>VieNeu-TTS-Rust <code>v0.2.5</code> · Candle CPU FP32 · <code>pnnbao-ump/VieNeu-TTS-v3-Turbo</code> (48 kHz PCM16 gốc)</div>
+      <div>
+        <a href="../">Studio v0.2.2</a> ·
+        <a href="https://github.com/vuisme/VieNeu-TTS-Rust/releases/tag/v0.2.5">Release v0.2.5</a> ·
+        <a href="https://github.com/vuisme/VieNeu-TTS-Rust">GitHub</a>
+      </div>
+    </footer>
+  </div>
+
+  <div class="dock" id="dock">
+    <div class="tray" id="tray" hidden>
+      <div class="tray-inner">
+        <span class="tray-text" id="trayText"></span>
+        <button type="button" class="ghost-btn" id="trayClear">Bỏ chọn</button>
+        <button type="button" class="primary-btn" id="trayOpen" disabled>Mở so sánh A/B/C/D</button>
+      </div>
+    </div>
+    <div class="player" id="player" hidden>
+      <div class="player-inner">
+        <div class="player-info">
+          <strong id="playerTitle"></strong>
+          <span id="playerSub"></span>
+        </div>
+        <audio id="audio" controls preload="metadata"></audio>
+        <button type="button" class="player-close" id="playerClose" aria-label="Đóng trình phát">✕</button>
+      </div>
+    </div>
+  </div>
+
+  <dialog class="compare" id="compare">
+    <div class="cmp-top">
+      <h2>🎧 So sánh trực tiếp A/B/C/D (WAV 48 kHz)</h2>
+      <button type="button" class="player-close" id="cmpClose" aria-label="Đóng">✕</button>
+    </div>
+    <div class="cmp-body">
+      <p class="cmp-hint" id="cmpHint"></p>
+      <div class="cmp-transport" id="cmpTransport">
+        <button type="button" class="t-play" id="cmpPlay" aria-label="Phát">
+          <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          <svg class="i-pause" viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+        </button>
+        <input type="range" id="cmpSeek" min="0" max="1000" value="0" aria-label="Tua âm thanh" />
+        <span class="cmp-time" id="cmpTime">0:00 / 0:00</span>
+      </div>
+      <div class="cmp-switch" id="cmpSwitch"></div>
+      <div id="cmpBody"></div>
+    </div>
+  </dialog>
+
+  <script>
+    const DATA = {"version": "0.2.5", "backend": "Candle / CPU / FP32 (48 kHz)", "model": "pnnbao-ump/VieNeu-TTS-v3-Turbo", "total_files": 24, "total_mb": 36.1, "scripts": {"compare": {"title": "Cùng 1 đoạn văn × 4 sắc thái", "text": "Đêm mùa đông năm ấy, gió lạnh thổi qua từng khe cửa sổ cũ kỹ. Ông ngồi lặng lẽ bên tách trà đã nguội từ bao giờ, ánh mắt hướng ra khoảng sân tối mịt đầy hoài niệm…\n— Con đã về rồi đấy à? — Giọng ông khẽ run lên, nghẹn ngào như không dám tin vào mắt mình."}, "horror": {"title": "Truyện ma đêm khuya ([kinh dị] + [cười lạnh] + [thì thầm])", "text": "[kinh dị] Đã quá hai giờ sáng, cả dãy hành lang bệnh viện cũ chìm trong màn sương lạnh lẽo…\nNgoài khung cửa sổ cuối dãy, tiếng gió rít qua khe gỗ mục nghe hệt như tiếng ai đó đang khóc thầm trong bóng tối…\n[cười lạnh] Đừng vội mừng vì tưởng căn phòng này không có người.\nHãy nín thở và lắng nghe thật kỹ tiếng sột soạt ngay sau gáy bạn… [thì thầm] đừng quay đầu lại nhé, có ai đó đang đứng sát sau lưng bạn đấy!"}, "multi": {"title": "Đa cảnh & tag nội tuyến liên hoàn", "text": "[kể chuyện] Ngày xưa, trong một căn gác nhỏ ven sông, có hai người bạn thân thường thức thâu đêm đọc sách.\n[vui] [khúc khích] Nghe chuyện này vui quá đi mất! Cuối cùng thì kế hoạch của tụi mình cũng thành công rồi!\n[ừm] Khoan đã, tiếng gì ngoài cửa thế nhỉ? [giật mình] Có ai đó vừa gõ cửa!\n[thì thầm] [suỵt] Đừng nói lớn tiếng, tắt đèn đi và ngồi yên ở đây nhé. [nghỉ 0.7s]\n[gấp gáp] Nhanh lên! Chạy ra cửa sau ngay lập tức, không còn thời gian nữa đâu!"}}, "voices": [{"slug": "hai_dang", "name": "Hải Đăng", "meta": "Nam · Bắc · Tự nhiên", "gender": "M"}, {"slug": "truc_ly", "name": "Trúc Ly", "meta": "Nữ · Bắc · Tự nhiên", "gender": "F"}, {"slug": "thien_minh", "name": "Thiện Minh", "meta": "Nam · Bắc · Kể chuyện", "gender": "M"}, {"slug": "thuy_dung", "name": "Thùy Dung", "meta": "Nữ · Nam · Tin tức", "gender": "F"}], "tracks": [{"id": "hai_dang_01_off", "file": "hai_dang_01_off.wav", "group": "same_text", "script": "compare", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "off", "mode_label": "Đọc phẳng (--prosody off)", "title": "Hải Đăng — Đọc phẳng (--prosody off)", "desc": "Mốc gốc không điều phối ngữ cảnh", "flags": ["-v", "hai_dang", "--prosody", "off"], "seed": 42, "rtf": 0.279, "cli": "vieneu speak -v hai_dang --prosody off --seed 42 -f <script.txt> -o hai_dang_01_off.wav", "sr": 48000, "duration_s": 13.22, "f0_hz": 163.5, "peak_db": -3.3, "rms_db": -19.9, "on10": 0.0, "body_db": -0.9, "harsh_db": -20.7, "sib_db": -29.7, "size_kb": 1239.4}, {"id": "hai_dang_02_vui", "file": "hai_dang_02_vui.wav", "group": "same_text", "script": "compare", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "vui", "mode_label": "Vui tươi (--emotion vui)", "title": "Hải Đăng — Vui tươi (--emotion vui)", "desc": "Kéo sáng nhịp & cao độ (+0.76 st, nghỉ gọn)", "flags": ["-v", "hai_dang", "--emotion", "vui"], "seed": 42, "rtf": 0.306, "cli": "vieneu speak -v hai_dang --emotion vui --seed 42 -f <script.txt> -o hai_dang_02_vui.wav", "sr": 48000, "duration_s": 12.56, "f0_hz": 168.4, "peak_db": -2.4, "rms_db": -19.1, "on10": 0.0, "body_db": -0.9, "harsh_db": -21.3, "sib_db": -30.8, "size_kb": 1177.1}, {"id": "hai_dang_03_buon", "file": "hai_dang_03_buon.wav", "group": "same_text", "script": "compare", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "buon", "mode_label": "Trầm buồn (--emotion buon)", "title": "Hải Đăng — Trầm buồn (--emotion buon)", "desc": "Chậm trầm ấm (-1.16 st, tách câu ngắt sâu)", "flags": ["-v", "hai_dang", "--emotion", "buon"], "seed": 42, "rtf": 0.258, "cli": "vieneu speak -v hai_dang --emotion buon --seed 42 -f <script.txt> -o hai_dang_03_buon.wav", "sr": 48000, "duration_s": 14.99, "f0_hz": 152.4, "peak_db": -4.0, "rms_db": -20.1, "on10": 0.0, "body_db": -1.2, "harsh_db": -25.1, "sib_db": -34.3, "size_kb": 1405.6}, {"id": "hai_dang_04_kinh_di", "file": "hai_dang_04_kinh_di.wav", "group": "same_text", "script": "compare", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "kinh_di", "mode_label": "Kinh dị (--emotion kinh_di)", "title": "Hải Đăng — Kinh dị (--emotion kinh_di)", "desc": "Hạ trầm (-1.92 st), tách vế hồi hộp, vang phòng tối", "flags": ["-v", "hai_dang", "--emotion", "kinh_di"], "seed": 42, "rtf": 0.235, "cli": "vieneu speak -v hai_dang --emotion kinh_di --seed 42 -f <script.txt> -o hai_dang_04_kinh_di.wav", "sr": 48000, "duration_s": 17.0, "f0_hz": 146.3, "peak_db": -3.1, "rms_db": -19.1, "on10": 0.0, "body_db": -1.7, "harsh_db": -27.4, "sib_db": -36.0, "size_kb": 1594.1}, {"id": "truc_ly_01_off", "file": "truc_ly_01_off.wav", "group": "same_text", "script": "compare", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "off", "mode_label": "Đọc phẳng (--prosody off)", "title": "Trúc Ly — Đọc phẳng (--prosody off)", "desc": "Mốc gốc không điều phối ngữ cảnh", "flags": ["-v", "truc_ly", "--prosody", "off"], "seed": 42, "rtf": 0.275, "cli": "vieneu speak -v truc_ly --prosody off --seed 42 -f <script.txt> -o truc_ly_01_off.wav", "sr": 48000, "duration_s": 12.77, "f0_hz": 256.7, "peak_db": -3.8, "rms_db": -20.2, "on10": 0.0, "body_db": -1.6, "harsh_db": -22.1, "sib_db": -31.9, "size_kb": 1197.2}, {"id": "truc_ly_02_vui", "file": "truc_ly_02_vui.wav", "group": "same_text", "script": "compare", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "vui", "mode_label": "Vui tươi (--emotion vui)", "title": "Trúc Ly — Vui tươi (--emotion vui)", "desc": "Kéo sáng nhịp & cao độ (+0.76 st, nghỉ gọn)", "flags": ["-v", "truc_ly", "--emotion", "vui"], "seed": 42, "rtf": 0.31, "cli": "vieneu speak -v truc_ly --emotion vui --seed 42 -f <script.txt> -o truc_ly_02_vui.wav", "sr": 48000, "duration_s": 11.96, "f0_hz": 259.5, "peak_db": -3.3, "rms_db": -19.0, "on10": 0.0, "body_db": -1.8, "harsh_db": -22.9, "sib_db": -33.3, "size_kb": 1121.5}, {"id": "truc_ly_03_buon", "file": "truc_ly_03_buon.wav", "group": "same_text", "script": "compare", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "buon", "mode_label": "Trầm buồn (--emotion buon)", "title": "Trúc Ly — Trầm buồn (--emotion buon)", "desc": "Chậm trầm ấm (-1.16 st, tách câu ngắt sâu)", "flags": ["-v", "truc_ly", "--emotion", "buon"], "seed": 42, "rtf": 0.259, "cli": "vieneu speak -v truc_ly --emotion buon --seed 42 -f <script.txt> -o truc_ly_03_buon.wav", "sr": 48000, "duration_s": 14.6, "f0_hz": 240.0, "peak_db": -5.0, "rms_db": -20.8, "on10": 0.0, "body_db": -1.1, "harsh_db": -25.7, "sib_db": -34.6, "size_kb": 1368.4}, {"id": "truc_ly_04_kinh_di", "file": "truc_ly_04_kinh_di.wav", "group": "same_text", "script": "compare", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "kinh_di", "mode_label": "Kinh dị (--emotion kinh_di)", "title": "Trúc Ly — Kinh dị (--emotion kinh_di)", "desc": "Hạ trầm (-1.92 st), tách vế hồi hộp, vang phòng tối", "flags": ["-v", "truc_ly", "--emotion", "kinh_di"], "seed": 42, "rtf": 0.231, "cli": "vieneu speak -v truc_ly --emotion kinh_di --seed 42 -f <script.txt> -o truc_ly_04_kinh_di.wav", "sr": 48000, "duration_s": 15.9, "f0_hz": 230.8, "peak_db": -3.2, "rms_db": -19.6, "on10": 0.0, "body_db": -0.8, "harsh_db": -27.1, "sib_db": -34.6, "size_kb": 1491.1}, {"id": "thien_minh_01_off", "file": "thien_minh_01_off.wav", "group": "same_text", "script": "compare", "voice": "thien_minh", "voice_name": "Thiện Minh", "voice_meta": "Nam · Bắc · Kể chuyện", "gender": "M", "emotion_key": "off", "mode_label": "Đọc phẳng (--prosody off)", "title": "Thiện Minh — Đọc phẳng (--prosody off)", "desc": "Mốc gốc không điều phối ngữ cảnh", "flags": ["-v", "thien_minh", "--prosody", "off"], "seed": 42, "rtf": 0.276, "cli": "vieneu speak -v thien_minh --prosody off --seed 42 -f <script.txt> -o thien_minh_01_off.wav", "sr": 48000, "duration_s": 13.73, "f0_hz": 121.8, "peak_db": -2.3, "rms_db": -18.8, "on10": 0.0, "body_db": -1.1, "harsh_db": -29.6, "sib_db": -32.3, "size_kb": 1287.2}, {"id": "thien_minh_02_vui", "file": "thien_minh_02_vui.wav", "group": "same_text", "script": "compare", "voice": "thien_minh", "voice_name": "Thiện Minh", "voice_meta": "Nam · Bắc · Kể chuyện", "gender": "M", "emotion_key": "vui", "mode_label": "Vui tươi (--emotion vui)", "title": "Thiện Minh — Vui tươi (--emotion vui)", "desc": "Kéo sáng nhịp & cao độ (+0.76 st, nghỉ gọn)", "flags": ["-v", "thien_minh", "--emotion", "vui"], "seed": 42, "rtf": 0.307, "cli": "vieneu speak -v thien_minh --emotion vui --seed 42 -f <script.txt> -o thien_minh_02_vui.wav", "sr": 48000, "duration_s": 13.18, "f0_hz": 119.6, "peak_db": -1.5, "rms_db": -18.0, "on10": 0.0, "body_db": -1.0, "harsh_db": -29.4, "sib_db": -33.2, "size_kb": 1235.2}, {"id": "thien_minh_03_buon", "file": "thien_minh_03_buon.wav", "group": "same_text", "script": "compare", "voice": "thien_minh", "voice_name": "Thiện Minh", "voice_meta": "Nam · Bắc · Kể chuyện", "gender": "M", "emotion_key": "buon", "mode_label": "Trầm buồn (--emotion buon)", "title": "Thiện Minh — Trầm buồn (--emotion buon)", "desc": "Chậm trầm ấm (-1.16 st, tách câu ngắt sâu)", "flags": ["-v", "thien_minh", "--emotion", "buon"], "seed": 42, "rtf": 0.262, "cli": "vieneu speak -v thien_minh --emotion buon --seed 42 -f <script.txt> -o thien_minh_03_buon.wav", "sr": 48000, "duration_s": 15.66, "f0_hz": 111.9, "peak_db": -3.5, "rms_db": -19.2, "on10": 0.0, "body_db": -1.5, "harsh_db": -34.6, "sib_db": -36.9, "size_kb": 1468.0}, {"id": "thien_minh_04_kinh_di", "file": "thien_minh_04_kinh_di.wav", "group": "same_text", "script": "compare", "voice": "thien_minh", "voice_name": "Thiện Minh", "voice_meta": "Nam · Bắc · Kể chuyện", "gender": "M", "emotion_key": "kinh_di", "mode_label": "Kinh dị (--emotion kinh_di)", "title": "Thiện Minh — Kinh dị (--emotion kinh_di)", "desc": "Hạ trầm (-1.92 st), tách vế hồi hộp, vang phòng tối", "flags": ["-v", "thien_minh", "--emotion", "kinh_di"], "seed": 42, "rtf": 0.236, "cli": "vieneu speak -v thien_minh --emotion kinh_di --seed 42 -f <script.txt> -o thien_minh_04_kinh_di.wav", "sr": 48000, "duration_s": 17.4, "f0_hz": 107.4, "peak_db": -1.1, "rms_db": -18.1, "on10": 0.0, "body_db": -1.8, "harsh_db": -37.0, "sib_db": -39.0, "size_kb": 1631.4}, {"id": "thuy_dung_01_off", "file": "thuy_dung_01_off.wav", "group": "same_text", "script": "compare", "voice": "thuy_dung", "voice_name": "Thùy Dung", "voice_meta": "Nữ · Nam · Tin tức", "gender": "F", "emotion_key": "off", "mode_label": "Đọc phẳng (--prosody off)", "title": "Thùy Dung — Đọc phẳng (--prosody off)", "desc": "Mốc gốc không điều phối ngữ cảnh", "flags": ["-v", "thuy_dung", "--prosody", "off"], "seed": 42, "rtf": 0.282, "cli": "vieneu speak -v thuy_dung --prosody off --seed 42 -f <script.txt> -o thuy_dung_01_off.wav", "sr": 48000, "duration_s": 12.19, "f0_hz": 224.3, "peak_db": -1.2, "rms_db": -19.7, "on10": 0.0, "body_db": -0.3, "harsh_db": -23.7, "sib_db": -28.5, "size_kb": 1142.9}, {"id": "thuy_dung_02_vui", "file": "thuy_dung_02_vui.wav", "group": "same_text", "script": "compare", "voice": "thuy_dung", "voice_name": "Thùy Dung", "voice_meta": "Nữ · Nam · Tin tức", "gender": "F", "emotion_key": "vui", "mode_label": "Vui tươi (--emotion vui)", "title": "Thùy Dung — Vui tươi (--emotion vui)", "desc": "Kéo sáng nhịp & cao độ (+0.76 st, nghỉ gọn)", "flags": ["-v", "thuy_dung", "--emotion", "vui"], "seed": 42, "rtf": 0.311, "cli": "vieneu speak -v thuy_dung --emotion vui --seed 42 -f <script.txt> -o thuy_dung_02_vui.wav", "sr": 48000, "duration_s": 12.4, "f0_hz": 233.0, "peak_db": -1.4, "rms_db": -18.6, "on10": 0.0, "body_db": -0.4, "harsh_db": -23.7, "sib_db": -30.6, "size_kb": 1162.8}, {"id": "thuy_dung_03_buon", "file": "thuy_dung_03_buon.wav", "group": "same_text", "script": "compare", "voice": "thuy_dung", "voice_name": "Thùy Dung", "voice_meta": "Nữ · Nam · Tin tức", "gender": "F", "emotion_key": "buon", "mode_label": "Trầm buồn (--emotion buon)", "title": "Thùy Dung — Trầm buồn (--emotion buon)", "desc": "Chậm trầm ấm (-1.16 st, tách câu ngắt sâu)", "flags": ["-v", "thuy_dung", "--emotion", "buon"], "seed": 42, "rtf": 0.262, "cli": "vieneu speak -v thuy_dung --emotion buon --seed 42 -f <script.txt> -o thuy_dung_03_buon.wav", "sr": 48000, "duration_s": 14.57, "f0_hz": 200.0, "peak_db": -3.6, "rms_db": -20.6, "on10": 0.0, "body_db": -0.2, "harsh_db": -25.3, "sib_db": -33.0, "size_kb": 1365.7}, {"id": "thuy_dung_04_kinh_di", "file": "thuy_dung_04_kinh_di.wav", "group": "same_text", "script": "compare", "voice": "thuy_dung", "voice_name": "Thùy Dung", "voice_meta": "Nữ · Nam · Tin tức", "gender": "F", "emotion_key": "kinh_di", "mode_label": "Kinh dị (--emotion kinh_di)", "title": "Thùy Dung — Kinh dị (--emotion kinh_di)", "desc": "Hạ trầm (-1.92 st), tách vế hồi hộp, vang phòng tối", "flags": ["-v", "thuy_dung", "--emotion", "kinh_di"], "seed": 42, "rtf": 0.234, "cli": "vieneu speak -v thuy_dung --emotion kinh_di --seed 42 -f <script.txt> -o thuy_dung_04_kinh_di.wav", "sr": 48000, "duration_s": 16.2, "f0_hz": 191.2, "peak_db": -3.8, "rms_db": -20.0, "on10": 0.0, "body_db": -0.2, "harsh_db": -25.2, "sib_db": -35.3, "size_kb": 1518.5}, {"id": "horror_01_hai_dang", "file": "horror_01_hai_dang.wav", "group": "horror_story", "script": "horror", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "kinh_di", "mode_label": "Kinh dị thuần Hải Đăng", "title": "Hải Đăng — Kinh dị thuần Hải Đăng", "desc": "Tự nhận diện [kinh dị], [cười lạnh], [thì thầm]", "flags": ["-v", "hai_dang"], "seed": 42, "rtf": 0.243, "cli": "vieneu speak -v hai_dang --seed 42 -f <script.txt> -o horror_01_hai_dang.wav", "sr": 48000, "duration_s": 23.56, "f0_hz": 142.0, "peak_db": -3.1, "rms_db": -20.4, "on10": 0.0, "body_db": -1.3, "harsh_db": -25.3, "sib_db": -33.1, "size_kb": 2208.4}, {"id": "horror_02_hai_dang_thientamduc", "file": "horror_02_hai_dang_thientamduc.wav", "group": "horror_story", "script": "horror", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "kinh_di", "mode_label": "Kinh dị + --emotion-ref thien_tam_duc", "title": "Hải Đăng — Kinh dị + --emotion-ref thien_tam_duc", "desc": "Giữ giọng Hải Đăng, mượn nhịp đọc trầm chậm đêm khuya của Thiền Tâm Đức", "flags": ["-v", "hai_dang", "--emotion-ref", "thien_tam_duc"], "seed": 42, "rtf": 0.255, "cli": "vieneu speak -v hai_dang --emotion-ref thien_tam_duc --seed 42 -f <script.txt> -o horror_02_hai_dang_thientamduc.wav", "sr": 48000, "duration_s": 25.01, "f0_hz": 142.4, "peak_db": -3.2, "rms_db": -20.8, "on10": 0.0, "body_db": -1.5, "harsh_db": -25.2, "sib_db": -31.6, "size_kb": 2345.0}, {"id": "horror_03_thien_minh", "file": "horror_03_thien_minh.wav", "group": "horror_story", "script": "horror", "voice": "thien_minh", "voice_name": "Thiện Minh", "voice_meta": "Nam · Bắc · Kể chuyện", "gender": "M", "emotion_key": "kinh_di", "mode_label": "Kinh dị thuần Thiện Minh", "title": "Thiện Minh — Kinh dị thuần Thiện Minh", "desc": "Giọng nam kể chuyện trầm ấm kết hợp [kinh dị] + [cười lạnh] + [thì thầm]", "flags": ["-v", "thien_minh"], "seed": 42, "rtf": 0.289, "cli": "vieneu speak -v thien_minh --seed 42 -f <script.txt> -o horror_03_thien_minh.wav", "sr": 48000, "duration_s": 25.15, "f0_hz": 111.0, "peak_db": -1.4, "rms_db": -19.1, "on10": 0.0, "body_db": -1.6, "harsh_db": -34.7, "sib_db": -36.4, "size_kb": 2357.8}, {"id": "horror_04_truc_ly", "file": "horror_04_truc_ly.wav", "group": "horror_story", "script": "horror", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "kinh_di", "mode_label": "Kinh dị thuần Trúc Ly", "title": "Trúc Ly — Kinh dị thuần Trúc Ly", "desc": "Giọng nữ Bắc ma mị với nhịp tách vế & thì thầm cuối câu", "flags": ["-v", "truc_ly"], "seed": 42, "rtf": 0.241, "cli": "vieneu speak -v truc_ly --seed 42 -f <script.txt> -o horror_04_truc_ly.wav", "sr": 48000, "duration_s": 22.88, "f0_hz": 240.0, "peak_db": -3.4, "rms_db": -20.8, "on10": 0.0, "body_db": -1.1, "harsh_db": -26.1, "sib_db": -33.3, "size_kb": 2145.1}, {"id": "multi_01_hai_dang", "file": "multi_01_hai_dang.wav", "group": "multi_and_ref", "script": "multi", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "multi_ref", "mode_label": "Đa cảnh nội tuyến (5 trạng thái)", "title": "Hải Đăng — Đa cảnh nội tuyến (5 trạng thái)", "desc": "Chuyển liền mạch [kể chuyện] → [vui] [khúc khích] → [giật mình] → [thì thầm] [suỵt] → [gấp gáp]", "flags": ["-v", "hai_dang"], "seed": 42, "rtf": 0.279, "cli": "vieneu speak -v hai_dang --seed 42 -f <script.txt> -o multi_01_hai_dang.wav", "sr": 48000, "duration_s": 21.62, "f0_hz": 154.8, "peak_db": -2.3, "rms_db": -20.2, "on10": 0.0, "body_db": -1.1, "harsh_db": -20.5, "sib_db": -30.2, "size_kb": 2027.1}, {"id": "multi_02_truc_ly", "file": "multi_02_truc_ly.wav", "group": "multi_and_ref", "script": "multi", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "multi_ref", "mode_label": "Đa cảnh nội tuyến (5 trạng thái)", "title": "Trúc Ly — Đa cảnh nội tuyến (5 trạng thái)", "desc": "Cùng kịch bản 5 trạng thái cảm xúc trên giọng nữ Bắc Trúc Ly", "flags": ["-v", "truc_ly"], "seed": 42, "rtf": 0.277, "cli": "vieneu speak -v truc_ly --seed 42 -f <script.txt> -o multi_02_truc_ly.wav", "sr": 48000, "duration_s": 21.0, "f0_hz": 260.9, "peak_db": -3.2, "rms_db": -19.8, "on10": 0.0, "body_db": -1.6, "harsh_db": -24.0, "sib_db": -33.8, "size_kb": 1968.5}, {"id": "emref_01_haidang_adambua", "file": "emref_01_haidang_adambua.wav", "group": "multi_and_ref", "script": "compare", "voice": "hai_dang", "voice_name": "Hải Đăng", "voice_meta": "Nam · Bắc · Tự nhiên", "gender": "M", "emotion_key": "multi_ref", "mode_label": "Vui + --emotion-ref adam_bua", "title": "Hải Đăng — Vui + --emotion-ref adam_bua", "desc": "Giữ màu giọng Hải Đăng, mượn nhịp nói nhanh hoạt bát từ Adam bựa", "flags": ["-v", "hai_dang", "--emotion", "vui", "--emotion-ref", "adam_bua"], "seed": 42, "rtf": 0.315, "cli": "vieneu speak -v hai_dang --emotion vui --emotion-ref adam_bua --seed 42 -f <script.txt> -o emref_01_haidang_adambua.wav", "sr": 48000, "duration_s": 12.8, "f0_hz": 169.9, "peak_db": -1.6, "rms_db": -19.2, "on10": 0.0, "body_db": -1.1, "harsh_db": -20.5, "sib_db": -30.9, "size_kb": 1199.6}, {"id": "emref_02_trucly_thienminh", "file": "emref_02_trucly_thienminh.wav", "group": "multi_and_ref", "script": "compare", "voice": "truc_ly", "voice_name": "Trúc Ly", "voice_meta": "Nữ · Bắc · Tự nhiên", "gender": "F", "emotion_key": "multi_ref", "mode_label": "Kể chuyện + --emotion-ref thien_minh", "title": "Trúc Ly — Kể chuyện + --emotion-ref thien_minh", "desc": "Giữ màu giọng nữ Trúc Ly, mượn nhịp kể chuyện điềm tĩnh từ giọng nam Thiện Minh", "flags": ["-v", "truc_ly", "--emotion", "ke_chuyen", "--emotion-ref", "thien_minh"], "seed": 42, "rtf": 0.27, "cli": "vieneu speak -v truc_ly --emotion ke_chuyen --emotion-ref thien_minh --seed 42 -f <script.txt> -o emref_02_trucly_thienminh.wav", "sr": 48000, "duration_s": 13.97, "f0_hz": 241.8, "peak_db": -3.8, "rms_db": -20.3, "on10": 0.0, "body_db": -1.1, "harsh_db": -21.9, "sib_db": -31.9, "size_kb": 1309.7}]};
+    const TRACKS = DATA.tracks;
+    const SCRIPTS = DATA.scripts;
+    const GROUP_META = {
+      same_text: {
+        title: "1. Cùng 1 đoạn văn × 4 sắc thái trên 4 giọng",
+        sub: "Đặt cạnh nhau đọc phẳng (--prosody off), vui tươi, trầm buồn và kinh dị trên đúng cùng một lời thoại.",
+        sharedScript: "compare"
+      },
+      horror_story: {
+        title: "2. Truyện ma đêm khuya ([kinh dị] + [cười lạnh] + [thì thầm])",
+        sub: "So sánh sắc thái kinh dị tự nhiên giữa giọng Nam Bắc, Nam Kể chuyện, Nữ Bắc và kết hợp --emotion-ref.",
+        sharedScript: "horror"
+      },
+      multi_and_ref: {
+        title: "3. Đa cảnh nội tuyến & Mượn nhịp liên giọng (--emotion-ref)",
+        sub: "Chuyển 5 trạng thái cảm xúc liên tiếp trong 1 câu lệnh và giữ màu giọng gốc khi mượn nhịp từ giọng khác.",
+        sharedScript: null
+      }
+    };
+
+    const EMO_LABELS = {
+      off: "Đọc phẳng",
+      vui: "Vui tươi",
+      buon: "Trầm buồn",
+      kinh_di: "Kinh dị",
+      multi_ref: "Đa cảnh / Ref"
+    };
+
+    const LETTERS = ["A", "B", "C", "D"];
+    const MAX_PICKS = 4;
+    const $ = (id) => document.getElementById(id);
+
+    const state = { group: "all", voice: "all", emo: "all" };
+    let currentId = null;
+    let picks = [];
+    let cmp = null;
+
+    const audio = $("audio");
+    const compare = $("compare");
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function filteredTracks() {
+      return TRACKS.filter((t) =>
+        (state.group === "all" || t.group === state.group) &&
+        (state.voice === "all" || t.voice === state.voice) &&
+        (state.emo === "all" || t.emotion_key === state.emo)
+      );
+    }
+
+    function renderCard(t, showInlineScript) {
+      const playing = currentId === t.id && !audio.paused;
+      const pickIdx = picks.indexOf(t.id);
+      return `
+        <article class="track ${playing ? "playing" : ""}" id="${esc(t.id)}">
+          <div class="track-top">
+            <button type="button" class="t-play" data-play="${esc(t.id)}" aria-label="Phát ${esc(t.title)}">
+              <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+              <svg class="i-pause" viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+            </button>
+            <div>
+              <h3 class="t-title">${esc(t.title)}</h3>
+              <div class="badges">
+                <span class="tag tag-voice">${esc(t.voice_name)} · ${esc(t.voice_meta)}</span>
+                <span class="tag tag-${esc(t.emotion_key)}">${esc(EMO_LABELS[t.emotion_key] || t.emotion_key)}</span>
+              </div>
+            </div>
+            <div class="t-actions">
+              <button type="button" class="t-pick ${pickIdx >= 0 ? "active" : ""}" data-pick="${esc(t.id)}" ${pickIdx < 0 && picks.length >= MAX_PICKS ? "disabled" : ""}>
+                ${pickIdx >= 0 ? `✓ Mẫu ${LETTERS[pickIdx]}` : "So sánh"}
+              </button>
+              <a class="wav-link" href="audio/${esc(t.file)}" download>WAV (${Math.round(t.size_kb)} KB)</a>
+            </div>
+          </div>
+          <p class="t-desc">${esc(t.desc)}</p>
+          ${showInlineScript ? `<div class="inline-text"><b>Nội dung truyền đi</b>${esc(SCRIPTS[t.script].text)}</div>` : ""}
+          <div class="cli-row">
+            <code>${esc(t.cli)}</code>
+            <button type="button" class="btn-mini" data-copy="${esc(t.cli)}">Copy CLI</button>
+          </div>
+          <div class="metrics-row">
+            <div class="m-item"><span>Thời lượng</span><strong>${t.duration_s.toFixed(2)} s</strong></div>
+            <div class="m-item"><span>Cao độ F0 TB</span><strong>${t.f0_hz.toFixed(1)} Hz</strong></div>
+            <div class="m-item"><span>Khởi âm On10</span><strong class="good">${t.on10.toFixed(4)}</strong></div>
+            <div class="m-item"><span>Harsh 2.5–5.5k</span><strong class="good">${t.harsh_db.toFixed(1)} dB</strong></div>
+          </div>
+        </article>`;
+    }
+
+    function render() {
+      const list = filteredTracks();
+      $("countText").innerHTML = `Đang hiện <strong>${list.length} / ${TRACKS.length}</strong> mẫu WAV 48 kHz (Candle CPU FP32 · Clean-Voice <code>On10 = 0.0000</code>).`;
+      const container = $("sections");
+      if (!list.length) {
+        container.innerHTML = `<p style="color:var(--muted);padding:24px 4px;">Không có mẫu nào khớp bộ lọc hiện tại. Hãy đổi bộ lọc phía trên.</p>`;
+        return;
+      }
+      const groupOrder = ["same_text", "horror_story", "multi_and_ref"];
+      const html = groupOrder.map((gKey) => {
+        const items = list.filter((t) => t.group === gKey);
+        if (!items.length) return "";
+        const meta = GROUP_META[gKey];
+        const sharedBox = meta.sharedScript
+          ? `<div class="script-box"><span class="script-box-label">Nội dung truyền đi (dùng chung cho nhóm này)</span><p>${esc(SCRIPTS[meta.sharedScript].text)}</p></div>`
+          : "";
+        return `
+          <section class="section-block">
+            <div class="section-head">
+              <h2>${esc(meta.title)}</h2>
+              <span>${esc(meta.sub)}</span>
+            </div>
+            ${sharedBox}
+            <div class="cards">
+              ${items.map((t) => renderCard(t, !meta.sharedScript)).join("")}
+            </div>
+          </section>`;
+      }).join("");
+      container.innerHTML = html;
+      syncTray();
+    }
+
+    function syncPlayingClasses() {
+      document.querySelectorAll(".track").forEach((el) => {
+        el.classList.toggle("playing", el.id === currentId && !audio.paused);
+      });
+    }
+
+    function playTrack(id) {
+      const t = TRACKS.find((x) => x.id === id);
+      if (!t) return;
+      if (currentId === id) {
+        if (audio.paused) audio.play().catch(() => {}); else audio.pause();
+        return;
+      }
+      currentId = id;
+      $("playerTitle").textContent = t.title;
+      $("playerSub").textContent = `${t.voice_name} (${t.voice_meta}) · ${t.duration_s.toFixed(2)}s · F0 ${t.f0_hz.toFixed(1)} Hz`;
+      $("player").hidden = false;
+      audio.src = `audio/${t.file}`;
+      audio.play().catch(() => {});
+      syncPlayingClasses();
+    }
+
+    function syncTray() {
+      document.querySelectorAll(".t-pick").forEach((btn) => {
+        const id = btn.dataset.pick;
+        const i = picks.indexOf(id);
+        btn.classList.toggle("active", i >= 0);
+        btn.textContent = i >= 0 ? `✓ Mẫu ${LETTERS[i]}` : "So sánh";
+        btn.disabled = i < 0 && picks.length >= MAX_PICKS;
+      });
+      $("tray").hidden = !picks.length;
+      $("trayOpen").disabled = picks.length < 2;
+      $("trayText").textContent = picks.length < 2
+        ? "Đã chọn 1 mẫu. Chọn thêm 1–3 mẫu nữa để mở so sánh A/B/C/D."
+        : `Đã chọn ${picks.length}/${MAX_PICKS} mẫu để nghe đối chiếu A/B/C/D.`;
+    }
+
+    const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+    function stopCompare() {
+      const old = cmp;
+      cmp = null;
+      old?.audios.forEach((a) => { a.pause(); a.removeAttribute("src"); a.load(); });
+    }
+
+    function syncCompare() {
+      if (!cmp) return;
+      const a = cmp.audios[cmp.active];
+      const dur = a.duration || 0;
+      $("cmpTransport").classList.toggle("playing", !a.paused);
+      $("cmpSeek").value = dur ? (a.currentTime / dur) * 1000 : 0;
+      $("cmpTime").textContent = `${clock(a.currentTime)} / ${clock(dur)}`;
+      $("cmpSwitch").querySelectorAll("button").forEach((b, i) => b.classList.toggle("active", i === cmp.active));
+      $("cmpBody").querySelectorAll(".cmp-item").forEach((el, i) => el.classList.toggle("on", i === cmp.active));
+    }
+
+    function switchTo(i) {
+      if (!cmp || i === cmp.active || !cmp.audios[i]) return;
+      const self = cmp, from = cmp.audios[cmp.active], to = cmp.audios[i];
+      const wasPlaying = self.pending?.play ?? !from.paused;
+      const at = !self.sameScript ? 0
+        : self.pending?.at ?? (from.duration && !from.ended ? from.currentTime / from.duration : 0);
+      from.pause();
+      self.active = i;
+      self.pending = { at, play: wasPlaying };
+      const start = () => {
+        if (cmp !== self || self.active !== i || !self.pending) return;
+        self.pending = null;
+        to.currentTime = at * (to.duration || 0);
+        if (wasPlaying) to.play().catch(() => {});
+        syncCompare();
+      };
+      if (to.readyState >= 1) start(); else to.addEventListener("loadedmetadata", start, { once: true });
+      syncCompare();
+    }
+
+    function openCompare() {
+      audio.pause();
+      stopCompare();
+      const tracks = picks.map((id) => TRACKS.find((t) => t.id === id)).filter(Boolean);
+      if (tracks.length < 2) return;
+      const self = cmp = {
+        tracks,
+        active: 0,
+        sameScript: new Set(tracks.map((t) => t.script)).size === 1,
+        audios: tracks.map((t) => Object.assign(new Audio(), { preload: "auto", src: `audio/${t.file}` }))
+      };
+      self.audios.forEach((a, i) => {
+        ["play", "pause", "ended", "timeupdate", "loadedmetadata"].forEach((ev) =>
+          a.addEventListener(ev, () => { if (cmp === self && cmp.active === i) syncCompare(); })
+        );
+      });
+      $("cmpHint").textContent = self.sameScript
+        ? "Cùng 1 văn bản: bấm A/B/C/D (hoặc phím 1–4) để chuyển mượt ngay đúng vị trí câu đang nghe!"
+        : "Các mẫu dùng kịch bản khác nhau nên mỗi lần đổi mẫu sẽ phát từ đầu.";
+      $("cmpSwitch").innerHTML = tracks.map((t, i) =>
+        `<button type="button" data-to="${i}">${LETTERS[i]} · ${esc(t.voice_name)} (${esc(EMO_LABELS[t.emotion_key] || t.emotion_key)})</button>`
+      ).join("");
+
+      const maxDur = Math.max(...tracks.map((t) => t.duration_s), 1);
+      const maxF0 = Math.max(...tracks.map((t) => t.f0_hz), 1);
+
+      const scriptNote = self.sameScript
+        ? `<div class="script-box" style="margin-top:12px;margin-bottom:0;"><span class="script-box-label">Nội dung truyền đi</span><p>${esc(SCRIPTS[tracks[0].script].text)}</p></div>`
+        : "";
+
+      $("cmpBody").innerHTML = `
+        ${tracks.map((t, i) => `
+          <div class="cmp-item">
+            <div class="cmp-letter">${LETTERS[i]}</div>
+            <div><strong>${esc(t.title)}</strong><span>${esc(t.voice_meta)} · ${t.duration_s.toFixed(2)}s · F0 ${t.f0_hz.toFixed(1)} Hz · Harsh ${t.harsh_db.toFixed(1)} dB</span></div>
+            <button type="button" class="player-close" data-drop="${esc(t.id)}" aria-label="Bỏ">✕</button>
+          </div>`).join("")}
+        <div class="cmp-metrics">
+          <div class="cmp-metric">
+            <h3>Thời lượng (nhịp nhanh ↔ chậm)</h3>
+            ${tracks.map((t, i) => `<div class="cmp-row"><b>${LETTERS[i]}</b><div class="bar"><i style="width:${(t.duration_s / maxDur * 100).toFixed(1)}%"></i></div><span>${t.duration_s.toFixed(2)} s</span></div>`).join("")}
+          </div>
+          <div class="cmp-metric">
+            <h3>Cao độ cơ bản F0 TB (trầm ↔ sáng)</h3>
+            ${tracks.map((t, i) => `<div class="cmp-row"><b>${LETTERS[i]}</b><div class="bar"><i style="width:${(t.f0_hz / maxF0 * 100).toFixed(1)}%"></i></div><span>${t.f0_hz.toFixed(1)} Hz</span></div>`).join("")}
+          </div>
+        </div>
+        ${scriptNote}`;
+
+      if (!compare.open) compare.showModal();
+      syncCompare();
+    }
+
+    function bindFilter(containerId, key, attr) {
+      $(containerId).addEventListener("click", (e) => {
+        const btn = e.target.closest(".pill");
+        if (!btn) return;
+        state[key] = btn.dataset[attr];
+        $(containerId).querySelectorAll(".pill").forEach((b) => b.classList.toggle("active", b === btn));
+        render();
+      });
+    }
+
+    bindFilter("groupFilters", "group", "group");
+    bindFilter("voiceFilters", "voice", "voice");
+    bindFilter("emotionFilters", "emo", "emo");
+
+    $("sections").addEventListener("click", (e) => {
+      const playBtn = e.target.closest("[data-play]");
+      if (playBtn) return playTrack(playBtn.dataset.play);
+      const pickBtn = e.target.closest("[data-pick]");
+      if (pickBtn) {
+        const id = pickBtn.dataset.pick;
+        picks = picks.includes(id) ? picks.filter((x) => x !== id) : [...picks, id];
+        syncTray();
+        return;
+      }
+      const copyBtn = e.target.closest("[data-copy]");
+      if (copyBtn) {
+        navigator.clipboard?.writeText(copyBtn.dataset.copy).catch(() => {});
+        const old = copyBtn.textContent;
+        copyBtn.textContent = "Đã copy ✓";
+        setTimeout(() => { copyBtn.textContent = old; }, 1200);
+      }
+    });
+
+    ["play", "pause", "ended"].forEach((ev) => audio.addEventListener(ev, syncPlayingClasses));
+    $("playerClose").addEventListener("click", () => { audio.pause(); $("player").hidden = true; currentId = null; syncPlayingClasses(); });
+    $("trayClear").addEventListener("click", () => { picks = []; syncTray(); });
+    $("trayOpen").addEventListener("click", openCompare);
+    $("cmpClose").addEventListener("click", () => compare.close());
+    $("cmpPlay").addEventListener("click", () => {
+      if (!cmp) return;
+      const a = cmp.audios[cmp.active];
+      if (a.paused) a.play().catch(() => {}); else a.pause();
+    });
+    $("cmpSeek").addEventListener("input", (e) => {
+      if (!cmp) return;
+      const a = cmp.audios[cmp.active];
+      if (a.duration) a.currentTime = (e.target.value / 1000) * a.duration;
+    });
+    compare.addEventListener("click", (e) => {
+      if (e.target === compare) return compare.close();
+      const btn = e.target.closest("[data-to], [data-drop]");
+      if (!btn) return;
+      if (btn.dataset.to !== undefined) return switchTo(Number(btn.dataset.to));
+      picks = picks.filter((x) => x !== btn.dataset.drop);
+      syncTray();
+      if (picks.length < 2) compare.close(); else openCompare();
+    });
+    compare.addEventListener("keydown", (e) => {
+      if (/^[1-4]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) switchTo(Number(e.key) - 1);
+    });
+    compare.addEventListener("close", stopCompare);
+
+    new ResizeObserver(() => {
+      document.body.style.paddingBottom = `${$("dock").offsetHeight + 16}px`;
+    }).observe($("dock"));
+
+    render();
+
+    const initialHash = decodeURIComponent(location.hash.slice(1));
+    if (initialHash && $(initialHash)) {
+      $(initialHash).classList.add("targeted");
+      $(initialHash).scrollIntoView({ block: "center" });
+    }
+  </script>
+</body>
+</html>
