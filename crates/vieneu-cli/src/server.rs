@@ -440,8 +440,8 @@ fn resolve_emb_and_codes(
 
 fn normalize_peak(samples: &mut [f32]) {
     let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-    if peak > 0.98 {
-        let scale = 0.98 / peak;
+    if peak > 0.891 {
+        let scale = 0.891 / peak;
         for x in samples {
             *x *= scale;
         }
@@ -1055,7 +1055,11 @@ struct SpeechRequest {
 fn resolve_params(meta: &ServerMeta, req: &SynthOverrides) -> (SynthParams, Option<u64>) {
     let mut merged = meta.defaults.clone();
     merged.merge(req);
-    (merged.apply(&SynthParams::default()), merged.seed)
+    let mut params = merged.apply(&SynthParams::default());
+    if req.emotion_ref.is_some() && params.emotion_ref.is_some() {
+        params.emotion_ref_allow_paths = false;
+    }
+    (params, merged.seed)
 }
 
 /// Headers telling a client that part of its request had no effect.
@@ -1877,6 +1881,29 @@ mod tests {
         assert_eq!(seed, Some(7));
         let notes = notice_headers(&state.meta, &req.opts, true);
         assert_eq!(notes.len(), 1, "speed is supported on Turbo; only buffered stream notice");
+
+        // HTTP per-request `emotion_ref` must disable filesystem path probing, while
+        // trusted server CLI defaults keep path access and can be cleared with "none".
+        let req_path: SpeechRequest = serde_json::from_str(
+            r#"{"input":"x","voice":"alloy","emotion_ref":"../secret.wav"}"#,
+        )
+        .unwrap();
+        let (p_http, _) = resolve_params(&state.meta, &req_path.opts);
+        assert_eq!(p_http.emotion_ref.as_deref(), Some("../secret.wav"));
+        assert!(!p_http.emotion_ref_allow_paths, "HTTP request emotion_ref must block local paths");
+
+        let meta = Arc::get_mut(&mut state.meta).unwrap();
+        meta.defaults.emotion_ref = Some("server_default.wav".to_string());
+        let req_none_override: SpeechRequest =
+            serde_json::from_str(r#"{"input":"x","voice":"alloy"}"#).unwrap();
+        let (p_def, _) = resolve_params(&state.meta, &req_none_override.opts);
+        assert_eq!(p_def.emotion_ref.as_deref(), Some("server_default.wav"));
+        assert!(p_def.emotion_ref_allow_paths, "trusted server default allows local paths");
+
+        let req_clear: SpeechRequest =
+            serde_json::from_str(r#"{"input":"x","voice":"alloy","emotion_ref":"none"}"#).unwrap();
+        let (p_cleared, _) = resolve_params(&state.meta, &req_clear.opts);
+        assert_eq!(p_cleared.emotion_ref, None);
     }
 
     #[test]

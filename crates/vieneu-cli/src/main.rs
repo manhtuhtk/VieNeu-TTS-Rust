@@ -16,7 +16,7 @@ use vieneu_tts::{
     default_nano_checkpoint_dir, default_q8_gguf_path, detect_system_memory_mb,
     download_models_with_options, has_cuda_onnx_provider, host_simd_label, is_variant_ready,
     load_preset_voice_catalog, load_preset_voice_catalog_for_variant, max_expected_frames,
-    normalize_to_chunks_v3_with_gaps, parse_device_preference_str, phonemize_text_with_emotions,
+    parse_device_preference_str, phonemize_text_with_emotions,
     preclean_models_dir, resolve_default_want_gpu_from_env, resolve_ffmpeg, resolve_home,
     resolve_nano_voices_json, resolve_onnxruntime_lib, resolve_preset_voices_json,
     resolve_sea_g2p_dict, syllable_count, vietnamese_to_slug, write_wav_pcm16_mono,
@@ -67,6 +67,10 @@ THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị 
   --no-denoise                Tắt khử nhiễu giọng mẫu khi nhân bản
   --no-ref-codes              Không dùng mã tham chiếu của giọng
   --speed <0.5–2>             Tốc độ đọc giữ nguyên cao độ giọng (mặc định 1.0; hỗ trợ mọi model)
+  --prosody <auto|expressive|off>  [Thử nghiệm] Ngữ cảnh -> ngữ điệu tự động (mặc định: auto)
+  --style <auto|tu_nhien|tin_tuc|doc_truyen>  [Thử nghiệm] Phong cách đọc neural cho v3-Turbo
+  --emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>  [Thử nghiệm] Sắc thái cảm xúc mặc định cho toàn văn bản
+  --emotion-ref <giọng|id|tệp>  [Thử nghiệm] Mượn nhịp đọc/cảm xúc từ giọng khác hoặc tệp WAV (giữ nguyên màu giọng -v)
   --steps <1–64> --cfg <0–10> --sway <-2–2>  Flow-matching cho `--model nano`
   Giá trị ngoài khoảng được tự kẹp về biên; giá trị sai kiểu báo lỗi.
 
@@ -275,7 +279,8 @@ fn try_parse_common(
         }
         flag @ ("--seed" | "--temp" | "--temperature" | "--top-k" | "--top-p" | "--rep-penalty"
         | "--rep-window" | "--max-new-frames" | "--max-chars" | "--babble-retries" | "--steps"
-        | "--cfg" | "--sway" | "--speed") => {
+        | "--cfg" | "--sway" | "--speed" | "--prosody" | "--style" | "--emotion"
+        | "--emotion-ref") => {
             let flag = flag.to_string();
             let raw = next_val(args, i, &flag)?;
             common.overrides.set_from_str(&flag, raw)?;
@@ -365,8 +370,8 @@ fn load_input_text(text_opt: Option<String>, file_opt: Option<PathBuf>) -> Resul
 
 fn normalize_peak(samples: &mut [f32]) {
     let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-    if peak > 0.98 {
-        let scale = 0.98 / peak;
+    if peak > 0.891 {
+        let scale = 0.891 / peak;
         for x in samples {
             *x *= scale;
         }
@@ -734,7 +739,15 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
     let dict = resolve_sea_g2p_dict(&home)
         .ok_or_else(|| "Không tìm thấy models/sea_g2p.bin (chạy `vieneu download`).".to_string())?;
     let g2p = SeaG2pPipeline::open(&dict)?;
-    let (chunks, gaps) = normalize_to_chunks_v3_with_gaps(&g2p, &text, common.params.max_chars, 20);
+    let planned = vieneu_tts::plan_prosody_chunks(
+        &g2p,
+        &text,
+        common.params.max_chars,
+        [1.0, 0.0, 0.0],
+        common.params.prosody_mode,
+        common.params.style_override,
+        common.params.emotion_override,
+    );
     let ckpt = common.variant.resolve_checkpoint_dir(&home);
     let tok = [
         ckpt.join("update").join("tokenizer.json"),
@@ -746,13 +759,30 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
     .and_then(|p| VieNeuTokenizer::from_file(&p).ok());
 
     println!("Input : {text}");
-    println!("Chunks: {} (gaps: {:?})", chunks.len(), gaps);
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let ph = phonemize_text_with_emotions(&g2p, chunk);
+    println!(
+        "Prosody: {} | Chunks: {}",
+        common.params.prosody_mode.as_str(),
+        planned.len()
+    );
+    for (idx, chunk) in planned.iter().enumerate() {
+        let ph = phonemize_text_with_emotions(&g2p, &chunk.text);
         let syl = syllable_count(&ph);
         let cap = max_expected_frames(&ph);
-        println!("\n[Chunk #{}]", idx + 1);
-        println!("  Normalized : {chunk}");
+        println!(
+            "\n[Chunk #{}] ctx={} | emotion={} | style=[{:.2},{:.2},{:.2}] | varispeed={:.3}x | tempo={:.2}x | dTemp={:+.2} | ac={} | gap={:.2}s",
+            idx + 1,
+            chunk.context_label,
+            chunk.emotion.as_str(),
+            chunk.style_weights[0],
+            chunk.style_weights[1],
+            chunk.style_weights[2],
+            chunk.varispeed,
+            chunk.tempo_mul,
+            chunk.temp_delta,
+            chunk.acoustic.as_str(),
+            chunk.post_gap_secs,
+        );
+        println!("  Normalized : {}", chunk.text);
         println!("  Phonemes   : {ph}");
         println!("  Syllables  : {syl} | Frame cap: {cap}");
         if let Some(ref tokenizer) = tok {
@@ -840,6 +870,10 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     } else {
         0.0
     };
+    let display_voice = match common.params.emotion_ref.as_deref() {
+        Some(er) => format!("{voice_label} [emotion-ref={er}]"),
+        None => voice_label,
+    };
     println!(
         "Hoàn tất -> {} | {:.2}s audio @ {} Hz | load={} ms | synth={} ms | RTF={:.3} | {} | {} | voice={}",
         out_path.display(),
@@ -850,7 +884,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
         rtf,
         engine.backend_label,
         engine.model_name(),
-        voice_label
+        display_voice
     );
     Ok(())
 }
@@ -962,6 +996,10 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     } else {
         0.0
     };
+    let display_voice = match common.params.emotion_ref.as_deref() {
+        Some(er) => format!("{voice_label} [emotion-ref={er}]"),
+        None => voice_label,
+    };
     let summary = format!(
         "Stream xong | {:.2}s audio ({} chunks) | load={} ms | first_audio={} ms | total={} ms | RTF={:.3} | {} | {} | voice={}",
         dur_s,
@@ -972,7 +1010,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         rtf,
         engine.backend_label,
         engine.model_name(),
-        voice_label
+        display_voice
     );
     if raw_stdout {
         eprintln!("{summary}");

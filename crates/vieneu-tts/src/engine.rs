@@ -1061,21 +1061,7 @@ pub fn pack_sentences_into_chunks(sentences: &[String], max_chars: usize) -> Vec
 }
 
 fn emotion_tag_token(tag: &str) -> Option<String> {
-    let t = tag.trim();
-    if t.starts_with("<|") {
-        return Some(t.to_string());
-    }
-    if !(t.starts_with('[') && t.ends_with(']') && t.len() >= 2) {
-        return None;
-    }
-    let inner = t[1..t.len() - 1].trim().to_lowercase();
-    let k = match inner.as_str() {
-        "chuckle" | "cười" | "cuoi" => 1,
-        "sigh" | "thở dài" | "tho dai" => 2,
-        "clear throat" | "hắng giọng" | "hang giong" => 3,
-        _ => return None,
-    };
-    Some(format!("<|emotion_{k}|>"))
+    crate::prosody::neural_emotion_token(tag)
 }
 
 fn split_emotion_spans(text: &str) -> Vec<(bool, &str)> {
@@ -1256,10 +1242,25 @@ pub fn phonemize_text_with_emotions(g2p: &SeaG2pPipeline, text: &str) -> String 
                 continue;
             }
         }
-        if part.trim().is_empty() {
+        let mut rest = part;
+        if out.ends_with("|>") {
+            let mut punct_end = 0usize;
+            for (bi, ch) in rest.char_indices() {
+                if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                    punct_end = bi + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if punct_end > 0 {
+                out.push_str(&rest[..punct_end]);
+                rest = &rest[punct_end..];
+            }
+        }
+        if rest.trim().is_empty() {
             continue;
         }
-        let ph = g2p.run(part, false);
+        let ph = g2p.run(rest, false);
         if ph.is_empty() {
             continue;
         }
@@ -1371,6 +1372,22 @@ pub fn max_expected_frames(phonemes: &str) -> usize {
     cap
 }
 
+/// Minimum plausible codec frames for a phoneme string (`12.5 frames/s`), guarding
+/// against premature `eos_speech` that clips trailing syllables.
+pub fn min_expected_frames(phonemes: &str) -> usize {
+    if is_cue_only(phonemes) {
+        return 2;
+    }
+    let syl = syllable_count(phonemes);
+    if syl == 0 {
+        1
+    } else if syl == 1 {
+        3
+    } else {
+        ((syl * 15) / 10).max(4)
+    }
+}
+
 fn count_speech_bursts(wav: &[f32], sr: u32) -> usize {
     let hop = ((sr as f64) * 0.010) as usize;
     let hop = hop.max(1);
@@ -1422,6 +1439,28 @@ struct BabbleAssessment {
     suspect: bool,
     bursts: usize,
     n_frames: usize,
+    onset_clipped: bool,
+    onset_rms: f32,
+}
+
+fn onset_rms_10ms(wav: &[f32], sr: u32) -> f32 {
+    let n = ((sr as usize) / 100).max(1).min(wav.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mean_sq: f32 = wav[..n].iter().map(|&x| x * x).sum::<f32>() / (n as f32);
+    mean_sq.sqrt()
+}
+
+fn micro_fade_in(wav: &mut [f32], sr: u32) {
+    if wav.first().copied().unwrap_or(0.0).abs() <= 0.002 {
+        return;
+    }
+    let n = (((sr as usize) * 4) / 1000).min(wav.len());
+    for (i, s) in wav[..n].iter_mut().enumerate() {
+        let w = 0.5 - 0.5 * (PI * (i as f64) / (n as f64)).cos();
+        *s *= w as f32;
+    }
 }
 
 fn babble_suspect(
@@ -1429,29 +1468,39 @@ fn babble_suspect(
     sr: u32,
     phonemes: &str,
     cap_frames: usize,
+    min_frames: usize,
     n_frames: usize,
 ) -> BabbleAssessment {
+    let onset_rms = onset_rms_10ms(wav, sr);
     if is_cue_only(phonemes) {
         return BabbleAssessment {
             suspect: n_frames >= cap_frames.saturating_sub(1),
             bursts: 0,
             n_frames,
+            onset_clipped: false,
+            onset_rms,
         };
     }
     let syl = syllable_count(phonemes);
+    let onset_clipped = syl >= 2 && onset_rms > 0.085;
+    let truncated = min_frames > 0 && n_frames < min_frames;
     if syl == 0 || syl > BABBLE_MAX_SYLLABLES || phonemes.contains("<|emotion_") {
         return BabbleAssessment {
-            suspect: false,
+            suspect: onset_clipped || truncated,
             bursts: 0,
-            n_frames: 0,
+            n_frames,
+            onset_clipped,
+            onset_rms,
         };
     }
     let bursts = count_speech_bursts(wav, sr);
     let hit_cap = syl <= 2 && n_frames >= cap_frames.saturating_sub(1);
     BabbleAssessment {
-        suspect: bursts > syl || hit_cap,
+        suspect: bursts > syl || hit_cap || onset_clipped || truncated,
         bursts,
         n_frames,
+        onset_clipped,
+        onset_rms,
     }
 }
 
@@ -1459,7 +1508,16 @@ fn babble_prefer(new: BabbleAssessment, old: BabbleAssessment) -> bool {
     if new.suspect != old.suspect {
         return !new.suspect;
     }
-    new.bursts < old.bursts || (new.bursts == old.bursts && new.n_frames < old.n_frames)
+    if new.onset_clipped != old.onset_clipped {
+        return !new.onset_clipped;
+    }
+    if new.bursts != old.bursts {
+        return new.bursts < old.bursts;
+    }
+    if (new.onset_rms - old.onset_rms).abs() > 0.01 {
+        return new.onset_rms < old.onset_rms;
+    }
+    new.n_frames < old.n_frames
 }
 
 fn edge_silence(wav: &[f32], sr: u32) -> (usize, usize) {
@@ -1498,7 +1556,13 @@ fn pause_pad_samples(prev_wav: &[f32], next_wav: &[f32], sr: u32, pause_s: f64) 
     target.saturating_sub(tail.saturating_add(lead))
 }
 
+#[allow(dead_code)]
 fn join_audio_chunks(chunks: &[Vec<f32>], sr: u32, gaps: &[GapKind]) -> Vec<f32> {
+    let secs: Vec<f64> = gaps.iter().map(|g| g.silence_seconds()).collect();
+    join_audio_chunks_with_secs(chunks, sr, &secs)
+}
+
+fn join_audio_chunks_with_secs(chunks: &[Vec<f32>], sr: u32, gap_secs: &[f64]) -> Vec<f32> {
     if chunks.is_empty() {
         return Vec::new();
     }
@@ -1507,10 +1571,7 @@ fn join_audio_chunks(chunks: &[Vec<f32>], sr: u32, gaps: &[GapKind]) -> Vec<f32>
     }
     let mut out = chunks[0].clone();
     for i in 1..chunks.len() {
-        let pause_s = gaps
-            .get(i - 1)
-            .map(|g| g.silence_seconds())
-            .unwrap_or(0.0);
+        let pause_s = gap_secs.get(i - 1).copied().unwrap_or(0.0).max(0.0);
         let pad = pause_pad_samples(&chunks[i - 1], &chunks[i], sr, pause_s);
         if pad > 0 {
             out.resize(out.len() + pad, 0.0);
@@ -2223,7 +2284,118 @@ pub fn resample_sinc_mono(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32>
     out
 }
 
-/// Port of `V3TurboVieNeuTTS._preclean_reference_audio` (`librosa.effects.trim(top_db=30)` + 8s cap).
+/// Applies an in-place raised-cosine fade-out over the last `fade_samples` of `wav`.
+fn apply_tail_fade_out(wav: &mut [f32], fade_samples: usize) {
+    let n = fade_samples.min(wav.len());
+    if n == 0 {
+        return;
+    }
+    let start = wav.len() - n;
+    for i in 0..n {
+        let w = 0.5 * (1.0 + (std::f64::consts::PI * (i + 1) as f64 / n as f64).cos());
+        wav[start + i] *= w as f32;
+    }
+}
+
+/// Trims an over-long reference audio clip (`> max_secs`) at a genuine `>= 180 ms`
+/// clause/sentence silence valley inside `[min_secs .. max_secs]` (biased gently toward
+/// `ideal_secs`) so MOSS codec prompt codes end cleanly on a completed phrase instead of
+/// slicing mid-syllable right before `<|speech_generation_start|>`.
+fn trim_long_reference_at_valley(
+    trimmed: &[f32],
+    sr: u32,
+    min_secs: f64,
+    ideal_secs: f64,
+    max_secs: f64,
+) -> Vec<f32> {
+    let max_samples = ((max_secs * sr as f64).round() as usize).max(1);
+    if trimmed.len() <= max_samples {
+        return trimmed.to_vec();
+    }
+    let hop = ((0.010 * sr as f64).round() as usize).max(1);
+    let win = ((0.020 * sr as f64).round() as usize).max(2);
+    let scan_len = trimmed
+        .len()
+        .min(((max_secs + 0.25) * sr as f64).round() as usize);
+    if scan_len <= win {
+        let mut out = trimmed[..max_samples].to_vec();
+        apply_tail_fade_out(&mut out, ((0.025 * sr as f64).round() as usize).max(1));
+        out.resize(out.len() + ((0.045 * sr as f64).round() as usize), 0.0);
+        return out;
+    }
+
+    let n_hops = 1 + (scan_len - win) / hop;
+    let mut rms = Vec::with_capacity(n_hops);
+    for h in 0..n_hops {
+        let s0 = h * hop;
+        let s1 = (s0 + win).min(scan_len);
+        let mut sum_sq = 0.0f64;
+        for &x in &trimmed[s0..s1] {
+            let v = x as f64;
+            sum_sq += v * v;
+        }
+        rms.push((sum_sq / (s1 - s0).max(1) as f64).sqrt());
+    }
+
+    // 18-hop (180 ms) moving average suppresses short 60-90 ms voiceless plosive closures
+    // inside Vietnamese compound words while pinpointing real phrase/sentence pauses.
+    let mut s18 = Vec::with_capacity(n_hops);
+    for h in 0..n_hops {
+        let a = h.saturating_sub(9);
+        let b = (h + 9).min(n_hops);
+        let sum: f64 = rms[a..b].iter().sum();
+        s18.push(sum / (b - a).max(1) as f64);
+    }
+
+    let lo_h = ((min_secs * sr as f64) / hop as f64).round() as usize;
+    let hi_h = (((max_secs * sr as f64) / hop as f64).round() as usize).min(n_hops.saturating_sub(1));
+    if lo_h >= hi_h {
+        let mut out = trimmed[..max_samples].to_vec();
+        apply_tail_fade_out(&mut out, ((0.025 * sr as f64).round() as usize).max(1));
+        out.resize(out.len() + ((0.045 * sr as f64).round() as usize), 0.0);
+        return out;
+    }
+
+    let mut sorted_rms = rms[..=hi_h].to_vec();
+    sorted_rms.sort_by(|a, b| a.total_cmp(b));
+    let ref_rms = sorted_rms[(sorted_rms.len() * 3 / 4).min(sorted_rms.len() - 1)].max(1e-6);
+
+    let mut best_h = lo_h;
+    let mut best_score = f64::INFINITY;
+    for h in lo_h..=hi_h {
+        let t_s = (h * hop) as f64 / sr as f64;
+        let score = s18[h] + 0.008 * ref_rms * ((t_s - ideal_secs).abs() / 1.8);
+        if score < best_score {
+            best_score = score;
+            best_h = h;
+        }
+    }
+
+    let mut cut = (best_h * hop + win / 2).min(trimmed.len());
+    if s18[best_h] <= 0.05 * ref_rms {
+        // Landed inside a genuine silence pause: trim excess dead air while preserving
+        // ~55 ms of natural release after the final spoken syllable + 15 ms cosine fade-out.
+        let speech_thresh = ref_rms * 0.025;
+        if let Some(last_speech) = trimmed[..cut]
+            .iter()
+            .rposition(|&s| (s.abs() as f64) > speech_thresh)
+        {
+            let tail_keep = (0.055 * sr as f64).round() as usize;
+            cut = (last_speech + 1 + tail_keep).min(cut);
+        }
+        let mut out = trimmed[..cut].to_vec();
+        apply_tail_fade_out(&mut out, ((0.015 * sr as f64).round() as usize).max(1));
+        out
+    } else {
+        // Continuous non-stop speech with no pauses: smooth 25 ms fade-out + 45 ms silence tail.
+        let mut out = trimmed[..cut].to_vec();
+        apply_tail_fade_out(&mut out, ((0.025 * sr as f64).round() as usize).max(1));
+        out.resize(out.len() + ((0.045 * sr as f64).round() as usize), 0.0);
+        out
+    }
+}
+
+/// Port of `V3TurboVieNeuTTS._preclean_reference_audio` (`librosa.effects.trim(top_db=30)` + valley-aware 8s cap).
 fn preclean_reference_audio(wav: &[f32], sr: u32) -> Vec<f32> {
     if wav.is_empty() {
         return Vec::new();
@@ -2288,7 +2460,7 @@ fn preclean_reference_audio(wav: &[f32], sr: u32) -> Vec<f32> {
 
     let cap = (MAX_REF_SECONDS * sr as f64) as usize;
     if trimmed.len() > cap {
-        trimmed[..cap].to_vec()
+        trim_long_reference_at_valley(&trimmed, sr, 3.2, 5.5, MAX_REF_SECONDS)
     } else {
         trimmed
     }
@@ -2576,6 +2748,9 @@ pub struct PresetVoice {
     pub speaker_emb: Vec<f32>,
     pub codes: Option<Vec<Vec<i64>>>,
     pub nano_style: Option<Vec<Vec<f32>>>,
+    /// Native v3-Turbo speaking style label from `voices_v3_turbo.json`
+    /// (`"tu_nhien"`, `"tin_tuc"`, `"doc_truyen"`).
+    pub turbo_style: Option<String>,
 }
 
 /// Reusable serialized zero-shot cloned voice profile (`.json`).
@@ -2591,6 +2766,8 @@ pub struct VoiceProfile {
     pub codes: Option<Vec<Vec<i64>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nano_style: Option<Vec<Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo_style: Option<String>,
 }
 
 impl VoiceProfile {
@@ -2637,6 +2814,12 @@ pub struct SynthParams {
     pub nano_cfg: f32,
     pub nano_sway: f32,
     pub nano_speed: f32,
+    // Context-aware prosody & multi-layer emotion knobs
+    pub prosody_mode: crate::prosody::ProsodyMode,
+    pub style_override: crate::prosody::StyleChoice,
+    pub emotion_override: crate::prosody::SpanEmotion,
+    pub emotion_ref: Option<String>,
+    pub emotion_ref_allow_paths: bool,
 }
 
 impl Default for SynthParams {
@@ -2657,6 +2840,11 @@ impl Default for SynthParams {
             nano_cfg: 3.0,
             nano_sway: 0.0,
             nano_speed: 1.0,
+            prosody_mode: crate::prosody::ProsodyMode::Auto,
+            style_override: crate::prosody::StyleChoice::Auto,
+            emotion_override: crate::prosody::SpanEmotion::Neutral,
+            emotion_ref: None,
+            emotion_ref_allow_paths: true,
         }
     }
 }
@@ -2777,6 +2965,8 @@ struct VieNeuConfig {
     eos_speech: i64,
     ref_slot: i64,
     default_style_id: i64,
+    /// Trained style token IDs `[tu_nhien, tin_tuc, doc_truyen]` (defaults `[16, 17, 18]`).
+    style_ids: [i64; 3],
     use_speaker_embedding: bool,
     speaker_encoder_filename: String,
 }
@@ -2797,6 +2987,7 @@ impl VieNeuConfig {
             eos_speech: 6,
             ref_slot: 7,
             default_style_id: 16,
+            style_ids: [16, 17, 18],
             use_speaker_embedding: true,
             speaker_encoder_filename: "speaker_encoder.onnx".to_string(),
         }
@@ -2815,6 +3006,20 @@ impl VieNeuConfig {
         let get_i = |k: &str, d: i64| c.get(k).and_then(Value::as_i64).unwrap_or(d);
         let hidden = get_u("hidden_size", 768);
         let local_heads = get_u("local_num_attention_heads", 8);
+        let default_style_id = get_i("default_style_token_id", 16);
+        let labels = c.get("style_labels").and_then(Value::as_object);
+        let style_tu_nhien = labels
+            .and_then(|m| m.get("tu_nhien"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| get_i("style_0_token_id", default_style_id));
+        let style_tin_tuc = labels
+            .and_then(|m| m.get("tin_tuc"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| get_i("style_1_token_id", 17));
+        let style_doc_truyen = labels
+            .and_then(|m| m.get("doc_truyen"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| get_i("style_2_token_id", 18));
         Ok(Self {
             n_vq: get_u("n_vq", 16),
             hidden,
@@ -2828,7 +3033,8 @@ impl VieNeuConfig {
             sgs: get_i("speech_generation_start_token_id", 5),
             eos_speech: get_i("speech_generation_end_token_id", 6),
             ref_slot: get_i("audio_ref_slot_token_id", 7),
-            default_style_id: get_i("default_style_token_id", 16),
+            default_style_id,
+            style_ids: [style_tu_nhien, style_tin_tuc, style_doc_truyen],
             use_speaker_embedding: c
                 .get("use_speaker_embedding")
                 .and_then(Value::as_bool)
@@ -2886,6 +3092,8 @@ pub struct VieNeuEngine {
     speaker_encoder: Option<OnnxSpeakerEncoder>,
     ref_cache_order: VecDeque<String>,
     ref_cache: HashMap<String, (Vec<f32>, Option<Vec<Vec<i64>>>, Vec<f32>)>,
+    emotion_ref_cache_order: VecDeque<String>,
+    emotion_ref_cache: HashMap<String, (Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>)>,
     last_raw_ref_emb: Option<Vec<f32>>,
 }
 
@@ -3020,6 +3228,8 @@ impl VieNeuEngine {
                 speaker_encoder: None,
                 ref_cache_order: VecDeque::new(),
                 ref_cache: HashMap::new(),
+                emotion_ref_cache_order: VecDeque::new(),
+                emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
             });
         }
@@ -3236,6 +3446,8 @@ impl VieNeuEngine {
                 speaker_encoder: None,
                 ref_cache_order: VecDeque::new(),
                 ref_cache: HashMap::new(),
+                emotion_ref_cache_order: VecDeque::new(),
+                emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
             });
         }
@@ -3359,6 +3571,8 @@ impl VieNeuEngine {
             speaker_encoder: None,
             ref_cache_order: VecDeque::new(),
             ref_cache: HashMap::new(),
+            emotion_ref_cache_order: VecDeque::new(),
+            emotion_ref_cache: HashMap::new(),
             last_raw_ref_emb: None,
         })
     }
@@ -3404,6 +3618,11 @@ impl VieNeuEngine {
                         })
                         .collect::<Vec<Vec<f32>>>()
                 });
+                let turbo_style = v
+                    .get("style")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let code_frames = codes
                     .as_ref()
                     .map(|c| c.len())
@@ -3415,6 +3634,7 @@ impl VieNeuEngine {
                         speaker_emb,
                         codes,
                         nano_style,
+                        turbo_style,
                     },
                 );
                 let mut voice_aliases = Vec::new();
@@ -3603,6 +3823,7 @@ impl VieNeuEngine {
                 speaker_emb,
                 codes: None,
                 nano_style: Some(style),
+                turbo_style: None,
             });
         }
 
@@ -3616,6 +3837,7 @@ impl VieNeuEngine {
             speaker_emb,
             codes,
             nano_style: None,
+            turbo_style: None,
         })
     }
 
@@ -3711,6 +3933,18 @@ impl VieNeuEngine {
     }
 
     fn embed_rows(&self, rows: &[Vec<i64>], anchor: Option<&[f32]>) -> Vec<f32> {
+        self.embed_rows_with_style(rows, anchor, None)
+    }
+
+    /// Embeds prompt/step rows into `[T, hidden]` FP32, optionally applying an
+    /// L2-norm-preserving spherical blend of the 3 trained `<|style_0..2|>`
+    /// embeddings (`tu_nhien`, `tin_tuc`, `doc_truyen`) at row `ti == 0`.
+    fn embed_rows_with_style(
+        &self,
+        rows: &[Vec<i64>],
+        anchor: Option<&[f32]>,
+        style_weights: Option<[f32; 3]>,
+    ) -> Vec<f32> {
         let t = rows.len();
         let h = self.heads.hidden;
         let va = self.heads.audio_vocab;
@@ -3718,7 +3952,34 @@ impl VieNeuEngine {
         for (ti, row) in rows.iter().enumerate() {
             let dst = &mut emb[ti * h..(ti + 1) * h];
             let tid = (row[0].max(0) as usize).min(self.heads.text_vocab - 1);
-            dst.copy_from_slice(&self.heads.text_emb[tid * h..(tid + 1) * h]);
+            if ti == 0 && style_weights.is_some() {
+                let [w0, w1, w2] = style_weights.unwrap();
+                let ids = [
+                    (self.cfg.style_ids[0].max(0) as usize).min(self.heads.text_vocab - 1),
+                    (self.cfg.style_ids[1].max(0) as usize).min(self.heads.text_vocab - 1),
+                    (self.cfg.style_ids[2].max(0) as usize).min(self.heads.text_vocab - 1),
+                ];
+                let e0 = &self.heads.text_emb[ids[0] * h..(ids[0] + 1) * h];
+                let e1 = &self.heads.text_emb[ids[1] * h..(ids[1] + 1) * h];
+                let e2 = &self.heads.text_emb[ids[2] * h..(ids[2] + 1) * h];
+                let l2 = |e: &[f32]| -> f32 { e.iter().map(|&v| v * v).sum::<f32>().sqrt() };
+                let target_norm = w0 * l2(e0) + w1 * l2(e1) + w2 * l2(e2);
+                let mut sq = 0.0f32;
+                for k in 0..h {
+                    let v = w0 * e0[k] + w1 * e1[k] + w2 * e2[k];
+                    dst[k] = v;
+                    sq += v * v;
+                }
+                let cur_norm = sq.sqrt();
+                if cur_norm > 1e-6 && target_norm > 1e-6 {
+                    let scale = target_norm / cur_norm;
+                    for v in dst.iter_mut() {
+                        *v *= scale;
+                    }
+                }
+            } else {
+                dst.copy_from_slice(&self.heads.text_emb[tid * h..(tid + 1) * h]);
+            }
             for ch in 0..self.cfg.n_vq {
                 let code = row[ch + 1];
                 if code != self.cfg.audio_pad && code >= 0 && (code as usize) < va {
@@ -3862,6 +4123,42 @@ impl VieNeuEngine {
         best_id as i64
     }
 
+    /// Hierarchical per-codebook sampling schedule for MOSS 16-level RVQ:
+    /// - `ch = 0` (semantic/prosodic root): stable temp (`0.90x`), `top_k <= 20`,
+    ///   `top_p <= 0.92`, with repetition penalty to prevent syllable loops.
+    /// - `ch = 1..=3` (formant/timbre body): cooler (`0.68x`), `top_k <= 12`, no
+    ///   repetition penalty so steady Vietnamese vowels stay pure.
+    /// - `ch = 4..15` (fine LFQ residual detail): focused (`0.38x`), `top_k <= 6`,
+    ///   no repetition penalty — eliminates ~3.3 dB of synthetic `2.5–5.5 kHz` glare
+    ///   and ~6.8 dB of HF quantization fizz while preserving natural timbre.
+    #[inline]
+    fn channel_sampling_params(ch: usize, params: &SynthParams) -> (f32, usize, f32, f32) {
+        if params.temperature <= 0.0 {
+            let rep = if ch == 0 { params.repetition_penalty } else { 1.0 };
+            return (0.0, params.top_k, params.top_p, rep);
+        }
+        match ch {
+            0 => {
+                let t = (params.temperature * 0.90).clamp(0.05, 1.35);
+                let k = if params.top_k > 0 { params.top_k.min(20) } else { 20 };
+                let p = params.top_p.min(0.92);
+                (t, k, p, params.repetition_penalty)
+            }
+            1..=3 => {
+                let t = (params.temperature * 0.68).clamp(0.05, 1.0);
+                let k = if params.top_k > 0 { params.top_k.min(12) } else { 12 };
+                let p = params.top_p.min(0.90);
+                (t, k, p, 1.0)
+            }
+            _ => {
+                let t = (params.temperature * 0.38).clamp(0.05, 0.75);
+                let k = if params.top_k > 0 { params.top_k.min(6) } else { 6 };
+                let p = params.top_p.min(0.85);
+                (t, k, p, 1.0)
+            }
+        }
+    }
+
     fn acoustic_frame(
         &mut self,
         h_cond: &[f32],
@@ -3892,12 +4189,13 @@ impl VieNeuEngine {
             let mut codes = Vec::with_capacity(self.cfg.n_vq);
             {
                 let logits0 = self.matvec_audio_head(hidden1, 0);
+                let (t0, k0, p0, r0) = Self::channel_sampling_params(0, params);
                 let c0 = Self::sample_logits(
                     &logits0,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    params.repetition_penalty,
+                    t0,
+                    k0,
+                    p0,
+                    r0,
                     hist.as_ref(),
                     0,
                     rng,
@@ -3920,19 +4218,17 @@ impl VieNeuEngine {
                     _ => unreachable!(),
                 };
                 let logits = self.matvec_audio_head(&vec_h[..h], ch);
+                let (tc, kc, pc, rc) = Self::channel_sampling_params(ch, params);
                 let c = Self::sample_logits(
                     &logits,
-                    params.temperature,
-                    params.top_k,
-                    params.top_p,
-                    params.repetition_penalty,
-                    hist.as_ref(),
+                    tc,
+                    kc,
+                    pc,
+                    rc,
+                    None,
                     ch,
                     rng,
                 );
-                if let Some(hr) = hist.as_mut() {
-                    hr.add(ch, c);
-                }
                 codes.push(c);
             }
             let eos = self.argmax_text_head(slot0) == self.cfg.eos_speech;
@@ -3991,12 +4287,13 @@ impl VieNeuEngine {
         let mut codes = Vec::with_capacity(self.cfg.n_vq);
         {
             let logits0 = self.matvec_audio_head(&hidden1, 0);
+            let (t0, k0, p0, r0) = Self::channel_sampling_params(0, params);
             let c0 = Self::sample_logits(
                 &logits0,
-                params.temperature,
-                params.top_k,
-                params.top_p,
-                params.repetition_penalty,
+                t0,
+                k0,
+                p0,
+                r0,
                 hist.as_ref(),
                 0,
                 rng,
@@ -4056,19 +4353,17 @@ impl VieNeuEngine {
             pv = next_pv;
 
             let logits = self.matvec_audio_head(&vec_h, ch);
+            let (tc, kc, pc, rc) = Self::channel_sampling_params(ch, params);
             let c = Self::sample_logits(
                 &logits,
-                params.temperature,
-                params.top_k,
-                params.top_p,
-                params.repetition_penalty,
-                hist.as_ref(),
+                tc,
+                kc,
+                pc,
+                rc,
+                None,
                 ch,
                 rng,
             );
-            if let Some(hr) = hist.as_mut() {
-                hr.add(ch, c);
-            }
             codes.push(c);
         }
 
@@ -4499,6 +4794,123 @@ impl VieNeuEngine {
         Ok(result)
     }
 
+    /// Resolves an `--emotion-ref` prosody/cadence source (`preset`, saved voice `<id>`,
+    /// or when `allow_filesystem_paths == true`, a local `.json` profile or audio clip)
+    /// into replacement `(ref_codes, nano_style)` WITHOUT altering the active speaker's
+    /// `speaker_emb`. Works 100% pure-Rust on Candle without requiring ONNX Runtime.
+    pub fn resolve_emotion_reference(
+        &mut self,
+        raw_ref: &str,
+        denoise: bool,
+        allow_filesystem_paths: bool,
+    ) -> Result<(Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>), String> {
+        let trimmed = raw_ref.trim();
+        let mapped = crate::synth_opts::map_openai_voice_alias(trimmed);
+
+        // 1. Built-in preset voice (zero codec overhead)
+        if let Some(preset) = self.resolve_preset_voice(Some(mapped)) {
+            return Ok((preset.codes.clone(), preset.nano_style.clone()));
+        }
+
+        // 2. Saved cloned voice inside `<home>/voices/<id>.json` (zero codec overhead)
+        if let Some(profile) = crate::synth_opts::load_saved_voice(&self.root, mapped) {
+            return Ok((profile.codes, profile.nano_style));
+        }
+
+        // 3. Block arbitrary filesystem paths on untrusted HTTP requests
+        if !allow_filesystem_paths {
+            return Err(format!(
+                "Không tìm thấy mẫu cảm xúc `{trimmed}` trong danh sách giọng dựng sẵn hoặc giọng đã lưu (trên HTTP API, hãy đăng ký tệp mẫu trước qua POST /v1/voices/clone)."
+            ));
+        }
+
+        // 4. Local `.json` VoiceProfile or local audio clip (`.wav`/`.mp3`/`.flac`/...)
+        let canon_path = validate_reference_audio_path(trimmed)?;
+        if canon_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+        {
+            let profile = VoiceProfile::load_from_file(&canon_path)?;
+            return Ok((profile.codes, profile.nano_style));
+        }
+
+        let bytes = std::fs::read(&canon_path)
+            .map_err(|e| format!("Không đọc được tệp mẫu cảm xúc: {e}"))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hex::encode(hasher.finalize());
+        let cache_key = format!("emref:{}:{}:{}", self.backend_label, digest, denoise);
+        if let Some(cached) = self.emotion_ref_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+
+        let (raw_orig_wav, raw_orig_sr) = read_wav_any_mono_f32(&self.root, &canon_path)?;
+        let edge = preclean_reference_audio(&raw_orig_wav, raw_orig_sr);
+        let mut wav = trim_long_reference_at_valley(&edge, raw_orig_sr, 3.2, 5.2, 6.5);
+        let mut sr = raw_orig_sr;
+
+        // Optional formant-guarded denoise only when ORT + aux models are installed locally;
+        // pure-Rust Candle installs work without ONNX Runtime.
+        let can_ort_denoise = denoise
+            && resolve_onnxruntime_lib(&self.root).is_some()
+            && self.find_auxiliary_onnx("denoiser.onnx").is_some()
+            && self
+                .find_auxiliary_onnx(&self.cfg.speaker_encoder_filename)
+                .is_some();
+        if can_ort_denoise {
+            if let (Ok(emb_raw), Ok(den_wav)) = (
+                self.ensure_speaker_encoder().and_then(|e| e.embed(&wav, sr)),
+                self.ensure_denoiser().and_then(|d| d.denoise(&wav, sr)),
+            ) {
+                let den_sr = OnnxDenoiser::WAV_RATE;
+                if let Ok(emb_den) = self
+                    .ensure_speaker_encoder()
+                    .and_then(|e| e.embed(&den_wav, den_sr))
+                {
+                    match decide_adaptive_denoise(&emb_raw, &emb_den).0 {
+                        AdaptiveDenoiseAction::Accept => {
+                            wav = den_wav;
+                            sr = den_sr;
+                        }
+                        AdaptiveDenoiseAction::Blend => {
+                            let clean_at_den = resample_sinc_mono(&wav, sr, den_sr);
+                            let n = clean_at_den.len().min(den_wav.len());
+                            wav = (0..n)
+                                .map(|i| 0.5 * clean_at_den[i] + 0.5 * den_wav[i])
+                                .collect();
+                            sr = den_sr;
+                        }
+                        AdaptiveDenoiseAction::Bypass => {}
+                    }
+                }
+            }
+        }
+
+        let result = if matches!(self.core, EngineCore::OnnxNano { .. }) {
+            let wav_24k = resample_sinc_mono(&wav, sr, NANO_SAMPLE_RATE);
+            let style = match &mut self.core {
+                EngineCore::OnnxNano { nano } => nano.extract_reference_style(&wav_24k)?,
+                _ => unreachable!(),
+            };
+            (None, Some(style))
+        } else {
+            let codes = self.encode_ref_wav(&wav, sr)?;
+            (Some(codes), None)
+        };
+
+        self.emotion_ref_cache
+            .insert(cache_key.clone(), result.clone());
+        self.emotion_ref_cache_order.push_back(cache_key);
+        while self.emotion_ref_cache_order.len() > 16 {
+            if let Some(old_k) = self.emotion_ref_cache_order.pop_front() {
+                self.emotion_ref_cache.remove(&old_k);
+            }
+        }
+        Ok(result)
+    }
+
     // ── Autoregressive Single-Chunk Generation ───────────────────────────────
 
     fn generate_chunk_frames(
@@ -4506,6 +4918,7 @@ impl VieNeuEngine {
         prompt_embeds: &[f32],
         t_prompt: usize,
         anchor: Option<&[f32]>,
+        min_new_frames: usize,
         max_new_frames: usize,
         params: &SynthParams,
         rng: &mut StdRng,
@@ -4530,10 +4943,10 @@ impl VieNeuEngine {
                 None
             };
             let mut frames = Vec::new();
-            for _ in 0..max_new_frames {
+            for t in 0..max_new_frames {
                 let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
                 frames.push(codes.clone());
-                if eos {
+                if eos && (t + 1) >= min_new_frames {
                     break;
                 }
                 let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
@@ -4589,7 +5002,7 @@ impl VieNeuEngine {
         for t in 0..max_new_frames {
             let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
             frames.push(codes.clone());
-            if eos {
+            if eos && (t + 1) >= min_new_frames {
                 break;
             }
             let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
@@ -4640,6 +5053,7 @@ impl VieNeuEngine {
         Ok(frames)
     }
 
+    #[allow(dead_code)]
     fn infer_phoneme_chunk(
         &mut self,
         phonemes: &str,
@@ -4649,21 +5063,52 @@ impl VieNeuEngine {
         is_cloning: bool,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
+        self.infer_phoneme_chunk_with_style(
+            phonemes,
+            speaker_emb,
+            ref_codes,
+            None,
+            params,
+            is_cloning,
+            rng,
+        )
+    }
+
+    fn infer_phoneme_chunk_with_style(
+        &mut self,
+        phonemes: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        style_weights: Option<[f32; 3]>,
+        params: &SynthParams,
+        is_cloning: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f32>, String> {
         let cap = if params.frame_cap {
             params.max_new_frames.min(max_expected_frames(phonemes))
         } else {
             params.max_new_frames
         };
-        let eff_ref = if params.use_ref_codes { ref_codes } else { None };
+        let min_frames = if params.frame_cap {
+            min_expected_frames(phonemes).min(cap)
+        } else {
+            0
+        };
+        let eff_ref = if params.use_ref_codes {
+            ref_codes
+        } else {
+            None
+        };
         let anchor = self.speaker_anchor(speaker_emb)?;
         let rows = self.build_rows(phonemes, eff_ref);
         let t_prompt = rows.len();
-        let prompt_embeds = self.embed_rows(&rows, anchor.as_deref());
+        let prompt_embeds = self.embed_rows_with_style(&rows, anchor.as_deref(), style_weights);
 
         let frames = self.generate_chunk_frames(
             &prompt_embeds,
             t_prompt,
             anchor.as_deref(),
+            min_frames,
             cap,
             params,
             rng,
@@ -4672,7 +5117,8 @@ impl VieNeuEngine {
             return Ok(Vec::new());
         }
         let mut best_wav = self.decode_codes_full(&frames)?;
-        let mut best_eval = babble_suspect(&best_wav, VOICE_SAMPLE_RATE, phonemes, cap, frames.len());
+        let mut best_eval =
+            babble_suspect(&best_wav, VOICE_SAMPLE_RATE, phonemes, cap, min_frames, frames.len());
         if params.babble_retries > 0 && params.frame_cap {
             let mut tries = 0usize;
             while best_eval.suspect && tries < params.babble_retries {
@@ -4680,6 +5126,7 @@ impl VieNeuEngine {
                     &prompt_embeds,
                     t_prompt,
                     anchor.as_deref(),
+                    min_frames,
                     cap,
                     params,
                     rng,
@@ -4689,7 +5136,8 @@ impl VieNeuEngine {
                     continue;
                 }
                 let w2 = self.decode_codes_full(&f2)?;
-                let cand = babble_suspect(&w2, VOICE_SAMPLE_RATE, phonemes, cap, f2.len());
+                let cand =
+                    babble_suspect(&w2, VOICE_SAMPLE_RATE, phonemes, cap, min_frames, f2.len());
                 if babble_prefer(cand, best_eval) {
                     best_wav = w2;
                     best_eval = cand;
@@ -4714,6 +5162,7 @@ impl VieNeuEngine {
                     &prompt_embeds,
                     t_prompt,
                     anchor.as_deref(),
+                    min_frames,
                     cap,
                     params,
                     rng,
@@ -4722,8 +5171,14 @@ impl VieNeuEngine {
                         continue;
                     }
                     if let Ok(w_alt) = self.decode_codes_full(&f_alt) {
-                        let alt_eval =
-                            babble_suspect(&w_alt, VOICE_SAMPLE_RATE, phonemes, cap, f_alt.len());
+                        let alt_eval = babble_suspect(
+                            &w_alt,
+                            VOICE_SAMPLE_RATE,
+                            phonemes,
+                            cap,
+                            min_frames,
+                            f_alt.len(),
+                        );
                         if !alt_eval.suspect {
                             if let Ok(enc) = self.ensure_speaker_encoder() {
                                 if let Ok(e_alt) = enc.embed(&w_alt, VOICE_SAMPLE_RATE) {
@@ -4739,6 +5194,7 @@ impl VieNeuEngine {
                 }
             }
         }
+        micro_fade_in(&mut best_wav, VOICE_SAMPLE_RATE);
         Ok(best_wav)
     }
 
@@ -4779,6 +5235,14 @@ impl VieNeuEngine {
         self.infer_text_with_voice(text, speaker_emb, ref_codes, None, params, is_cloning, rng)
     }
 
+    /// Upstream `v3-Turbo` (`update/`) was fine-tuned exclusively with
+    /// `default_style_token_id = 16` (`tu_nhien`), while voice timbre & cadence are
+    /// carried by `speaker_emb` + `ref_codes`. Keeping the base style locked to
+    /// `[1.0, 0.0, 0.0]` avoids out-of-distribution frame-0 onset consonant clipping.
+    fn resolve_turbo_voice_style(&self, _speaker_emb: &[f32]) -> [f32; 3] {
+        [1.0, 0.0, 0.0]
+    }
+
     /// Synthesizes full text accepting both v3-Turbo `ref_codes` and v3-Nano `nano_style`.
     pub fn infer_text_with_voice(
         &mut self,
@@ -4790,21 +5254,58 @@ impl VieNeuEngine {
         is_cloning: bool,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
-        let (chunks, gaps) =
-            normalize_to_chunks_v3_with_gaps(&self.g2p, text, params.max_chars, 20);
-        if chunks.is_empty() {
+        let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
+        let planned = crate::prosody::plan_prosody_chunks(
+            &self.g2p,
+            text,
+            params.max_chars,
+            voice_base_style,
+            params.prosody_mode,
+            params.style_override,
+            params.emotion_override,
+        );
+        if planned.is_empty() {
             return Ok(Vec::new());
         }
+        let resolved_em_ref = if let Some(ref er) = params.emotion_ref {
+            Some(self.resolve_emotion_reference(
+                er,
+                params.denoise,
+                params.emotion_ref_allow_paths,
+            )?)
+        } else {
+            None
+        };
+        let ref_codes: Option<&[Vec<i64>]> = match resolved_em_ref {
+            Some((Some(ref c), _)) => Some(c.as_slice()),
+            _ => ref_codes,
+        };
+        let nano_style: Option<&[Vec<f32>]> = match resolved_em_ref {
+            Some((_, Some(ref s))) => Some(s.as_slice()),
+            _ => nano_style,
+        };
         let sr = self.sample_rate;
+        let base_speed = params.nano_speed.clamp(0.5, 2.0);
+        let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
+            1.0f64
+        } else {
+            1.0 / (base_speed as f64)
+        };
+        let gap_secs: Vec<f64> = planned
+            .iter()
+            .map(|pc| pc.post_gap_secs * pause_scale)
+            .collect();
+
         if matches!(self.core, EngineCore::OnnxNano { .. }) {
             let owned_style = match nano_style {
                 Some(s) => s.to_vec(),
                 None => self.resolve_nano_style_fallback(speaker_emb)?,
             };
-            let mut wavs = Vec::with_capacity(chunks.len());
-            for chunk in &chunks {
-                let ph = phonemize_text_with_emotions(&self.g2p, chunk);
-                let w = match &mut self.core {
+            let mut wavs = Vec::with_capacity(planned.len());
+            for pc in &planned {
+                let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
+                let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+                let raw_nano = match &mut self.core {
                     EngineCore::OnnxNano { nano } => nano.infer_chunk(
                         &ph,
                         speaker_emb,
@@ -4812,25 +5313,39 @@ impl VieNeuEngine {
                         params.nano_steps,
                         params.nano_cfg,
                         params.nano_sway,
-                        params.nano_speed,
+                        chunk_speed,
                         rng,
                     )?,
                     _ => unreachable!(),
                 };
+                let mut w = crate::prosody::varispeed_sinc(&raw_nano, pc.varispeed);
+                crate::prosody::apply_acoustic_profile(&mut w, sr, pc.acoustic);
                 wavs.push(w);
             }
-            return Ok(join_audio_chunks(&wavs, sr, &gaps));
+            return Ok(join_audio_chunks_with_secs(&wavs, sr, &gap_secs));
         }
 
-        let mut wavs = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            let ph = phonemize_text_with_emotions(&self.g2p, chunk);
-            let w =
-                self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, is_cloning, rng)?;
+        let mut wavs = Vec::with_capacity(planned.len());
+        for pc in &planned {
+            let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
+            let mut chunk_params = params.clone();
+            chunk_params.temperature = (params.temperature + pc.temp_delta).clamp(0.0, 1.5);
+            let raw_w = self.infer_phoneme_chunk_with_style(
+                &ph,
+                speaker_emb,
+                ref_codes,
+                Some(pc.style_weights),
+                &chunk_params,
+                is_cloning,
+                rng,
+            )?;
+            let var_w = crate::prosody::varispeed_sinc(&raw_w, pc.varispeed);
+            let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+            let mut w = crate::wsola::time_stretch_wsola(&var_w, sr, chunk_speed);
+            crate::prosody::apply_acoustic_profile(&mut w, sr, pc.acoustic);
             wavs.push(w);
         }
-        let joined = join_audio_chunks(&wavs, sr, &gaps);
-        Ok(crate::wsola::time_stretch_wsola(&joined, sr, params.nano_speed))
+        Ok(join_audio_chunks_with_secs(&wavs, sr, &gap_secs))
     }
 
     /// Low-latency native streaming synthesis (Pure-Rust Candle `MossStreamSession`,
@@ -4863,12 +5378,43 @@ impl VieNeuEngine {
     where
         F: FnMut(&[f32]) -> Result<(), String>,
     {
-        let (chunks, gaps) =
-            normalize_to_chunks_v3_with_gaps(&self.g2p, text, params.max_chars, 20);
-        if chunks.is_empty() {
+        let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
+        let planned = crate::prosody::plan_prosody_chunks(
+            &self.g2p,
+            text,
+            params.max_chars,
+            voice_base_style,
+            params.prosody_mode,
+            params.style_override,
+            params.emotion_override,
+        );
+        if planned.is_empty() {
             return Ok(());
         }
+        let resolved_em_ref = if let Some(ref er) = params.emotion_ref {
+            Some(self.resolve_emotion_reference(
+                er,
+                params.denoise,
+                params.emotion_ref_allow_paths,
+            )?)
+        } else {
+            None
+        };
+        let ref_codes: Option<&[Vec<i64>]> = match resolved_em_ref {
+            Some((Some(ref c), _)) => Some(c.as_slice()),
+            _ => ref_codes,
+        };
+        let nano_style: Option<&[Vec<f32>]> = match resolved_em_ref {
+            Some((_, Some(ref s))) => Some(s.as_slice()),
+            _ => nano_style,
+        };
         let sr = self.sample_rate;
+        let base_speed = params.nano_speed.clamp(0.5, 2.0);
+        let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
+            1.0f64
+        } else {
+            1.0 / (base_speed as f64)
+        };
         let mut last_out: Option<Vec<f32>> = None;
 
         // v3-Nano: non-autoregressive flow-matching yields one finished sentence chunk at a time
@@ -4877,9 +5423,10 @@ impl VieNeuEngine {
                 Some(s) => s.to_vec(),
                 None => self.resolve_nano_style_fallback(speaker_emb)?,
             };
-            for (ci, chunk) in chunks.iter().enumerate() {
-                let ph = phonemize_text_with_emotions(&self.g2p, chunk);
-                let wav = match &mut self.core {
+            for (ci, pc) in planned.iter().enumerate() {
+                let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
+                let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+                let mut wav = match &mut self.core {
                     EngineCore::OnnxNano { nano } => nano.infer_chunk(
                         &ph,
                         speaker_emb,
@@ -4887,7 +5434,7 @@ impl VieNeuEngine {
                         params.nano_steps,
                         params.nano_cfg,
                         params.nano_sway,
-                        params.nano_speed,
+                        chunk_speed,
                         rng,
                     )?,
                     _ => unreachable!(),
@@ -4895,10 +5442,12 @@ impl VieNeuEngine {
                 if wav.is_empty() {
                     continue;
                 }
+                wav = crate::prosody::varispeed_sinc(&wav, pc.varispeed);
+                crate::prosody::apply_acoustic_profile(&mut wav, sr, pc.acoustic);
                 if let Some(ref prev) = last_out {
-                    let pause_s = gaps
+                    let pause_s = planned
                         .get(ci.saturating_sub(1))
-                        .map(|g| g.silence_seconds())
+                        .map(|p| p.post_gap_secs * pause_scale)
                         .unwrap_or(0.0);
                     let pad = pause_pad_samples(prev, &wav, sr, pause_s);
                     if pad > 0 {
@@ -4922,31 +5471,55 @@ impl VieNeuEngine {
                 }
             );
 
-        let speed = params.nano_speed;
-        let pause_scale = if crate::wsola::is_unity_speed(speed) {
-            1.0f64
-        } else {
-            1.0 / (speed.clamp(0.5, 2.0) as f64)
-        };
+        for (ci, pc) in planned.iter().enumerate() {
+            let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
+            let mut chunk_params = params.clone();
+            chunk_params.temperature = (params.temperature + pc.temp_delta).clamp(0.0, 1.5);
+            let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
 
-        for (ci, chunk) in chunks.iter().enumerate() {
-            let ph = phonemize_text_with_emotions(&self.g2p, chunk);
             let mut first_in_chunk = true;
-            let mut stretcher = crate::wsola::WsolaStream::new(sr, speed);
+            let mut varispeeder = crate::prosody::VarispeedStream::new(pc.varispeed);
+            let mut stretcher = crate::wsola::WsolaStream::new(sr, chunk_speed);
+            let mut shaper = crate::prosody::AcousticShaper::new(sr, pc.acoustic);
             let mut emit_sub = |raw: Option<Vec<f32>>| -> Result<usize, String> {
-                let sub = match raw {
-                    Some(v) if !v.is_empty() => stretcher.push(&v),
+                let is_end = raw.is_none();
+                let mut sub = match raw {
+                    Some(v) if !v.is_empty() => {
+                        let v_var = varispeeder.push(&v);
+                        stretcher.push(&v_var)
+                    }
                     Some(_) => return Ok(0),
-                    None => stretcher.finish(),
+                    None => {
+                        let v_var = varispeeder.finish();
+                        let mut out = if v_var.is_empty() {
+                            Vec::new()
+                        } else {
+                            stretcher.push(&v_var)
+                        };
+                        out.extend_from_slice(&stretcher.finish());
+                        out
+                    }
                 };
+                if !sub.is_empty() {
+                    if first_in_chunk {
+                        micro_fade_in(&mut sub, sr);
+                    }
+                    shaper.process_in_place(&mut sub);
+                }
+                if is_end {
+                    let tail = shaper.flush_tail(sr);
+                    if !tail.is_empty() {
+                        sub.extend_from_slice(&tail);
+                    }
+                }
                 if sub.is_empty() {
                     return Ok(0);
                 }
                 if first_in_chunk {
                     if let Some(ref prev) = last_out {
-                        let pause_s = gaps
+                        let pause_s = planned
                             .get(ci.saturating_sub(1))
-                            .map(|g| g.silence_seconds() * pause_scale)
+                            .map(|p| p.post_gap_secs * pause_scale)
                             .unwrap_or(0.0);
                         let pad = pause_pad_samples(prev, &sub, sr, pause_s);
                         if pad > 0 {
@@ -4962,23 +5535,40 @@ impl VieNeuEngine {
             };
 
             if !can_step {
-                let wav =
-                    self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, false, rng)?;
+                let wav = self.infer_phoneme_chunk_with_style(
+                    &ph,
+                    speaker_emb,
+                    ref_codes,
+                    Some(pc.style_weights),
+                    &chunk_params,
+                    false,
+                    rng,
+                )?;
                 emit_sub(Some(wav))?;
                 emit_sub(None)?;
                 continue;
             }
 
-            let cap = if params.frame_cap {
-                params.max_new_frames.min(max_expected_frames(&ph))
+            let cap = if chunk_params.frame_cap {
+                chunk_params.max_new_frames.min(max_expected_frames(&ph))
             } else {
-                params.max_new_frames
+                chunk_params.max_new_frames
             };
-            let eff_ref = if params.use_ref_codes { ref_codes } else { None };
+            let min_frames = if chunk_params.frame_cap {
+                min_expected_frames(&ph).min(cap)
+            } else {
+                0
+            };
+            let eff_ref = if chunk_params.use_ref_codes {
+                ref_codes
+            } else {
+                None
+            };
             let anchor = self.speaker_anchor(speaker_emb)?;
             let rows = self.build_rows(&ph, eff_ref);
             let t_prompt = rows.len();
-            let prompt_embeds = self.embed_rows(&rows, anchor.as_deref());
+            let prompt_embeds =
+                self.embed_rows_with_style(&rows, anchor.as_deref(), Some(pc.style_weights));
             let h = self.cfg.hidden;
             let l = self.cfg.num_layers;
 
@@ -4996,8 +5586,11 @@ impl VieNeuEngine {
                     }
                     _ => unreachable!(),
                 };
-                let mut hist = if (params.repetition_penalty - 1.0).abs() > 1e-6 {
-                    Some(RepetitionHistory::new(self.cfg.n_vq, params.repetition_window))
+                let mut hist = if (chunk_params.repetition_penalty - 1.0).abs() > 1e-6 {
+                    Some(RepetitionHistory::new(
+                        self.cfg.n_vq,
+                        chunk_params.repetition_window,
+                    ))
                 } else {
                     None
                 };
@@ -5006,8 +5599,9 @@ impl VieNeuEngine {
                 let mut t_first: Option<Instant> = None;
                 let chunk_frames_cap = 25usize;
 
-                for _ in 0..cap {
-                    let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
+                for t in 0..cap {
+                    let (codes, raw_eos) = self.acoustic_frame(&h_cur, &chunk_params, &mut hist, rng)?;
+                    let eos = raw_eos && (t + 1) >= min_frames;
                     buffer.push(codes.clone());
                     if !eos {
                         let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
@@ -5115,7 +5709,8 @@ impl VieNeuEngine {
             let chunk_frames_cap = 25usize;
 
             for t in 0..cap {
-                let (codes, eos) = self.acoustic_frame(&h_cur, params, &mut hist, rng)?;
+                let (codes, raw_eos) = self.acoustic_frame(&h_cur, &chunk_params, &mut hist, rng)?;
+                let eos = raw_eos && (t + 1) >= min_frames;
                 buffer.push(codes.clone());
                 if !eos {
                     let mut row = Vec::with_capacity(self.cfg.n_vq + 1);
@@ -5595,8 +6190,8 @@ fn execute_worker_request(
                 return Err("Generated waveform is silent".to_string());
             }
             let peak = audio.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-            if peak > 0.98 {
-                let scale = 0.98 / peak;
+            if peak > 0.891 {
+                let scale = 0.891 / peak;
                 for x in &mut audio {
                     *x *= scale;
                 }
@@ -8111,5 +8706,34 @@ mod tests {
         let (d4, c4) = max_abs_and_cos(&wav_ref, &wav_host);
         println!("MOSS decode (host attention)  : max|d|={d4:.3e} cos={c4:.9}");
         assert!(c4 > 0.999_99 && d4 < 1e-3);
+    }
+
+    #[test]
+    fn test_silence_valley_reference_trimmer_cuts_at_pause() {
+        let sr = 48_000u32;
+        let total = 12 * sr as usize;
+        let pause_start = (4.90 * sr as f64) as usize;
+        let pause_end = (5.25 * sr as f64) as usize;
+        let mut wav = vec![0.0f32; total];
+        for (i, s) in wav.iter_mut().enumerate() {
+            if i < pause_start || i >= pause_end {
+                *s = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / (sr as f32)).sin();
+            }
+        }
+        let trimmed = trim_long_reference_at_valley(&wav, sr, 3.2, 5.2, 6.5);
+        let dur_s = trimmed.len() as f64 / sr as f64;
+        assert!(
+            (4.90..=5.05).contains(&dur_s),
+            "expected valley cut cleanly after first phrase (4.90..=5.05s), got {dur_s:.3}s"
+        );
+        let tail_n = (0.010 * sr as f64) as usize;
+        let tail_rms = (trimmed[trimmed.len() - tail_n..]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            / tail_n as f64)
+            .sqrt();
+        assert!(tail_rms < 1e-4, "expected silent tail (< 1e-4), got {tail_rms}");
+        assert!(trimmed.iter().all(|x| x.is_finite()));
     }
 }

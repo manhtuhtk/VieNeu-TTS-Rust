@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::engine::{SynthParams, VoiceProfile};
+use crate::prosody::{ProsodyMode, SpanEmotion, StyleChoice};
 
 /// OpenAI TTS voice names mapped to built-in Vietnamese voices.
 pub const OPENAI_VOICE_ALIASES: &[(&str, &str)] = &[
@@ -94,6 +95,17 @@ pub struct SynthOverrides {
     pub cfg: Option<f32>,
     /// v3-Nano sway sampling coefficient.
     pub sway: Option<f32>,
+    /// [Experimental] Context-aware prosody mode (`auto`, `expressive`, `off`).
+    pub prosody: Option<ProsodyMode>,
+    /// [Experimental] Speaking style override (`auto`, `tu_nhien`, `tin_tuc`, `doc_truyen`).
+    pub style: Option<StyleChoice>,
+    /// [Experimental] Global span emotion override (`neutral`, `happy`, `sad`, `whisper`, `story`, `horror`, `serious`, `urgent`).
+    pub emotion: Option<SpanEmotion>,
+    /// [Experimental] Optional prosody/cadence reference (`preset`, saved `<id>`, `.json`, or audio file)
+    /// whose `ref_codes` / `nano_style` replace the active voice's reference prompt while
+    /// preserving the active voice's `speaker_emb`.
+    #[serde(alias = "emotionRef")]
+    pub emotion_ref: Option<String>,
 }
 
 /// Ranges of the numeric knobs (inclusive). Single source for every front-end.
@@ -125,6 +137,19 @@ fn parse_bool(raw: &str) -> Result<bool, String> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         other => Err(format!("giá trị `{other}` không phải true/false")),
+    }
+}
+
+fn normalize_emotion_ref_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -174,6 +199,18 @@ impl SynthOverrides {
         if let Some(v) = self.sway {
             p.nano_sway = clamp_f(v, range::SWAY);
         }
+        if let Some(v) = self.prosody {
+            p.prosody_mode = v;
+        }
+        if let Some(v) = self.style {
+            p.style_override = v;
+        }
+        if let Some(v) = self.emotion {
+            p.emotion_override = v;
+        }
+        if let Some(ref v) = self.emotion_ref {
+            p.emotion_ref = normalize_emotion_ref_str(v);
+        }
         p
     }
 
@@ -184,8 +221,12 @@ impl SynthOverrides {
         }
         take!(
             temperature, top_k, top_p, repetition_penalty, repetition_window, max_new_frames,
-            max_chars, babble_retries, denoise, use_ref_codes, seed, speed, steps, cfg, sway
+            max_chars, babble_retries, denoise, use_ref_codes, seed, speed, steps, cfg, sway,
+            prosody, style, emotion
         );
+        if let Some(ref v) = other.emotion_ref {
+            self.emotion_ref = Some(v.clone());
+        }
     }
 
     /// Set one knob from text (HTTP multipart fields, CLI flags). `name` is the
@@ -225,6 +266,10 @@ impl SynthOverrides {
             "use_ref_codes" | "useRefCodes" => {
                 self.use_ref_codes = Some(parse_bool(v).map_err(|e| format!("`{name}`: {e}"))?)
             }
+            "prosody" => self.prosody = Some(ProsodyMode::parse(v)?),
+            "style" => self.style = Some(StyleChoice::parse(v)?),
+            "emotion" => self.emotion = Some(SpanEmotion::parse(v)?),
+            "emotion_ref" | "emotionRef" => self.emotion_ref = Some(v.to_string()),
             _ => return Ok(false),
         }
         Ok(true)
@@ -268,6 +313,42 @@ mod tests {
         assert_eq!(base.temperature, Some(0.7));
         req.merge(&SynthOverrides::default());
         assert_eq!(req.top_k, Some(10));
+    }
+
+    #[test]
+    fn prosody_style_and_emotion_parsing() {
+        let mut o = SynthOverrides::default();
+        assert!(o.set_from_str("--prosody", "expressive").unwrap());
+        assert!(o.set_from_str("--style", "doc_truyen").unwrap());
+        assert!(o.set_from_str("--emotion", "buồn").unwrap());
+        assert!(o.set_from_str("--emotion-ref", "thien_minh").unwrap());
+        assert!(o.set_from_str("--prosody", "bogus").is_err());
+        assert!(o.set_from_str("--style", "bogus").is_err());
+        assert!(o.set_from_str("--emotion", "bogus").is_err());
+
+        let p = o.apply(&SynthParams::default());
+        assert_eq!(p.prosody_mode, ProsodyMode::Expressive);
+        assert_eq!(p.style_override, StyleChoice::DocTruyen);
+        assert_eq!(p.emotion_override, SpanEmotion::Sad);
+        assert_eq!(p.emotion_ref.as_deref(), Some("thien_minh"));
+
+        let from_json: SynthOverrides = serde_json::from_str(
+            r#"{"prosody": false, "style": "tin_tuc", "emotion": "thì thầm", "emotionRef": "adam_bua"}"#,
+        )
+        .unwrap();
+        let pj = from_json.apply(&SynthParams::default());
+        assert_eq!(pj.prosody_mode, ProsodyMode::Off);
+        assert_eq!(pj.style_override, StyleChoice::TinTuc);
+        assert_eq!(pj.emotion_override, SpanEmotion::Whisper);
+        assert_eq!(pj.emotion_ref.as_deref(), Some("adam_bua"));
+
+        let mut merged = o.clone();
+        let clear = SynthOverrides {
+            emotion_ref: Some("none".to_string()),
+            ..Default::default()
+        };
+        merged.merge(&clear);
+        assert_eq!(merged.apply(&SynthParams::default()).emotion_ref, None);
     }
 
     #[test]

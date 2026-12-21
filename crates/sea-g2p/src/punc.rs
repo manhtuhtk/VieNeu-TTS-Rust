@@ -161,14 +161,25 @@ pub fn apply_punc_norm(text: &str) -> String {
     // Step 2: settle the terminator of the string as a whole, i.e. of its last
     // sentence.
     if word_count(trimmed) <= SHORT_SENTENCE_MAX_WORDS {
-        // Short sentence: force exactly one `.`, whatever it ends with now.
+        // Short sentence: force a clean sentence terminator, preserving `?` and `!`
+        // so short questions ("Đi đâu thế?") and exclamations ("Tuyệt vời!") keep
+        // their natural rising / emphatic prosody while trailing `,` / `…` / bare
+        // fragments still settle to `.`.
         let stripped = trimmed
             .trim_end_matches(|c: char| is_trailing_punct(c) || c.is_whitespace());
         if stripped.is_empty() {
             // Nothing but punctuation: a lone period is the sane result.
             return ".".to_string();
         }
-        format!("{}.", stripped)
+        let suffix = &trimmed[stripped.len()..];
+        let term = if suffix.contains('?') {
+            '?'
+        } else if suffix.contains('!') {
+            '!'
+        } else {
+            '.'
+        };
+        format!("{}{}", stripped, term)
     } else {
         // Long sentence: only add `.` when it does not already end in , . ! ?
         let last_char = trimmed.chars().next_back().unwrap();
@@ -177,5 +188,21 @@ pub fn apply_punc_norm(text: &str) -> String {
         } else {
             format!("{}.", trimmed)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_questions_and_exclamations_keep_intonation() {
+        assert_eq!(apply_punc_norm("Đi đâu thế?"), "Đi đâu thế?");
+        assert_eq!(apply_punc_norm("Thật á?!"), "Thật á?");
+        assert_eq!(apply_punc_norm("Tuyệt vời!"), "Tuyệt vời!");
+        assert_eq!(apply_punc_norm("Thôi bỏ đi…"), "Thôi bỏ đi.");
+        assert_eq!(apply_punc_norm("Xin chào,"), "Xin chào.");
+        assert_eq!(apply_punc_norm("Xin chào"), "Xin chào.");
+        assert_eq!(apply_punc_norm("3. Mục ba là gì?"), "3, Mục ba là gì?");
     }
 }
