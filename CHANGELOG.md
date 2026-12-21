@@ -4,6 +4,22 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [0.2.5] - 2026-12-21
+
+### Cải thiện chất lượng âm thanh (Clean-Voice 48 kHz)
+- **Lấy mẫu RVQ phân cấp & ổn định phát âm `v3-Turbo`:** giữ nhiệt độ biểu cảm ở tầng `semantic` nhưng siết ổn định ở các tầng `acoustic` kết hợp nền `<|style_0|>`, giúp giọng đọc tròn vành rõ chữ và sạch nhiễu hạt.
+- **Chống nuốt chữ đầu câu:** kiểm tra số frame tối thiểu kỳ vọng theo âm tiết + phát hiện đứt phụ âm đầu câu (`onset_clipped`) để tự thử lại, kết hợp `micro_fade_in` `4 ms` và trần biên độ `-1.0 dBFS` (`0.891`).
+- **Khử chói âm học pha an toàn (`AcousticShaper`):** tự động làm dịu dải gắt `2.5–5.5 kHz` và de-esser nhẹ dải `5.5–10 kHz` ở cả `speak` lẫn `stream`.
+- **Giữ nguyên ngữ điệu câu hỏi & cảm thán ngắn (`sea-g2p`):** `apply_punc_norm` giữ lại dấu `?` và `!` cho câu ngắn (≤ 5 từ) thay vì ép về dấu chấm `.`.
+- **Cắt điểm rơi khoảng lặng thông minh (`180 ms` silence-valley trimmer)** cho mẫu tham chiếu dài, tránh tràn ngữ cảnh và tránh mất âm đầu câu.
+
+### Tính năng thử nghiệm (Experimental) — Ngữ cảnh → Ngữ điệu & Cảm xúc mở rộng
+> *Lưu ý: Nhóm tính năng cảm xúc & điều phối ngữ cảnh dưới đây hiện ở trạng thái **thử nghiệm (experimental)** và đang tiếp tục được tinh chỉnh; có thể tắt tự điều phối bất cứ lúc nào bằng `--prosody off`.*
+- **Điều phối ngữ điệu theo ngữ cảnh (`--prosody <auto|expressive|off>`, `crates/vieneu-tts/src/prosody.rs`):** tự nhận diện lời thoại (`— …`), câu hỏi, câu cảm thán, dấu lửng (`…`), dẫn truyện và câu tin tức/số liệu để phân bổ nhịp nghỉ đa tầng tự nhiên.
+- **Mở rộng sắc thái cảm xúc & chế độ kể chuyện kinh dị (`--emotion`, tag nội tuyến):** hỗ trợ `neutral`, `vui`, `buon`, `thi_tham`, `ke_chuyen`, **`kinh_di`** (`[kinh dị]`, `[ma mị]`, `[truyện ma]` — tự tách nhịp hồi hộp theo vế câu, hạ trầm giọng & đuôi vang phòng tối nhẹ `HorrorDark`), `trang_trong`, `gap_gap`; kèm các cue nội tuyến (`[khúc khích]`, `[cười lạnh]`, `[thở dài]`, `[hắng giọng]`, `[nức nở]`, `[ừm]`, `[suỵt]`, `[nghỉ 0.8s]`…). Các cụm ngoặc vuông thông thường (`[1]`, `[TP.HCM]`) vẫn đọc bình thường.
+- **Biến tốc nội suy sinc dải hạn (`VarispeedStream` 16-tap Blackman-Harris):** dịch đồng bộ cao độ `F0`, cộng hưởng thanh quản và nhịp đọc mượt mà giữa các cảm xúc, không gây double-voice và khớp tuyệt đối giữa batch (`speak`) và streaming (`stream`).
+- **Mượn nhịp cảm xúc liên giọng `--emotion-ref <giọng|id|tệp>` (`emotion_ref` / `emotionRef`):** dùng chung cho CLI, HTTP API và `worker` — ghép mã tham chiếu nhịp đọc từ giọng khác hoặc tệp WAV `48 kHz` (mã hoá thuần Rust qua `MossAudioCodec`, 0 cần ONNX Runtime) nhưng giữ nguyên màu giọng `-v`. Trên HTTP API tự chặn đường dẫn tệp cục bộ từ request để đảm bảo an toàn.
+
 ## [0.2.4] - 2026-12-21
 
 ### Tính năng mới

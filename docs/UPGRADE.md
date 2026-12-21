@@ -3,7 +3,7 @@
 Quay lại [README](../README.md).
 
 > [!NOTE]
-> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.4`, bạn **không cần tải lại model**.
+> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.5`, bạn **không cần tải lại model**.
 >
 > **Lưu ý từ `v0.2.3` (CPU-first mặc định):** CLI `vieneu` mặc định chạy trên **CPU** ở mọi nền tảng. Nếu bạn đang dùng macOS Apple Silicon (Metal) hoặc bản tự build `--features cuda` và muốn tiếp tục chạy trên GPU, hãy thêm cờ `--gpu` (hoặc đặt biến môi trường `VIENEU_DEVICE=gpu`). Riêng Docker image `:cuda12` đã đặt sẵn `VIENEU_DEVICE=gpu`.
 
@@ -24,7 +24,7 @@ docker image prune -f
 curl -s http://127.0.0.1:8080/health
 docker compose exec vieneu vieneu voices
 ```
-> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.4` / `:0.2.4-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
+> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.5` / `:0.2.5-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
 
 ## Trường hợp 2 — Đang chạy lẻ bằng `docker run` (không dùng Docker Compose)
 ```bash
