@@ -162,15 +162,22 @@ Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên ca
 
 > [!NOTE]
 > **🧪 Ngữ điệu theo ngữ cảnh & Cảm xúc mở rộng *(Tính năng thử nghiệm — Experimental)*:**
-> - Các tham số `--prosody <auto|expressive|off>`, `--style <auto|tu_nhien|tin_tuc|doc_truyen>`, `--emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>`, `--emotion-ref <giọng|id|tệp>` cùng bộ tag nội tuyến mở rộng (`[vui]`, `[buồn]`, `[thì thầm]`, `[kể chuyện]`, `[kinh dị]`, `[gấp gáp]`, `[trang trọng]`, `[khúc khích]`, `[cười lạnh]`, `[nức nở]`, `[ừm]`, `[suỵt]`, `[nghỉ 0.8s]`…) hiện là **tính năng thử nghiệm**. Độ chênh sắc thái phụ thuộc từng giọng đọc / ngữ cảnh và đang tiếp tục được tinh chỉnh.
-> - Nếu muốn tắt tự điều phối ngữ điệu để đọc phẳng như các bản trước, truyền `--prosody off`.
-> - 🎧 **Nghe đối chiếu trực tiếp (4 giọng Nam/Nữ × các cảm xúc, WAV 48 kHz gốc):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/ ([bảng số đo & nội dung truyền đi](docs/emotions/README.md)).
+> - **3 chế độ điều phối ngữ cảnh `--prosody <auto|expressive|off>`** *(áp dụng tự động cho cả văn xuôi không gắn tag)*:
+>   - `auto` *(mặc định)*: tự nhận diện lời thoại (`— …`), câu hỏi (`?`), câu cảm thán (`!`), dấu lửng (`…`), tin tức/số liệu để phân bổ nhịp nghỉ tự nhiên.
+>   - `expressive`: tách câu sâu hơn và đẩy mạnh tương phản trầm ấm (`…`) ↔ hào hứng (`!`), phù hợp đọc truyện / làm video không cần chèn tag thủ công.
+>   - `off`: tắt tự điều phối ngữ cảnh, quay về luồng chia đoạn phẳng truyền thống như các bản trước.
+> - **Sắc thái cảm xúc & mượn nhịp:** `--style <auto|tu_nhien|tin_tuc|doc_truyen>`, `--emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>`, `--emotion-ref <giọng|id|tệp>` cùng bộ tag nội tuyến (`[vui]`, `[buồn]`, `[thì thầm]`, `[kể chuyện]`, `[kinh dị]`, `[gấp gáp]`, `[trang trọng]`, `[khúc khích]`, `[cười lạnh]`, `[nức nở]`, `[ừm]`, `[suỵt]`, `[nghỉ 0.8s]`…). Độ chênh sắc thái phụ thuộc từng giọng đọc / ngữ cảnh và đang tiếp tục được tinh chỉnh.
+> - 🎧 **Nghe đối chiếu trực tiếp (32 mẫu `off / auto / expressive / vui / buon / kinh_di / --emotion-ref` trên 4 giọng Nam/Nữ, WAV 48 kHz gốc):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/ ([bảng số đo & nội dung truyền đi](docs/emotions/README.md)).
 > ```bash
+> # Ngữ cảnh tự động mặc định (`auto`) vs nhấn mạnh tương phản (`expressive`) trên văn bản không tag:
+> ./vieneu speak -v hai_dang --prosody auto       -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đừng đi mà, ở lại đây đi!" -o auto.wav
+> ./vieneu speak -v hai_dang --prosody expressive -t "Chiều mưa hôm ấy, con phố bỗng lặng lẽ… — Đừng đi mà, ở lại đây đi!" -o expressive.wav
+>
 > # Kể chuyện kinh dị đêm khuya (hạ trầm + tách nhịp hồi hộp + đuôi vang tối nhẹ):
 > ./vieneu speak -v hai_dang --emotion-ref thien_tam_duc \
 >   -t "[kinh dị] Đã quá hai giờ sáng… [cười lạnh] Đừng vội mừng. [thì thầm] Có ai đó sau lưng bạn đấy!" -o horror.wav
 >
-> # Đổi sắc thái vui tươi hoặc tắt điều phối ngữ cảnh:
+> # Đổi sắc thái vui tươi hoặc tắt điều phối ngữ cảnh về đọc phẳng:
 > ./vieneu speak -v truc_ly --emotion vui -t "[vui] [khúc khích] Kế hoạch thành công rồi!" -o happy.wav
 > ./vieneu speak -v hai_dang --prosody off -t "Đọc phẳng truyền thống." -o flat.wav
 > ```
