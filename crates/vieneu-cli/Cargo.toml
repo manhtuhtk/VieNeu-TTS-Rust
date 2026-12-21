@@ -1,6 +1,6 @@
 [package]
 name = "vieneu-cli"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Standalone CLI & OpenAI-compatible HTTP API server for VieNeu-TTS pure-Rust Candle + ONNX Runtime multi-backend engine"
 

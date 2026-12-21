@@ -4,7 +4,7 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
-## [Unreleased]
+## [0.2.4] - 2026-12-21
 
 ### Tính năng mới
 - **Hỗ trợ `--speed <0.5–2.0>` giữ nguyên cao độ giọng trên mọi model (`base`, `q8`, `enhanced`, `nano`)** cho cả CLI (`speak`, `stream`, `clone`), HTTP API (`/v1/audio/speech`, `/v1/audio/clone`, `/v1/voices/clone`) và `vieneu worker`:

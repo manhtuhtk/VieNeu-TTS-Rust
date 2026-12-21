@@ -16,10 +16,10 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 - **Sẵn để tích hợp:** HTTP API đúng chuẩn OpenAI TTS (dùng được với OpenAI SDK), streaming, tự giải phóng RAM khi nhàn rỗi.
 
 > [!TIP]
-> **Có gì mới ở `v0.2.3`:**
-> - **Mặc định CPU-first trên mọi nền tảng** (`--gpu` / `VIENEU_DEVICE=gpu` là tuỳ chọn bật thêm; riêng Docker `:cuda12` bật sẵn `VIENEU_DEVICE=gpu`), đồng bộ bộ tham số tổng hợp cho CLI / HTTP API / `worker`.
-> - **Cảnh báo thông minh khi chạy model mặc định `base`** trên máy thiếu AVX2 (`kvm64`), RAM thấp (< 1.8 GB) hoặc khi truyền `--gpu` nhưng chưa đủ runtime GPU; tự định tuyến sang ONNX CUDA khi truyền `--gpu` trên máy đã cài `download --ort cuda --backend onnx`.
-> - Giữ trọn tốc độ CPU nhanh hơn 2–3× so với `v0.2.1` (nhanh hơn Python FP32 gốc trên Windows/Linux/macOS), RAM giảm gần một nửa, kẹp trần 16 luồng tự động cho CPU nhiều nhân. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
+> **Có gì mới ở `v0.2.4`:**
+> - **Tuỳ chỉnh tốc độ đọc `--speed <0.5–2.0>` giữ nguyên cao độ giọng trên mọi model (`base`, `q8`, `enhanced`, `nano`)** cho CLI, HTTP API, streaming và `worker` — dùng bộ kéo giãn thời gian **TD-PICOLA có bảo vệ phụ âm/transient** giúp đọc chậm/nhanh mượt mà, không cà lăm hay méo thanh điệu tiếng Việt (`1.0×` đi thẳng bit-exact).
+> - **Mặc định CPU-first & cảnh báo phần cứng thông minh** (từ `v0.2.3`): chạy không cờ luôn dùng CPU; `--gpu` / `VIENEU_DEVICE=gpu` là tuỳ chọn bật thêm (Docker `:cuda12` bật sẵn `VIENEU_DEVICE=gpu`); tự cảnh báo khi chạy `base` trên máy thiếu AVX2 / RAM thấp.
+> - Tốc độ CPU nhanh hơn 2–3× so với `v0.2.1` (vượt Python FP32 gốc trên Windows/Linux/macOS), RAM giảm gần một nửa, kẹp trần 16 luồng tự động. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc](#6-giọng-đọc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 
@@ -156,7 +156,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 ./vieneu info                                   # GPU, ONNX Runtime, model đã tải
 ```
 
-Tuỳ chọn hay dùng: `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu, đủ bảng ở [mục 5](#5-http-api-chuẩn-openai)), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). `vieneu <lệnh> --help` liệt kê tuỳ chọn riêng của từng lệnh. Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
+Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên cao độ giọng), `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu, đủ bảng ở [mục 5](#5-http-api-chuẩn-openai)), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). `vieneu <lệnh> --help` liệt kê tuỳ chọn riêng của từng lệnh. Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
 
 **Chuẩn hoá văn bản & cảm xúc:** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Chèn `[cười]`, `[thở dài]`, `[hắng giọng]` vào văn bản để thêm cảm xúc.
 
