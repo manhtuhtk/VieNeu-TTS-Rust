@@ -19,9 +19,11 @@ pub mod nano_ort;
 pub mod ort_runtime;
 pub mod prof;
 pub mod synth_opts;
+pub mod wsola;
 
 pub use candle_v3_turbo::{candle_compiled_accelerators, candle_has_compiled_gpu};
 pub use fast_f32::{MAX_AUTO_KERNEL_THREADS, auto_candle_threads, host_simd_label};
+pub use wsola::{WsolaStream, is_unity_speed, time_stretch_wsola};
 pub use synth_opts::{
     OPENAI_VOICE_ALIASES, SynthOverrides, load_saved_voice, map_openai_voice_alias, sanitize_voice_id,
     voices_dir,

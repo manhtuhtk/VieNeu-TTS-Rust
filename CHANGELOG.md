@@ -4,6 +4,14 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Unreleased]
+
+### Tính năng mới
+- **Hỗ trợ `--speed <0.5–2.0>` giữ nguyên cao độ giọng trên mọi model (`base`, `q8`, `enhanced`, `nano`)** cho cả CLI (`speak`, `stream`, `clone`), HTTP API (`/v1/audio/speech`, `/v1/audio/clone`, `/v1/voices/clone`) và `vieneu worker`:
+  - Các model họ `v3-Turbo` (Candle & ONNX) dùng bộ kéo giãn thời gian **TD-PICOLA có bảo vệ phụ âm/transient** (`crates/vieneu-tts/src/wsola.rs`) hỗ trợ cả batch lẫn streaming theo thời gian thực (`1.0×` đi thẳng bit-exact 0 overhead; giảm tốc giữ nguyên `1:1` phụ âm bật/xát không bị cà lăm hay méo thanh điệu tiếng Việt).
+  - Model `nano` giữ cơ chế co giãn thời lượng trực tiếp tại `duration_predictor`.
+  - Gỡ cảnh báo `X-VieNeu-Warning` cũ đối với `speed` trên model Turbo (nay chỉ cảnh báo khi gửi `steps`/`cfg`/`sway` cho model không phải `nano`).
+
 ## [0.2.3] - 2026-12-21
 
 ### Triết lý CPU-first mặc định & Cảnh báo phần cứng thông minh

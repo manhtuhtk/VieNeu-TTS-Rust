@@ -4829,7 +4829,8 @@ impl VieNeuEngine {
                 self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, is_cloning, rng)?;
             wavs.push(w);
         }
-        Ok(join_audio_chunks(&wavs, sr, &gaps))
+        let joined = join_audio_chunks(&wavs, sr, &gaps);
+        Ok(crate::wsola::time_stretch_wsola(&joined, sr, params.nano_speed))
     }
 
     /// Low-latency native streaming synthesis (Pure-Rust Candle `MossStreamSession`,
@@ -4921,18 +4922,31 @@ impl VieNeuEngine {
                 }
             );
 
+        let speed = params.nano_speed;
+        let pause_scale = if crate::wsola::is_unity_speed(speed) {
+            1.0f64
+        } else {
+            1.0 / (speed.clamp(0.5, 2.0) as f64)
+        };
+
         for (ci, chunk) in chunks.iter().enumerate() {
             let ph = phonemize_text_with_emotions(&self.g2p, chunk);
             let mut first_in_chunk = true;
-            let mut emit_sub = |sub: Vec<f32>| -> Result<(), String> {
+            let mut stretcher = crate::wsola::WsolaStream::new(sr, speed);
+            let mut emit_sub = |raw: Option<Vec<f32>>| -> Result<usize, String> {
+                let sub = match raw {
+                    Some(v) if !v.is_empty() => stretcher.push(&v),
+                    Some(_) => return Ok(0),
+                    None => stretcher.finish(),
+                };
                 if sub.is_empty() {
-                    return Ok(());
+                    return Ok(0);
                 }
                 if first_in_chunk {
                     if let Some(ref prev) = last_out {
                         let pause_s = gaps
                             .get(ci.saturating_sub(1))
-                            .map(|g| g.silence_seconds())
+                            .map(|g| g.silence_seconds() * pause_scale)
                             .unwrap_or(0.0);
                         let pad = pause_pad_samples(prev, &sub, sr, pause_s);
                         if pad > 0 {
@@ -4941,15 +4955,17 @@ impl VieNeuEngine {
                     }
                     first_in_chunk = false;
                 }
+                let n = sub.len();
                 on_chunk(&sub)?;
                 last_out = Some(sub);
-                Ok(())
+                Ok(n)
             };
 
             if !can_step {
                 let wav =
                     self.infer_phoneme_chunk(&ph, speaker_emb, ref_codes, params, false, rng)?;
-                emit_sub(wav)?;
+                emit_sub(Some(wav))?;
+                emit_sub(None)?;
                 continue;
             }
 
@@ -5035,8 +5051,7 @@ impl VieNeuEngine {
                             if t_first.is_none() {
                                 t_first = Some(Instant::now());
                             }
-                            emitted_samples += wav_chunk.len();
-                            emit_sub(wav_chunk)?;
+                            emitted_samples += emit_sub(Some(wav_chunk))?;
                         }
                     }
                     if eos {
@@ -5051,9 +5066,10 @@ impl VieNeuEngine {
                         _ => unreachable!(),
                     };
                     if !wav_chunk.is_empty() {
-                        emit_sub(wav_chunk)?;
+                        emit_sub(Some(wav_chunk))?;
                     }
                 }
+                emit_sub(None)?;
                 continue;
             }
 
@@ -5171,8 +5187,7 @@ impl VieNeuEngine {
                         if t_first.is_none() {
                             t_first = Some(Instant::now());
                         }
-                        emitted_samples += wav_chunk.len();
-                        emit_sub(wav_chunk)?;
+                        emitted_samples += emit_sub(Some(wav_chunk))?;
                     }
                 }
                 if eos {
@@ -5182,9 +5197,10 @@ impl VieNeuEngine {
             if !buffer.is_empty() {
                 let wav_chunk = self.decode_codes_stream_step(&buffer, &mut codec_state)?;
                 if !wav_chunk.is_empty() {
-                    emit_sub(wav_chunk)?;
+                    emit_sub(Some(wav_chunk))?;
                 }
             }
+            emit_sub(None)?;
         }
         Ok(())
     }

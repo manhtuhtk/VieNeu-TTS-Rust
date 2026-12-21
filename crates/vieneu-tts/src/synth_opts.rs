@@ -85,7 +85,8 @@ pub struct SynthOverrides {
     #[serde(alias = "useRefCodes")]
     pub use_ref_codes: Option<bool>,
     pub seed: Option<u64>,
-    /// Speaking rate (v3-Nano only; OpenAI's 0.25–4.0 is clamped to 0.5–2.0).
+    /// Speaking rate (0.5–2.0, default 1.0; native duration scaling on v3-Nano,
+    /// pitch-preserving WSOLA time-stretching on v3-Turbo).
     pub speed: Option<f32>,
     /// v3-Nano flow-matching steps.
     pub steps: Option<usize>,

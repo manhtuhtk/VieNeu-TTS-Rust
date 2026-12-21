@@ -212,11 +212,12 @@ Chạy dưới `systemd`: `ExecStart=/opt/vieneu/vieneu serve --host 0.0.0.0 --p
 | `babble_retries` · `babbleRetries` | `--babble-retries` | 0–3 (2) |
 | `denoise` · `use_ref_codes` (`useRefCodes`) | `--no-denoise` · `--no-ref-codes` | true/false (true) |
 | `seed` | `--seed` | số nguyên ≥ 0 |
-| `speed` · `steps` · `cfg` · `sway` | `--speed` · `--steps` · `--cfg` · `--sway` | chỉ model `nano`: 0.5–2 (1) · 1–64 (16) · 0–10 (3) · -2–2 (0) |
+| `speed` | `--speed` | 0.5–2 (1, giữ nguyên cao độ giọng — mọi model) |
+| `steps` · `cfg` · `sway` | `--steps` · `--cfg` · `--sway` | chỉ model `nano`: 1–64 (16) · 0–10 (3) · -2–2 (0) |
 
 - Trường `voice` nhận: tên/slug có sẵn, tên giọng OpenAI, hoặc id giọng clone đã lưu (cả CLI `-v` và `worker`).
 - `/v1/audio/clone` và `/v1/voices/clone` nhận các trường trên ở cả JSON lẫn `multipart/form-data`; tệp mẫu đặt ở trường `audio`, `file` hoặc `ref`.
-- Header phản hồi: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`, `X-SECS` (clone). `X-VieNeu-Warning` khi `speed` gửi cho model không phải `nano` (bị bỏ qua); `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac` (trả cả tệp một lần).
+- Header phản hồi: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`, `X-SECS` (clone). `X-VieNeu-Warning` khi `steps`/`cfg`/`sway` gửi cho model không phải `nano` (bị bỏ qua); `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac` (trả cả tệp một lần).
 
 **`vieneu worker`** — daemon JSON-lines cho ứng dụng nhúng (mỗi dòng stdin một request, mỗi dòng stdout một sự kiện; tự giải phóng model sau `--idle-timeout` giây):
 

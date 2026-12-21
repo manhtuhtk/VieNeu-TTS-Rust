@@ -1061,10 +1061,10 @@ fn resolve_params(meta: &ServerMeta, req: &SynthOverrides) -> (SynthParams, Opti
 /// Headers telling a client that part of its request had no effect.
 fn notice_headers(meta: &ServerMeta, req: &SynthOverrides, stream_buffered: bool) -> Vec<(HeaderName, HeaderValue)> {
     let mut out = Vec::new();
-    if req.speed.is_some_and(|v| (v - 1.0).abs() > 1e-3) && !meta.is_nano {
+    if (req.steps.is_some() || req.cfg.is_some() || req.sway.is_some()) && !meta.is_nano {
         out.push((
             HeaderName::from_static("x-vieneu-warning"),
-            HeaderValue::from_static("speed is only supported by the nano model; ignored"),
+            HeaderValue::from_static("steps/cfg/sway are only supported by the nano model; ignored"),
         ));
     }
     if stream_buffered {
@@ -1873,9 +1873,10 @@ mod tests {
         let (p, seed) = resolve_params(&state.meta, &req.opts);
         assert!((p.temperature - 0.5).abs() < 1e-6, "server default kept");
         assert_eq!(p.top_k, 10, "request wins");
+        assert!((p.nano_speed - 1.5).abs() < 1e-6, "speed applied on Turbo via WSOLA");
         assert_eq!(seed, Some(7));
         let notes = notice_headers(&state.meta, &req.opts, true);
-        assert_eq!(notes.len(), 2, "speed ignored on Turbo + buffered stream");
+        assert_eq!(notes.len(), 1, "speed is supported on Turbo; only buffered stream notice");
     }
 
     #[test]

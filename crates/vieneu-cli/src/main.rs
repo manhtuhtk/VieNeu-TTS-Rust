@@ -66,7 +66,8 @@ THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị 
   --babble-retries <0–3>      Số lần thử lại khi phát hiện lảm nhảm (mặc định 2)
   --no-denoise                Tắt khử nhiễu giọng mẫu khi nhân bản
   --no-ref-codes              Không dùng mã tham chiếu của giọng
-  --steps <1–64> --cfg <0–10> --sway <-2–2> --speed <0.5–2>  Flow-matching cho `--model nano`
+  --speed <0.5–2>             Tốc độ đọc giữ nguyên cao độ giọng (mặc định 1.0; hỗ trợ mọi model)
+  --steps <1–64> --cfg <0–10> --sway <-2–2>  Flow-matching cho `--model nano`
   Giá trị ngoài khoảng được tự kẹp về biên; giá trị sai kiểu báo lỗi.
 
 Xem tuỳ chọn riêng của từng lệnh: vieneu <lệnh> --help
