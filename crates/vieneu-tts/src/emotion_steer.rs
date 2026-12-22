@@ -22,10 +22,19 @@ pub const EMB_DIM: usize = 192;
 /// Chuẩn L2 tham chiếu của `speaker_emb` mà các liều (`dose`) bên dưới được đo.
 const DOSE_REF_NORM: f32 = 12.4;
 
-/// Ngưỡng cosine coi mẫu `--emotion-ref` là cùng người nói với giọng đang dùng.
-pub const SAME_SPEAKER_COS: f32 = 0.5;
+/// Cosine từ đó trở lên thì coi mẫu `--emotion-ref` là cùng người nói với giọng đang dùng.
+/// Trên ViSEC, clip trung tính và clip có cảm xúc của cùng một người có cosine trung vị 0.51
+/// (phân vị 25%: 0.40), còn hai người khác nhau có trung vị 0.19 (phân vị 95%: 0.40).
+pub const SAME_SPEAKER_COS: f32 = 0.55;
 
-/// Trọng số trộn mặc định khi mẫu `--emotion-ref` là người nói khác.
+/// Cosine từ đó trở xuống thì coi mẫu `--emotion-ref` là người nói khác. Đặt sát phân vị
+/// 95% của cặp khác người để hai giọng khác nhau nhưng na ná không bị trộn quá tay.
+pub const OTHER_SPEAKER_COS: f32 = 0.35;
+
+/// Trọng số trộn mặc định khi mẫu `--emotion-ref` là người nói khác: mức cao nhất mà độ
+/// giống giọng gốc đo được gần như giữ nguyên (0.74–0.78 so với 0.80 khi không trộn). Ở
+/// mức này cảm xúc của mẫu gần như không sang; muốn lấy cảm xúc của người khác thì phải
+/// tăng trọng số và chấp nhận lệch màu giọng (0.7 → độ giống còn 0.37–0.44).
 pub const CROSS_SPEAKER_REF_WEIGHT: f32 = 0.35;
 
 static HAPPY: [f32; EMB_DIM] = [
@@ -124,7 +133,7 @@ pub fn recipe(emotion: SpanEmotion) -> Option<SteerRecipe> {
     let r = |happy, sad, angry, dose| Some(SteerRecipe { happy, sad, angry, dose });
     match emotion {
         SpanEmotion::Happy => r(1.0, 0.0, 0.0, 9.0),
-        SpanEmotion::Sad => r(0.0, 1.0, -0.5, 9.0),
+        SpanEmotion::Sad => r(0.0, 1.0, -1.0, 9.0),
         SpanEmotion::Angry => r(0.0, 0.0, 1.0, 9.0),
         SpanEmotion::Urgent => r(0.0, 0.0, 1.0, 5.0),
         SpanEmotion::Neutral
@@ -138,6 +147,14 @@ pub fn recipe(emotion: SpanEmotion) -> Option<SteerRecipe> {
 /// `true` khi `emotion` được tạo bằng steering embedding.
 pub fn is_steered(emotion: SpanEmotion) -> bool {
     recipe(emotion).is_some()
+}
+
+/// Liều steering thực tế của `emotion` ở cường độ `strength` (0 khi không steering).
+pub fn effective_dose(emotion: SpanEmotion, strength: f32) -> f32 {
+    match recipe(emotion) {
+        Some(r) if strength.is_finite() && strength > 0.0 => r.dose * strength,
+        _ => 0.0,
+    }
 }
 
 fn l2(v: &[f32]) -> f32 {
@@ -199,14 +216,13 @@ pub fn steer_speaker_emb(emb: &[f32], emotion: SpanEmotion, strength: f32) -> Co
 }
 
 /// Trọng số trộn mặc định cho `--emotion-ref`: lấy trọn embedding của mẫu khi mẫu là
-/// cùng người nói (giữ giọng, lấy trọn cảm xúc), còn khác người thì chỉ trộn nhẹ để
-/// không lệch màu giọng.
+/// cùng người nói (giữ giọng, lấy trọn cảm xúc), khác người thì chỉ trộn nhẹ để không
+/// lệch màu giọng, và nội suy tuyến tính ở khoảng giữa hai ngưỡng.
 pub fn auto_ref_weight(target: &[f32], reference: &[f32]) -> f32 {
-    if cosine(target, reference) >= SAME_SPEAKER_COS {
-        1.0
-    } else {
-        CROSS_SPEAKER_REF_WEIGHT
-    }
+    let t = ((cosine(target, reference) - OTHER_SPEAKER_COS)
+        / (SAME_SPEAKER_COS - OTHER_SPEAKER_COS))
+        .clamp(0.0, 1.0);
+    CROSS_SPEAKER_REF_WEIGHT + (1.0 - CROSS_SPEAKER_REF_WEIGHT) * t
 }
 
 /// Trộn `target` với `reference` theo `weight` (0 = giữ `target`, 1 = lấy `reference`)
@@ -264,11 +280,25 @@ mod tests {
     #[test]
     fn steering_is_identity_when_not_applicable() {
         let emb = sample_emb();
-        for e in [SpanEmotion::Neutral, SpanEmotion::Whisper, SpanEmotion::Story, SpanEmotion::Horror] {
+        for e in [
+            SpanEmotion::Neutral,
+            SpanEmotion::Whisper,
+            SpanEmotion::Story,
+            SpanEmotion::Serious,
+            SpanEmotion::Horror,
+        ] {
             assert!(matches!(steer_speaker_emb(&emb, e, 1.0), Cow::Borrowed(_)));
         }
         assert!(matches!(steer_speaker_emb(&emb, SpanEmotion::Happy, 0.0), Cow::Borrowed(_)));
         assert!(matches!(steer_speaker_emb(&emb[..64], SpanEmotion::Happy, 1.0), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn effective_dose_follows_recipe_and_strength() {
+        assert_eq!(effective_dose(SpanEmotion::Angry, 1.0), 9.0);
+        assert_eq!(effective_dose(SpanEmotion::Urgent, 2.0), 10.0);
+        assert_eq!(effective_dose(SpanEmotion::Happy, 0.0), 0.0);
+        assert_eq!(effective_dose(SpanEmotion::Horror, 1.0), 0.0);
     }
 
     #[test]
@@ -292,6 +322,13 @@ mod tests {
         assert_eq!(blend_speaker_emb(&target, &other[..10], 0.7), target);
 
         assert_eq!(auto_ref_weight(&target, &target), 1.0);
+        assert!(cosine(&target, &other) < OTHER_SPEAKER_COS);
         assert_eq!(auto_ref_weight(&target, &other), CROSS_SPEAKER_REF_WEIGHT);
+        // Between the two thresholds the weight rises with similarity.
+        let near = blend_speaker_emb(&target, &other, 0.65);
+        let c = cosine(&target, &near);
+        assert!(c > OTHER_SPEAKER_COS && c < SAME_SPEAKER_COS, "cos = {c}");
+        let w = auto_ref_weight(&target, &near);
+        assert!(w > CROSS_SPEAKER_REF_WEIGHT && w < 1.0);
     }
 }

@@ -112,6 +112,8 @@ struct G2pChunkInfo {
     token_ids: Vec<i64>,
     context: String,
     emotion: String,
+    /// Speaker-embedding steering dose of this chunk (0 = not steered).
+    steer_dose: f32,
     style_weights: [f32; 3],
     varispeed: f32,
     acoustic: String,
@@ -378,6 +380,7 @@ fn spawn_engine_worker(
                     } => {
                         let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).map(
                             |engine| {
+                                let steer_emotions = engine.steers_emotions();
                                 let planned = vieneu_tts::plan_prosody_chunks(
                                     engine.g2p(),
                                     &text,
@@ -386,6 +389,7 @@ fn spawn_engine_worker(
                                     params.prosody_mode,
                                     params.style_override,
                                     params.emotion_override,
+                                    steer_emotions,
                                 );
                                 planned
                                     .into_iter()
@@ -405,6 +409,14 @@ fn spawn_engine_worker(
                                             token_ids,
                                             context: chunk.context_label.to_string(),
                                             emotion: chunk.emotion.as_str().to_string(),
+                                            steer_dose: if steer_emotions {
+                                                vieneu_tts::emotion_steer::effective_dose(
+                                                    chunk.emotion,
+                                                    params.emotion_strength,
+                                                )
+                                            } else {
+                                                0.0
+                                            },
                                             style_weights: chunk.style_weights,
                                             varispeed: chunk.varispeed,
                                             acoustic: chunk.acoustic.as_str().to_string(),
@@ -1679,6 +1691,7 @@ async fn handle_g2p(State(state): State<ApiState>, Json(req): Json<G2pRequest>) 
                         "token_ids": c.token_ids,
                         "context": c.context,
                         "emotion": c.emotion,
+                        "steer_dose": c.steer_dose,
                         "style_weights": c.style_weights,
                         "varispeed": c.varispeed,
                         "acoustic": c.acoustic,

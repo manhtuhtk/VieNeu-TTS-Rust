@@ -99,13 +99,23 @@ pub struct SynthOverrides {
     pub prosody: Option<ProsodyMode>,
     /// Speaking style override (`auto` [default], `tu_nhien`, `tin_tuc`, `doc_truyen`).
     pub style: Option<StyleChoice>,
-    /// [Experimental] Global span emotion override (`neutral`, `happy`, `sad`, `whisper`, `story`, `horror`, `serious`, `urgent`).
+    /// [Experimental] Global span emotion override (`neutral`, `happy`, `sad`, `angry`, `urgent`,
+    /// `whisper`, `story`, `horror`, `serious`).
     pub emotion: Option<SpanEmotion>,
-    /// [Experimental] Optional prosody/cadence reference (`preset`, saved `<id>`, `.json`, or audio file)
-    /// whose `ref_codes` / `nano_style` replace the active voice's reference prompt while
-    /// preserving the active voice's `speaker_emb`.
+    /// [Experimental] How far `happy` / `sad` / `angry` / `urgent` move the speaker embedding
+    /// on v3-Turbo (0–2, default 1.0; 0 keeps the neutral voice).
+    #[serde(alias = "emotionStrength")]
+    pub emotion_strength: Option<f32>,
+    /// [Experimental] Emotion reference (`preset`, saved `<id>`, `.json`, or audio file). Its
+    /// `ref_codes` / `nano_style` replace the active voice's reference prompt and, on
+    /// v3-Turbo, its speaker embedding is blended into the active voice's.
     #[serde(alias = "emotionRef")]
     pub emotion_ref: Option<String>,
+    /// [Experimental] Share of the emotion reference's speaker embedding in that blend
+    /// (0–1). Unset = automatic: 1.0 for a reference of the same speaker, down to 0.35 for
+    /// a different speaker.
+    #[serde(alias = "emotionRefWeight")]
+    pub emotion_ref_weight: Option<f32>,
 }
 
 /// Ranges of the numeric knobs (inclusive). Single source for every front-end.
@@ -122,6 +132,8 @@ pub mod range {
     pub const STEPS: (usize, usize) = (1, 64);
     pub const CFG: (f32, f32) = (0.0, 10.0);
     pub const SWAY: (f32, f32) = (-2.0, 2.0);
+    pub const EMOTION_STRENGTH: (f32, f32) = (0.0, 2.0);
+    pub const EMOTION_REF_WEIGHT: (f32, f32) = (0.0, 1.0);
 }
 
 fn clamp_f(v: f32, (lo, hi): (f32, f32)) -> f32 {
@@ -208,8 +220,14 @@ impl SynthOverrides {
         if let Some(v) = self.emotion {
             p.emotion_override = v;
         }
+        if let Some(v) = self.emotion_strength {
+            p.emotion_strength = clamp_f(v, range::EMOTION_STRENGTH);
+        }
         if let Some(ref v) = self.emotion_ref {
             p.emotion_ref = normalize_emotion_ref_str(v);
+        }
+        if let Some(v) = self.emotion_ref_weight {
+            p.emotion_ref_weight = Some(clamp_f(v, range::EMOTION_REF_WEIGHT));
         }
         p
     }
@@ -222,7 +240,7 @@ impl SynthOverrides {
         take!(
             temperature, top_k, top_p, repetition_penalty, repetition_window, max_new_frames,
             max_chars, babble_retries, denoise, use_ref_codes, seed, speed, steps, cfg, sway,
-            prosody, style, emotion
+            prosody, style, emotion, emotion_strength, emotion_ref_weight
         );
         if let Some(ref v) = other.emotion_ref {
             self.emotion_ref = Some(v.clone());
@@ -269,7 +287,16 @@ impl SynthOverrides {
             "prosody" => self.prosody = Some(ProsodyMode::parse(v)?),
             "style" => self.style = Some(StyleChoice::parse(v)?),
             "emotion" => self.emotion = Some(SpanEmotion::parse(v)?),
+            "emotion_strength" | "emotionStrength" => float!(emotion_strength),
             "emotion_ref" | "emotionRef" => self.emotion_ref = Some(v.to_string()),
+            "emotion_ref_weight" | "emotionRefWeight" => {
+                // `auto` keeps the automatic weight (same speaker 1.0 … other speaker 0.35).
+                if v.eq_ignore_ascii_case("auto") {
+                    self.emotion_ref_weight = None;
+                } else {
+                    float!(emotion_ref_weight);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -313,6 +340,46 @@ mod tests {
         assert_eq!(base.temperature, Some(0.7));
         req.merge(&SynthOverrides::default());
         assert_eq!(req.top_k, Some(10));
+    }
+
+    #[test]
+    fn emotion_strength_and_ref_weight_options() {
+        let base = SynthParams::default();
+        assert_eq!(base.emotion_strength, 1.0);
+        assert_eq!(base.emotion_ref_weight, None);
+
+        let mut o = SynthOverrides::default();
+        assert!(o.set_from_str("--emotion", "giận").unwrap());
+        assert!(o.set_from_str("--emotion-strength", "1.5").unwrap());
+        assert!(o.set_from_str("--emotion-ref-weight", "0.7").unwrap());
+        let p = o.apply(&base);
+        assert_eq!(p.emotion_override, SpanEmotion::Angry);
+        assert!((p.emotion_strength - 1.5).abs() < 1e-6);
+        assert_eq!(p.emotion_ref_weight, Some(0.7));
+
+        // Clamped into range, never rejected; text is an error.
+        assert!(o.set_from_str("emotion_strength", "9").unwrap());
+        assert!(o.set_from_str("emotionRefWeight", "3").unwrap());
+        let p = o.apply(&base);
+        assert_eq!(p.emotion_strength, 2.0);
+        assert_eq!(p.emotion_ref_weight, Some(1.0));
+        assert!(o.set_from_str("--emotion-strength", "strong").is_err());
+
+        // `auto` returns the reference weight to automatic.
+        assert!(o.set_from_str("--emotion-ref-weight", "auto").unwrap());
+        assert_eq!(o.apply(&base).emotion_ref_weight, None);
+
+        // JSON: snake_case and the worker's camelCase.
+        let snake: SynthOverrides =
+            serde_json::from_str(r#"{"emotion_strength": 0.5, "emotion_ref_weight": 0.2}"#).unwrap();
+        let camel: SynthOverrides =
+            serde_json::from_str(r#"{"emotionStrength": 0.5, "emotionRefWeight": 0.2}"#).unwrap();
+        assert_eq!(snake, camel);
+        let mut merged = SynthOverrides::default();
+        merged.merge(&snake);
+        let p = merged.apply(&base);
+        assert!((p.emotion_strength - 0.5).abs() < 1e-6);
+        assert_eq!(p.emotion_ref_weight, Some(0.2));
     }
 
     #[test]

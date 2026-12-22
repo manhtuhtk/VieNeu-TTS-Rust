@@ -13,6 +13,7 @@ pub mod audiocpp_gguf;
 pub mod candle_moss;
 pub mod candle_v3_turbo;
 pub mod demucs;
+pub mod emotion_steer;
 pub mod engine;
 pub mod fast_f32;
 pub mod nano_ort;

@@ -69,8 +69,13 @@ THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị 
   --speed <0.5–2>             Tốc độ đọc giữ nguyên cao độ giọng (mặc định 1.0; hỗ trợ mọi model)
   --prosody <auto|expressive|off>  Ngữ cảnh -> ngữ điệu tự động (chính thức; mặc định bật: auto)
   --style <auto|tu_nhien|tin_tuc|doc_truyen>  Phong cách đọc neural cho v3-Turbo (mặc định: auto)
-  --emotion <neutral|vui|buon|thi_tham|ke_chuyen|kinh_di|trang_trong|gap_gap>  [Thử nghiệm] Sắc thái cảm xúc toàn văn bản
-  --emotion-ref <giọng|id|tệp>  [Thử nghiệm] Mượn nhịp đọc/cảm xúc từ giọng khác hoặc tệp WAV (giữ nguyên màu giọng -v)
+  --emotion <neutral|vui|buon|gian|gap_gap|thi_tham|ke_chuyen|kinh_di|trang_trong>  [Thử nghiệm] Sắc thái cảm xúc toàn văn bản
+                              vui/buon/gian/gap_gap trên v3-Turbo: model tự đổi ngữ điệu (dịch speaker embedding);
+                              thi_tham/ke_chuyen/kinh_di/trang_trong: hiệu ứng hậu kỳ (tốc độ băng + EQ)
+  --emotion-strength <0–2>    [Thử nghiệm] Cường độ của vui/buon/gian/gap_gap trên v3-Turbo (mặc định 1.0; 0 = tắt)
+  --emotion-ref <giọng|id|tệp>  [Thử nghiệm] Lấy cảm xúc từ giọng khác hoặc tệp âm thanh. Mẫu cùng người nói: lấy trọn;
+                              khác người: chỉ trộn nhẹ để giữ màu giọng -v. Tệp âm thanh cần `download --with-clone`
+  --emotion-ref-weight <0–1|auto>  [Thử nghiệm] Tỉ lệ trộn giọng của mẫu --emotion-ref (auto: 1.0 cùng người … 0.35 khác người)
   --steps <1–64> --cfg <0–10> --sway <-2–2>  Flow-matching cho `--model nano`
   Giá trị ngoài khoảng được tự kẹp về biên; giá trị sai kiểu báo lỗi.
 
@@ -283,7 +288,7 @@ fn try_parse_common(
         flag @ ("--seed" | "--temp" | "--temperature" | "--top-k" | "--top-p" | "--rep-penalty"
         | "--rep-window" | "--max-new-frames" | "--max-chars" | "--babble-retries" | "--steps"
         | "--cfg" | "--sway" | "--speed" | "--prosody" | "--style" | "--emotion"
-        | "--emotion-ref") => {
+        | "--emotion-strength" | "--emotion-ref" | "--emotion-ref-weight") => {
             let flag = flag.to_string();
             let raw = next_val(args, i, &flag)?;
             common.overrides.set_from_str(&flag, raw)?;
@@ -748,6 +753,7 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
     let dict = resolve_sea_g2p_dict(&home)
         .ok_or_else(|| "Không tìm thấy models/sea_g2p.bin (chạy `vieneu download`).".to_string())?;
     let g2p = SeaG2pPipeline::open(&dict)?;
+    let steer_emotions = !matches!(common.variant, ModelVariant::Nano);
     let planned = vieneu_tts::plan_prosody_chunks(
         &g2p,
         &text,
@@ -756,6 +762,7 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
         common.params.prosody_mode,
         common.params.style_override,
         common.params.emotion_override,
+        steer_emotions,
     );
     let ckpt = common.variant.resolve_checkpoint_dir(&home);
     let tok = [
@@ -778,10 +785,15 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
         let syl = syllable_count(&ph);
         let cap = max_expected_frames(&ph);
         println!(
-            "\n[Chunk #{}] ctx={} | emotion={} | style=[{:.2},{:.2},{:.2}] | varispeed={:.3}x | tempo={:.2}x | dTemp={:+.2} | ac={} | gap={:.2}s",
+            "\n[Chunk #{}] ctx={} | emotion={} | steer={:.1} | style=[{:.2},{:.2},{:.2}] | varispeed={:.3}x | tempo={:.2}x | dTemp={:+.2} | ac={} | gap={:.2}s",
             idx + 1,
             chunk.context_label,
             chunk.emotion.as_str(),
+            if steer_emotions {
+                vieneu_tts::emotion_steer::effective_dose(chunk.emotion, common.params.emotion_strength)
+            } else {
+                0.0
+            },
             chunk.style_weights[0],
             chunk.style_weights[1],
             chunk.style_weights[2],
@@ -1585,6 +1597,7 @@ mod cli_tests {
             ("kinh_di", SpanEmotion::Horror),
             ("trang_trong", SpanEmotion::Serious),
             ("gap_gap", SpanEmotion::Urgent),
+            ("gian", SpanEmotion::Angry),
         ] {
             let args: Vec<String> = vec!["--emotion".into(), val.into()];
             let mut i = 0;
@@ -1596,6 +1609,14 @@ mod cli_tests {
         let mut i = 0;
         assert!(try_parse_common(&er_set, &mut i, &mut opts).unwrap());
         assert_eq!(opts.params.emotion_ref.as_deref(), Some("thien_tam_duc"));
+
+        for (flag, val) in [("--emotion-strength", "1.5"), ("--emotion-ref-weight", "0.6")] {
+            let args: Vec<String> = vec![flag.into(), val.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+        }
+        assert!((opts.params.emotion_strength - 1.5).abs() < 1e-6);
+        assert_eq!(opts.params.emotion_ref_weight, Some(0.6));
 
         let er_clear: Vec<String> = vec!["--emotion-ref".into(), "none".into()];
         let mut i = 0;

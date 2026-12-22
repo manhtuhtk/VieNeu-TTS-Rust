@@ -156,6 +156,7 @@ pub enum SpanEmotion {
     Story,
     Serious,
     Urgent,
+    Angry,
     Horror,
 }
 
@@ -163,7 +164,7 @@ impl SpanEmotion {
     pub fn parse(raw: &str) -> Result<Self, String> {
         parse_span_emotion_key(&normalize_tag_key(raw)).ok_or_else(|| {
             format!(
-                "`emotion` không hợp lệ: `{raw}` (chọn: neutral, happy/vui, sad/buon, whisper/thi_tham, story/ke_chuyen, horror/kinh_di, serious/trang_trong, urgent/gap_gap)."
+                "`emotion` không hợp lệ: `{raw}` (chọn: neutral, happy/vui, sad/buon, whisper/thi_tham, story/ke_chuyen, horror/kinh_di, serious/trang_trong, urgent/gap_gap, angry/gian)."
             )
         })
     }
@@ -177,6 +178,7 @@ impl SpanEmotion {
             Self::Story => "story",
             Self::Serious => "serious",
             Self::Urgent => "urgent",
+            Self::Angry => "angry",
             Self::Horror => "horror",
         }
     }
@@ -291,8 +293,11 @@ fn parse_span_emotion_key(key: &str) -> Option<SpanEmotion> {
         "trang trọng" | "trang trong" | "tin tức" | "tin tuc" | "nghiêm túc" | "nghiem tuc"
         | "chính luận" | "chinh luan" | "news" | "serious" | "formal" => Some(SpanEmotion::Serious),
         "gấp gáp" | "gap gap" | "căng thẳng" | "cang thang" | "khẩn cấp" | "khan cap"
-        | "tức giận" | "tuc gian" | "giận dữ" | "gian du" | "quyết liệt" | "quyet liet"
-        | "urgent" | "tense" | "angry" | "intense" => Some(SpanEmotion::Urgent),
+        | "quyết liệt" | "quyet liet" | "urgent" | "tense" | "intense" => {
+            Some(SpanEmotion::Urgent)
+        }
+        "giận" | "gian" | "tức giận" | "tuc gian" | "giận dữ" | "gian du" | "bực tức"
+        | "buc tuc" | "angry" | "furious" => Some(SpanEmotion::Angry),
         "kinh dị" | "kinh di" | "ma mị" | "ma mi" | "rùng rợn" | "rung ron" | "u ám" | "u am"
         | "bí ẩn" | "bi an" | "đáng sợ" | "dang so" | "truyện ma" | "truyen ma" | "horror"
         | "spooky" | "eerie" | "creepy" => Some(SpanEmotion::Horror),
@@ -526,6 +531,27 @@ fn has_trailing_ellipsis(raw: &str) -> bool {
     trimmed.ends_with('…') || trimmed.ends_with("...") || trimmed.ends_with("..")
 }
 
+/// `true` when `marker` occurs in `low` as whole words: a marker edge that is a letter or
+/// digit must not touch another letter or digit, so `ủa` does not match inside `của`.
+fn contains_marker(low: &str, marker: &str) -> bool {
+    let starts_word = marker.chars().next().is_some_and(char::is_alphanumeric);
+    let ends_word = marker.chars().next_back().is_some_and(char::is_alphanumeric);
+    let mut from = 0usize;
+    while let Some(pos) = low[from..].find(marker) {
+        let start = from + pos;
+        let end = start + marker.len();
+        let before_ok =
+            !starts_word || !low[..start].chars().next_back().is_some_and(char::is_alphanumeric);
+        let after_ok =
+            !ends_word || !low[end..].chars().next().is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + low[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn is_dialogue_sentence(raw: &str) -> bool {
     let t = raw.trim();
     if t.starts_with('—')
@@ -563,7 +589,7 @@ fn is_dialogue_sentence(raw: &str) -> bool {
         "thật á",
         "thật sao",
     ];
-    DIALOGUE_MARKERS.iter().any(|m| low.contains(m))
+    DIALOGUE_MARKERS.iter().any(|m| contains_marker(&low, m))
 }
 
 fn is_data_news_sentence(raw: &str) -> bool {
@@ -597,7 +623,7 @@ fn is_data_news_sentence(raw: &str) -> bool {
         "cụ thể là",
         "lưu ý rằng",
     ];
-    NEWS_MARKERS.iter().any(|m| low.contains(m))
+    NEWS_MARKERS.iter().any(|m| contains_marker(&low, m))
 }
 
 fn is_reflective_story_sentence(raw: &str) -> bool {
@@ -632,7 +658,7 @@ fn is_reflective_story_sentence(raw: &str) -> bool {
         "ký ức",
         "lòng chùng xuống",
     ];
-    STORY_MARKERS.iter().any(|m| low.contains(m))
+    STORY_MARKERS.iter().any(|m| contains_marker(&low, m))
 }
 
 fn is_horror_sentence(raw: &str) -> bool {
@@ -654,7 +680,7 @@ fn is_horror_sentence(raw: &str) -> bool {
         "khóc thầm",
         "máu chảy",
     ];
-    HORROR_MARKERS.iter().any(|m| low.contains(m))
+    HORROR_MARKERS.iter().any(|m| contains_marker(&low, m))
 }
 
 fn is_parenthetical_aside(raw: &str) -> bool {
@@ -662,7 +688,12 @@ fn is_parenthetical_aside(raw: &str) -> bool {
     t.starts_with('(') && t.ends_with(')') && t.len() >= 4
 }
 
-fn classify_sentence_context(raw: &str) -> ContextKind {
+/// Classifies one raw sentence. `allow_horror` gates the keyword-triggered horror context:
+/// phrases such as `sau gáy` or `máu chảy` also occur in ordinary medical or news prose, so
+/// they only darken the voice when the caller has a reason to expect a horror story
+/// (`--prosody expressive`, or an explicit `[kinh dị]` tag / `--emotion kinh_di` earlier in
+/// the same text).
+fn classify_sentence_context(raw: &str, allow_horror: bool) -> ContextKind {
     if is_parenthetical_aside(raw) {
         return ContextKind::Aside;
     }
@@ -676,7 +707,7 @@ fn classify_sentence_context(raw: &str) -> ContextKind {
     if is_data_news_sentence(raw) && !ends_e {
         return ContextKind::DataNews;
     }
-    if is_horror_sentence(raw) {
+    if allow_horror && is_horror_sentence(raw) {
         return ContextKind::Horror;
     }
     if is_reflective_story_sentence(raw) && !ends_e && !ends_q {
@@ -729,7 +760,7 @@ struct SpanRun {
 
 fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<SpanRun> {
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TAG_RE.get_or_init(|| Regex::new(r"\[[^\]]+\]|<\|emotion_\d+\|>").unwrap());
+    let re = TAG_RE.get_or_init(|| Regex::new(r"\\?\[[^\]]+\]|<\|emotion_\d+\|>").unwrap());
 
     let mut runs: Vec<SpanRun> = Vec::new();
     let mut cur_text = String::new();
@@ -761,6 +792,13 @@ fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<Span
     for m in re.find_iter(para) {
         let before = &para[last..m.start()];
         let tag_str = m.as_str();
+        // `\[tin tức]` is an escaped bracket: read its text aloud instead of treating it as a tag.
+        if let Some(literal) = tag_str.strip_prefix('\\') {
+            cur_text.push_str(before);
+            cur_text.push_str(literal);
+            last = m.end();
+            continue;
+        }
         match classify_tag(tag_str) {
             None => {
                 // Unknown bracket like `[1]` — keep verbatim
@@ -984,15 +1022,30 @@ fn split_horror_clauses(sent: &str) -> Vec<(String, bool)> {
     }
 }
 
+/// Returns `(style_weights, temp_delta, varispeed, pause_mul, acoustic, unpack_sentences)`
+/// for an explicit span emotion.
+///
+/// With `steer_emotions` (v3-Turbo) the emotions that have a measured speaker-embedding
+/// direction (`crate::emotion_steer`) are voiced by the model itself, so they get no tape
+/// speed change and no EQ contour here, only a pause multiplier. Without it (v3-Nano, whose
+/// embedding space has no measured directions) they keep the post-processing profile.
 fn span_profile(
     span: SpanEmotion,
     expressive: bool,
+    steer_emotions: bool,
 ) -> ([f32; 3], f32, f32, f64, AcousticProfile, bool) {
     let mul = if expressive { 1.20f32 } else { 1.0f32 };
-    // Keep `style_weights = [1.0, 0.0, 0.0]` (`<|style_0|>`) and WSOLA `tempo_mul = 1.0`;
-    // unmistakable emotional contrast comes from artifact-free bandlimited sinc `varispeed`
-    // (scaling F0 pitch, vocal-tract warmth, and speaking pace naturally together), unpacked
-    // suspense pauses, and studio-grade non-harsh acoustic contours.
+    if steer_emotions && crate::emotion_steer::is_steered(span) {
+        let pause_mul = match span {
+            SpanEmotion::Urgent => 0.75,
+            SpanEmotion::Sad => 1.25,
+            _ => 0.90,
+        };
+        return ([1.0, 0.0, 0.0], 0.0, 1.000, pause_mul, AcousticProfile::Neutral, false);
+    }
+    // Post-processing profiles: `style_weights = [1.0, 0.0, 0.0]` (`<|style_0|>`), WSOLA
+    // `tempo_mul = 1.0`, bandlimited sinc `varispeed` (shifts pitch, formants and pace
+    // together), unpacked suspense pauses and an EQ contour.
     match span {
         SpanEmotion::Neutral => ([1.0, 0.0, 0.0], 0.0, 1.000, 1.00, AcousticProfile::Neutral, false),
         SpanEmotion::Happy => (
@@ -1003,7 +1056,7 @@ fn span_profile(
             AcousticProfile::HappyBright,
             false,
         ),
-        SpanEmotion::Urgent => (
+        SpanEmotion::Urgent | SpanEmotion::Angry => (
             [1.0, 0.0, 0.0],
             0.04 * mul,
             1.065,
@@ -1055,6 +1108,10 @@ fn span_profile(
 }
 
 /// Plans context-aware prosody chunks for `text`.
+///
+/// `steer_emotions` says whether the engine will voice `vui` / `buồn` / `giận` / `gấp gáp`
+/// by steering the speaker embedding (v3-Turbo); pass `false` for v3-Nano so those emotions
+/// keep their post-processing profile.
 pub fn plan_prosody_chunks(
     g2p: &SeaG2pPipeline,
     text: &str,
@@ -1063,6 +1120,7 @@ pub fn plan_prosody_chunks(
     mode: ProsodyMode,
     style_override: StyleChoice,
     emotion_override: SpanEmotion,
+    steer_emotions: bool,
 ) -> Vec<ProsodyChunk> {
     if text.trim().is_empty() {
         return Vec::new();
@@ -1099,12 +1157,20 @@ pub fn plan_prosody_chunks(
         .filter(|p| !p.is_empty())
         .collect();
 
+    // A span tag ends with its paragraph, so a horror story tagged `[kinh dị]` once relies on
+    // the horror keywords to stay dark in the paragraphs that follow. Untagged text in `auto`
+    // never arms this, which keeps ordinary prose from being read as a ghost story.
+    let mut horror_armed = expressive || emotion_override == SpanEmotion::Horror;
+
     for (pi, para) in paragraphs.iter().enumerate() {
         let is_last_para = pi + 1 == paragraphs.len();
         let runs = split_paragraph_by_tags(para, emotion_override);
 
         for (ri, run) in runs.iter().enumerate() {
             let is_last_run = ri + 1 == runs.len();
+            if run.span_emotion == SpanEmotion::Horror {
+                horror_armed = true;
+            }
             let sents = split_into_sentences(&run.raw_text);
             if sents.is_empty() {
                 continue;
@@ -1115,7 +1181,7 @@ pub fn plan_prosody_chunks(
                 let next_sent = sents.get(si + 1).map(String::as_str);
 
                 let ctx = if auto_ctx {
-                    classify_sentence_context(raw_sent)
+                    classify_sentence_context(raw_sent, horror_armed)
                 } else {
                     ContextKind::Neutral
                 };
@@ -1130,7 +1196,7 @@ pub fn plan_prosody_chunks(
                     ctx_lbl,
                     unpack_sentences,
                 ) = if run.span_emotion != SpanEmotion::Neutral {
-                    let (sw, td, vs, pm, ac, unp) = span_profile(run.span_emotion, expressive);
+                    let (sw, td, vs, pm, ac, unp) = span_profile(run.span_emotion, expressive, steer_emotions);
                     (sw, td, vs, pm, ac, run.span_emotion.as_str(), unp)
                 } else if auto_ctx {
                     match ctx {
@@ -1982,6 +2048,12 @@ mod tests {
         );
         assert_eq!(classify_tag("[thì thầm]"), Some(TagAction::Span(SpanEmotion::Whisper)));
         assert_eq!(classify_tag("[buồn]"), Some(TagAction::Span(SpanEmotion::Sad)));
+        assert_eq!(classify_tag("[giận]"), Some(TagAction::Span(SpanEmotion::Angry)));
+        assert_eq!(classify_tag("[tức giận]"), Some(TagAction::Span(SpanEmotion::Angry)));
+        assert_eq!(classify_tag("[gấp gáp]"), Some(TagAction::Span(SpanEmotion::Urgent)));
+        assert_eq!(SpanEmotion::parse("gian").unwrap(), SpanEmotion::Angry);
+        assert_eq!(SpanEmotion::parse("angry").unwrap(), SpanEmotion::Angry);
+        assert_eq!(SpanEmotion::parse("gap_gap").unwrap(), SpanEmotion::Urgent);
         assert_eq!(classify_tag("[/emotion]"), Some(TagAction::Span(SpanEmotion::Neutral)));
         // Unrecognized bracketed citations must NOT be swallowed!
         assert_eq!(classify_tag("[1]"), None);
@@ -1991,22 +2063,22 @@ mod tests {
 
     #[test]
     fn context_classifier_distinguishes_story_dialogue_news_question_exclaim() {
-        assert_eq!(classify_sentence_context("Đi đâu thế?"), ContextKind::Question);
-        assert_eq!(classify_sentence_context("Chạy ngay đi!"), ContextKind::Exclaim);
+        assert_eq!(classify_sentence_context("Đi đâu thế?", false), ContextKind::Question);
+        assert_eq!(classify_sentence_context("Chạy ngay đi!", false), ContextKind::Exclaim);
         assert_eq!(
-            classify_sentence_context("Chiều mưa hôm ấy, con phố trở nên lặng lẽ."),
+            classify_sentence_context("Chiều mưa hôm ấy, con phố trở nên lặng lẽ.", false),
             ContextKind::Reflective
         );
         assert_eq!(
-            classify_sentence_context("Theo báo cáo, doanh thu tăng 15% đạt 4.200 tỷ đồng."),
+            classify_sentence_context("Theo báo cáo, doanh thu tăng 15% đạt 4.200 tỷ đồng.", false),
             ContextKind::DataNews
         );
         assert_eq!(
-            classify_sentence_context("— Em về đi nhé."),
+            classify_sentence_context("— Em về đi nhé.", false),
             ContextKind::Dialogue
         );
         assert_eq!(
-            classify_sentence_context("(đây là phần chú thích)"),
+            classify_sentence_context("(đây là phần chú thích)", false),
             ContextKind::Aside
         );
     }
@@ -2043,6 +2115,80 @@ mod tests {
         apply_acoustic_profile(&mut whisper, 48000, AcousticProfile::WhisperSoft);
         assert!(rms(&whisper) < rms(&warm) * 0.72, "whisper must attenuate");
         assert!(whisper.iter().all(|x| x.is_finite() && x.abs() <= 0.90));
+    }
+
+    #[test]
+    fn context_markers_match_whole_words_only() {
+        // `ủa` is a dialogue interjection; it must not fire inside `của`, `thuở`-like words.
+        assert!(contains_marker("ủa, sao lại thế", "ủa"));
+        assert!(contains_marker("thế à, ủa", "ủa"));
+        assert!(!contains_marker("doanh thu của công ty", "ủa"));
+        assert!(!contains_marker("con chó sủa", "ủa"));
+        assert!(contains_marker("này, nghe đã", "này,"));
+        assert!(contains_marker("thật hả? ừ", "hả?"));
+        assert!(!contains_marker("bản tính anh ấy", "bản tin"));
+        assert_eq!(
+            classify_sentence_context("Doanh thu của công ty tăng mạnh.", false),
+            ContextKind::Neutral
+        );
+        assert_eq!(
+            classify_sentence_context("Ủa, hôm nay anh không đi làm.", false),
+            ContextKind::Dialogue
+        );
+    }
+
+    #[test]
+    fn keyword_horror_is_gated() {
+        let medical = "Bệnh nhân bị đau sau gáy kéo dài nhiều tuần.";
+        assert_eq!(classify_sentence_context(medical, false), ContextKind::Neutral);
+        assert_eq!(classify_sentence_context(medical, true), ContextKind::Horror);
+        let ghost = "Có tiếng bước chân ngay ngoài nghĩa địa.";
+        assert_eq!(classify_sentence_context(ghost, false), ContextKind::Neutral);
+        assert_eq!(classify_sentence_context(ghost, true), ContextKind::Horror);
+    }
+
+    #[test]
+    fn steered_emotions_get_no_tape_speed_or_eq_contour() {
+        for e in [SpanEmotion::Happy, SpanEmotion::Sad, SpanEmotion::Angry, SpanEmotion::Urgent] {
+            for expressive in [false, true] {
+                let (style, temp, varispeed, _, acoustic, unpack) = span_profile(e, expressive, true);
+                assert_eq!(style, [1.0, 0.0, 0.0]);
+                assert_eq!(temp, 0.0);
+                assert_eq!(varispeed, 1.0, "{e:?} must not be resampled");
+                assert_eq!(acoustic, AcousticProfile::Neutral);
+                assert!(!unpack);
+            }
+            // Without steering (v3-Nano) the post-processing profile is kept.
+            let (_, _, varispeed, _, acoustic, _) = span_profile(e, false, false);
+            assert_ne!(varispeed, 1.0);
+            assert_ne!(acoustic, AcousticProfile::Neutral);
+        }
+        // Emotions without a measured direction are the same either way.
+        for e in [
+            SpanEmotion::Neutral,
+            SpanEmotion::Whisper,
+            SpanEmotion::Story,
+            SpanEmotion::Serious,
+            SpanEmotion::Horror,
+        ] {
+            assert_eq!(span_profile(e, false, true), span_profile(e, false, false));
+        }
+        // Sad slows the pauses down, urgent tightens them.
+        assert!(span_profile(SpanEmotion::Sad, false, true).3 > 1.0);
+        assert!(span_profile(SpanEmotion::Urgent, false, true).3 < 1.0);
+    }
+
+    #[test]
+    fn escaped_bracket_is_read_aloud_not_parsed_as_tag() {
+        let runs = split_paragraph_by_tags(
+            r"Xem thêm ở mục \[tin tức] trên trang chủ. [vui] Hay quá!",
+            SpanEmotion::Neutral,
+        );
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].span_emotion, SpanEmotion::Neutral);
+        assert_eq!(runs[0].raw_text, "Xem thêm ở mục [tin tức] trên trang chủ.");
+        assert_eq!(runs[1].span_emotion, SpanEmotion::Happy);
+        assert_eq!(runs[1].raw_text, "Hay quá!");
     }
 
     #[test]

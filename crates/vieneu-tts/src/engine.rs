@@ -2796,6 +2796,17 @@ impl VoiceProfile {
     }
 }
 
+/// What `--emotion-ref` resolves to: the reference's prompt codes (v3-Turbo) or style
+/// vectors (v3-Nano) and, when known, its speaker embedding.
+#[derive(Debug, Clone, Default)]
+pub struct EmotionReference {
+    pub codes: Option<Vec<Vec<i64>>>,
+    pub nano_style: Option<Vec<Vec<f32>>>,
+    /// `None` for an audio file when the speaker encoder (ONNX Runtime +
+    /// `speaker_encoder.onnx`) is not installed: only the codes are used then.
+    pub speaker_emb: Option<Vec<f32>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SynthParams {
     pub temperature: f32,
@@ -2818,8 +2829,13 @@ pub struct SynthParams {
     pub prosody_mode: crate::prosody::ProsodyMode,
     pub style_override: crate::prosody::StyleChoice,
     pub emotion_override: crate::prosody::SpanEmotion,
+    /// Dose multiplier of the speaker-embedding emotion steering (v3-Turbo; 0 = off).
+    pub emotion_strength: f32,
     pub emotion_ref: Option<String>,
     pub emotion_ref_allow_paths: bool,
+    /// Share of the `emotion_ref` speaker embedding blended into the voice (v3-Turbo).
+    /// `None` = automatic, see [`crate::emotion_steer::auto_ref_weight`].
+    pub emotion_ref_weight: Option<f32>,
 }
 
 impl Default for SynthParams {
@@ -2843,8 +2859,10 @@ impl Default for SynthParams {
             prosody_mode: crate::prosody::ProsodyMode::Auto,
             style_override: crate::prosody::StyleChoice::Auto,
             emotion_override: crate::prosody::SpanEmotion::Neutral,
+            emotion_strength: 1.0,
             emotion_ref: None,
             emotion_ref_allow_paths: true,
+            emotion_ref_weight: None,
         }
     }
 }
@@ -3093,7 +3111,7 @@ pub struct VieNeuEngine {
     ref_cache_order: VecDeque<String>,
     ref_cache: HashMap<String, (Vec<f32>, Option<Vec<Vec<i64>>>, Vec<f32>)>,
     emotion_ref_cache_order: VecDeque<String>,
-    emotion_ref_cache: HashMap<String, (Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>)>,
+    emotion_ref_cache: HashMap<String, EmotionReference>,
     last_raw_ref_emb: Option<Vec<f32>>,
 }
 
@@ -4794,27 +4812,36 @@ impl VieNeuEngine {
         Ok(result)
     }
 
-    /// Resolves an `--emotion-ref` prosody/cadence source (`preset`, saved voice `<id>`,
-    /// or when `allow_filesystem_paths == true`, a local `.json` profile or audio clip)
-    /// into replacement `(ref_codes, nano_style)` WITHOUT altering the active speaker's
-    /// `speaker_emb`. Works 100% pure-Rust on Candle without requiring ONNX Runtime.
+    /// Resolves an `--emotion-ref` source (`preset`, saved voice `<id>`, or when
+    /// `allow_filesystem_paths == true`, a local `.json` profile or audio clip) into its
+    /// prompt codes / style vectors and speaker embedding. Presets and profiles carry the
+    /// embedding; an audio clip gets one only when the speaker encoder is installed
+    /// (ONNX Runtime + `speaker_encoder.onnx`), otherwise only its codes are returned.
     pub fn resolve_emotion_reference(
         &mut self,
         raw_ref: &str,
         denoise: bool,
         allow_filesystem_paths: bool,
-    ) -> Result<(Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>), String> {
+    ) -> Result<EmotionReference, String> {
         let trimmed = raw_ref.trim();
         let mapped = crate::synth_opts::map_openai_voice_alias(trimmed);
 
         // 1. Built-in preset voice (zero codec overhead)
         if let Some(preset) = self.resolve_preset_voice(Some(mapped)) {
-            return Ok((preset.codes.clone(), preset.nano_style.clone()));
+            return Ok(EmotionReference {
+                codes: preset.codes.clone(),
+                nano_style: preset.nano_style.clone(),
+                speaker_emb: Some(preset.speaker_emb.clone()),
+            });
         }
 
         // 2. Saved cloned voice inside `<home>/voices/<id>.json` (zero codec overhead)
         if let Some(profile) = crate::synth_opts::load_saved_voice(&self.root, mapped) {
-            return Ok((profile.codes, profile.nano_style));
+            return Ok(EmotionReference {
+                codes: profile.codes,
+                nano_style: profile.nano_style,
+                speaker_emb: Some(profile.speaker_emb),
+            });
         }
 
         // 3. Block arbitrary filesystem paths on untrusted HTTP requests
@@ -4833,7 +4860,11 @@ impl VieNeuEngine {
             .unwrap_or(false)
         {
             let profile = VoiceProfile::load_from_file(&canon_path)?;
-            return Ok((profile.codes, profile.nano_style));
+            return Ok(EmotionReference {
+                codes: profile.codes,
+                nano_style: profile.nano_style,
+                speaker_emb: Some(profile.speaker_emb),
+            });
         }
 
         let bytes = std::fs::read(&canon_path)
@@ -4894,10 +4925,31 @@ impl VieNeuEngine {
                 EngineCore::OnnxNano { nano } => nano.extract_reference_style(&wav_24k)?,
                 _ => unreachable!(),
             };
-            (None, Some(style))
+            EmotionReference {
+                codes: None,
+                nano_style: Some(style),
+                speaker_emb: None,
+            }
         } else {
             let codes = self.encode_ref_wav(&wav, sr)?;
-            (Some(codes), None)
+            // The reference's speaking style lives in its speaker embedding, which needs the
+            // optional speaker encoder; without it only the codes can be borrowed.
+            let has_encoder = resolve_onnxruntime_lib(&self.root).is_some()
+                && self
+                    .find_auxiliary_onnx(&self.cfg.speaker_encoder_filename)
+                    .is_some();
+            let speaker_emb = if has_encoder {
+                self.ensure_speaker_encoder()
+                    .and_then(|e| e.embed(&wav, sr))
+                    .ok()
+            } else {
+                None
+            };
+            EmotionReference {
+                codes: Some(codes),
+                nano_style: None,
+                speaker_emb,
+            }
         };
 
         self.emotion_ref_cache
@@ -5243,6 +5295,51 @@ impl VieNeuEngine {
         [1.0, 0.0, 0.0]
     }
 
+    /// `true` when span emotions are voiced by steering the speaker embedding (v3-Turbo).
+    /// v3-Nano has its own embedding space with no measured emotion directions.
+    pub fn steers_emotions(&self) -> bool {
+        !matches!(self.core, EngineCore::OnnxNano { .. })
+    }
+
+    /// The speaker embedding the whole request is voiced with: the active voice's, blended
+    /// with the `--emotion-ref` embedding when there is one (v3-Turbo only).
+    fn emotion_voice_emb<'a>(
+        &self,
+        speaker_emb: &'a [f32],
+        em_ref: Option<&EmotionReference>,
+        params: &SynthParams,
+    ) -> std::borrow::Cow<'a, [f32]> {
+        use std::borrow::Cow;
+        if !self.steers_emotions() {
+            return Cow::Borrowed(speaker_emb);
+        }
+        let Some(em_ref) = em_ref else {
+            return Cow::Borrowed(speaker_emb);
+        };
+        let Some(ref_emb) = em_ref.speaker_emb.as_deref() else {
+            eprintln!(
+                "[emotion-ref] Chưa cài speaker encoder nên chỉ mượn được mã tham chiếu của tệp mẫu (gần như không đổi cảm xúc). Chạy `vieneu download --with-clone` để lấy cả embedding của mẫu."
+            );
+            return Cow::Borrowed(speaker_emb);
+        };
+        if ref_emb.len() != speaker_emb.len() {
+            return Cow::Borrowed(speaker_emb);
+        }
+        let similarity = crate::emotion_steer::cosine(speaker_emb, ref_emb);
+        let weight = params
+            .emotion_ref_weight
+            .unwrap_or_else(|| crate::emotion_steer::auto_ref_weight(speaker_emb, ref_emb));
+        eprintln!(
+            "[emotion-ref] Trộn {:.0}% embedding của mẫu vào giọng đang dùng (độ giống giữa hai giọng: {:.2}).",
+            weight * 100.0,
+            similarity
+        );
+        if weight <= 0.0 {
+            return Cow::Borrowed(speaker_emb);
+        }
+        Cow::Owned(crate::emotion_steer::blend_speaker_emb(speaker_emb, ref_emb, weight))
+    }
+
     /// Synthesizes full text accepting both v3-Turbo `ref_codes` and v3-Nano `nano_style`.
     pub fn infer_text_with_voice(
         &mut self,
@@ -5263,6 +5360,7 @@ impl VieNeuEngine {
             params.prosody_mode,
             params.style_override,
             params.emotion_override,
+            self.steers_emotions(),
         );
         if planned.is_empty() {
             return Ok(Vec::new());
@@ -5276,14 +5374,15 @@ impl VieNeuEngine {
         } else {
             None
         };
-        let ref_codes: Option<&[Vec<i64>]> = match resolved_em_ref {
-            Some((Some(ref c), _)) => Some(c.as_slice()),
-            _ => ref_codes,
-        };
-        let nano_style: Option<&[Vec<f32>]> = match resolved_em_ref {
-            Some((_, Some(ref s))) => Some(s.as_slice()),
-            _ => nano_style,
-        };
+        let ref_codes: Option<&[Vec<i64>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.codes.as_deref())
+            .or(ref_codes);
+        let nano_style: Option<&[Vec<f32>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.nano_style.as_deref())
+            .or(nano_style);
+        let voice_emb = self.emotion_voice_emb(speaker_emb, resolved_em_ref.as_ref(), params);
         let sr = self.sample_rate;
         let base_speed = params.nano_speed.clamp(0.5, 2.0);
         let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
@@ -5330,9 +5429,14 @@ impl VieNeuEngine {
             let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
             let mut chunk_params = params.clone();
             chunk_params.temperature = (params.temperature + pc.temp_delta).clamp(0.0, 1.5);
+            let chunk_emb = crate::emotion_steer::steer_speaker_emb(
+                &voice_emb,
+                pc.emotion,
+                params.emotion_strength,
+            );
             let raw_w = self.infer_phoneme_chunk_with_style(
                 &ph,
-                speaker_emb,
+                &chunk_emb,
                 ref_codes,
                 Some(pc.style_weights),
                 &chunk_params,
@@ -5387,6 +5491,7 @@ impl VieNeuEngine {
             params.prosody_mode,
             params.style_override,
             params.emotion_override,
+            self.steers_emotions(),
         );
         if planned.is_empty() {
             return Ok(());
@@ -5400,14 +5505,15 @@ impl VieNeuEngine {
         } else {
             None
         };
-        let ref_codes: Option<&[Vec<i64>]> = match resolved_em_ref {
-            Some((Some(ref c), _)) => Some(c.as_slice()),
-            _ => ref_codes,
-        };
-        let nano_style: Option<&[Vec<f32>]> = match resolved_em_ref {
-            Some((_, Some(ref s))) => Some(s.as_slice()),
-            _ => nano_style,
-        };
+        let ref_codes: Option<&[Vec<i64>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.codes.as_deref())
+            .or(ref_codes);
+        let nano_style: Option<&[Vec<f32>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.nano_style.as_deref())
+            .or(nano_style);
+        let voice_emb = self.emotion_voice_emb(speaker_emb, resolved_em_ref.as_ref(), params);
         let sr = self.sample_rate;
         let base_speed = params.nano_speed.clamp(0.5, 2.0);
         let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
@@ -5476,6 +5582,11 @@ impl VieNeuEngine {
             let mut chunk_params = params.clone();
             chunk_params.temperature = (params.temperature + pc.temp_delta).clamp(0.0, 1.5);
             let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+            let chunk_emb = crate::emotion_steer::steer_speaker_emb(
+                &voice_emb,
+                pc.emotion,
+                params.emotion_strength,
+            );
 
             let mut first_in_chunk = true;
             let mut varispeeder = crate::prosody::VarispeedStream::new(pc.varispeed);
@@ -5537,7 +5648,7 @@ impl VieNeuEngine {
             if !can_step {
                 let wav = self.infer_phoneme_chunk_with_style(
                     &ph,
-                    speaker_emb,
+                    &chunk_emb,
                     ref_codes,
                     Some(pc.style_weights),
                     &chunk_params,
@@ -5564,7 +5675,7 @@ impl VieNeuEngine {
             } else {
                 None
             };
-            let anchor = self.speaker_anchor(speaker_emb)?;
+            let anchor = self.speaker_anchor(&chunk_emb)?;
             let rows = self.build_rows(&ph, eff_ref);
             let t_prompt = rows.len();
             let prompt_embeds =
@@ -5893,8 +6004,9 @@ fn validate_and_parse_options(
     Ok((merged.apply(&SynthParams::default()), threads, merged.seed))
 }
 
-/// Merge optional per-scene `options` or top-level `prosody`/`style`/`emotion`/`emotion_ref`
-/// overrides on top of the request's base [`SynthParams`].
+/// Merge optional per-scene `options` or top-level `prosody`/`style`/`emotion`/
+/// `emotion_strength`/`emotion_ref`/`emotion_ref_weight` overrides on top of the request's
+/// base [`SynthParams`].
 fn resolve_worker_scene_params(base_params: &SynthParams, scene: &Value) -> Result<SynthParams, String> {
     let mut ov = crate::synth_opts::SynthOverrides::default();
     if let Some(scene_opts) = scene.get("options").filter(|v| v.is_object()) {
@@ -5903,11 +6015,22 @@ fn resolve_worker_scene_params(base_params: &SynthParams, scene: &Value) -> Resu
         ov.merge(&parsed);
     }
     if let Some(obj) = scene.as_object() {
-        for key in ["prosody", "style", "emotion", "emotion_ref", "emotionRef"] {
+        for key in [
+            "prosody",
+            "style",
+            "emotion",
+            "emotion_strength",
+            "emotionStrength",
+            "emotion_ref",
+            "emotionRef",
+            "emotion_ref_weight",
+            "emotionRefWeight",
+        ] {
             if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
                 let raw = match val {
                     Value::String(s) => s.clone(),
                     Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
                     other => return Err(format!("Invalid scene `{key}`: {other}")),
                 };
                 ov.set_from_str(key, &raw)
@@ -8781,6 +8904,21 @@ mod tests {
         assert_eq!(sp.prosody_mode, crate::prosody::ProsodyMode::Expressive);
         assert_eq!(sp.emotion_override, crate::prosody::SpanEmotion::Horror);
         assert_eq!(sp.emotion_ref.as_deref(), Some("thien_tam_duc"));
+
+        let sc_steer = json!({
+            "narration": "Tôi đã nói bao nhiêu lần rồi!",
+            "emotion": "giận",
+            "emotionStrength": 1.5,
+            "emotionRef": "hai_dang",
+            "emotion_ref_weight": "0.5"
+        });
+        let sp_steer = resolve_worker_scene_params(&base_p, &sc_steer).unwrap();
+        assert_eq!(sp_steer.emotion_override, crate::prosody::SpanEmotion::Angry);
+        assert!((sp_steer.emotion_strength - 1.5).abs() < 1e-6);
+        assert_eq!(sp_steer.emotion_ref_weight, Some(0.5));
+        assert!(
+            resolve_worker_scene_params(&base_p, &json!({ "emotionStrength": "mạnh" })).is_err()
+        );
 
         let sc_off = json!({ "narration": "Đọc phẳng.", "prosody": false });
         let sp_off = resolve_worker_scene_params(&base_p, &sc_off).unwrap();
