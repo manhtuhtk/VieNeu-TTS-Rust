@@ -159,7 +159,7 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 
 Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên cao độ giọng), `--seed <n>` (tái lập kết quả), `--temp 0.8 --top-k 25 --top-p 0.95` (lấy mẫu, đủ bảng ở [mục 5](#5-http-api-chuẩn-openai)), `--threads <n>` (số luồng CPU), `--auto-download` (tự tải model còn thiếu). `vieneu <lệnh> --help` liệt kê tuỳ chọn riêng của từng lệnh. Đặt `VIENEU_MODEL=q8` để khỏi gõ `--model` mỗi lần.
 
-**Chuẩn hoá văn bản & Ngữ cảnh tự động (mặc định bật `auto`):** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Khi chạy `speak` / `stream` / `serve` / `worker` không truyền cờ, hệ thống **tự bật `--prosody auto`** để ngắt nghỉ theo ngữ cảnh câu thoại, câu hỏi và dấu lửng (`--prosody expressive` để nhấn mạnh hơn, `--prosody off` để đọc phẳng). Xem hướng dẫn chi tiết, bảng tag cảm xúc *(🧪 thử nghiệm)* và ví dụ đầy đủ ở [mục 6](#6-giọng-đọc-ngữ-cảnh--cảm-xúc) hoặc nghe thử 32 mẫu tại [Emotion Studio](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/).
+**Chuẩn hoá văn bản & Ngữ cảnh tự động (mặc định bật `auto`):** số, tiền tệ, ngày giờ, viết tắt Việt–Anh được tự đọc đúng (ví dụ `4.200,5` → “bốn nghìn hai trăm phẩy năm”). Khi chạy `speak` / `stream` / `serve` / `worker` không truyền cờ, hệ thống **tự bật `--prosody auto`** để ngắt nghỉ theo ngữ cảnh câu thoại, câu hỏi và dấu lửng (`--prosody expressive` để nhấn mạnh hơn, `--prosody off` để đọc phẳng). Xem hướng dẫn chi tiết, bảng tag cảm xúc *(🧪 thử nghiệm)* và ví dụ đầy đủ ở [mục 6](#6-giọng-đọc-ngữ-cảnh--cảm-xúc) hoặc nghe thử 36 mẫu tại [Emotion Studio](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/).
 
 ---
 
@@ -219,12 +219,12 @@ Chạy dưới `systemd`: `ExecStart=/opt/vieneu/vieneu serve --host 0.0.0.0 --p
 | `emotion` | `--emotion` | `neutral` · `vui` · `buon` · `gian` · `gap_gap` · `thi_tham` · `ke_chuyen` · `kinh_di` · `trang_trong` (`neutral`) — *🧪 thử nghiệm* |
 | `emotion_strength` · `emotionStrength` | `--emotion-strength` | 0–2 (1; chỉ tác động `vui`/`buon`/`gian`/`gap_gap` trên họ `v3-Turbo`; 0 = tắt) — *🧪 thử nghiệm* |
 | `emotion_ref` · `emotionRef` | `--emotion-ref` | tên giọng / `id` giọng clone (`none` để xoá; CLI/server default nhận thêm tệp `.wav`/`.json`; HTTP request chặn tệp cục bộ) — *🧪 thử nghiệm* |
-| `emotion_ref_weight` · `emotionRefWeight` | `--emotion-ref-weight` | 0–1 hoặc `auto` (`auto`: mẫu cùng người nói trộn 100%, khác người nói 35%) — *🧪 thử nghiệm* |
+| `emotion_ref_weight` · `emotionRefWeight` | `--emotion-ref-weight` | 0–1 hoặc `auto` (`auto`: mẫu cùng người nói trộn 100%, khác người nói 35%; ghi `auto` để bỏ mức mặc định của server) — *🧪 thử nghiệm* |
 | `steps` · `cfg` · `sway` | `--steps` · `--cfg` · `--sway` | chỉ model `nano`: 1–64 (16) · 0–10 (3) · -2–2 (0) |
 
 - Trường `voice` nhận: tên/slug có sẵn, tên giọng OpenAI, hoặc id giọng clone đã lưu (cả CLI `-v` và `worker`).
 - `/v1/audio/clone` và `/v1/voices/clone` nhận các trường trên ở cả JSON lẫn `multipart/form-data`; tệp mẫu đặt ở trường `audio`, `file` hoặc `ref`.
-- Header phản hồi: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`, `X-SECS` (clone). `X-VieNeu-Warning` khi `steps`/`cfg`/`sway` gửi cho model không phải `nano` (bị bỏ qua); `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac` (trả cả tệp một lần).
+- Header phản hồi: `X-Synthesis-Ms`, `X-Audio-Seconds`, `X-RTF`, `X-Backend`, `X-SECS` (clone). `X-VieNeu-Warning` khi `steps`/`cfg`/`sway` gửi cho model không phải `nano`, hoặc `emotion_strength`/`emotion_ref_weight` gửi cho `nano` (bị bỏ qua); `X-VieNeu-Stream: buffered` khi xin stream với `mp3`/`opus`/`flac`/`aac` (trả cả tệp một lần).
 
 **`vieneu worker`** — daemon JSON-lines cho ứng dụng nhúng (mỗi dòng stdin một request, mỗi dòng stdout một sự kiện; tự giải phóng model sau `--idle-timeout` giây):
 
@@ -263,7 +263,9 @@ Từ `v0.2.5`, mọi lệnh (`speak`, `stream`, `clone`, `serve`, `worker`, `g2p
 | **`off`** *(hoặc `false`, `flat`)* | Chính thức | Tắt tự điều phối ngữ cảnh, chia đoạn phẳng như `v0.2.4` *(các tag gõ tay vẫn hoạt động)* | Khi cần giọng đọc đều nhịp tuyệt đối hoặc so sánh A/B với bản cũ |
 
 - **Nhận diện theo từ nguyên vẹn:** các từ khoá ngữ cảnh chỉ khớp khi đứng thành từ riêng (`của` không còn bị tính là thán từ `ủa`).
-- **Tông kinh dị không tự bật ở `auto`:** các cụm như `sau gáy`, `máu chảy` cũng xuất hiện trong văn bản y tế, tin tức, nên chỉ làm tối giọng khi dùng `--prosody expressive`, `--emotion kinh_di`, hoặc khi văn bản đã có tag `[kinh dị]` ở phía trước.
+- **Tông kinh dị không tự bật ở `auto`:** các cụm như `sau gáy`, `máu chảy` cũng xuất hiện trong văn bản y tế, tin tức, nên chỉ làm tối giọng khi dùng `--prosody expressive`, `--emotion kinh_di`, hoặc khi văn bản đã có tag `[kinh dị]` ở phía trước (tag đứng riêng một dòng cũng tính); `[/emotion]` hoặc `[bình thường]` kết thúc đoạn kinh dị.
+- **Lời thoại nhận theo cấu trúc câu:** gạch đầu dòng `—`, hoặc phần trong ngoặc kép là một câu nói (`Ông nói: "…"`). Cụm ngắn trong ngoặc kép giữa câu (`thị trường "đóng băng"`, tên chương trình) và chữ `này,` giữa câu không còn bị tính là lời thoại. Câu nói kéo dài nhiều câu trong một cặp ngoặc `“…”` được giữ nhãn lời thoại đến khi đóng ngoặc.
+- **Dấu lửng cuối câu dài là liệt kê:** câu trên 12 từ kết thúc bằng `…` (`nông sản, lâm sản, khoáng sản...`) vẫn nghỉ dài sau dấu lửng nhưng không bị đọc chậm kiểu trầm tư.
 - **Đọc nguyên văn một cụm trong ngoặc vuông:** thêm `\` phía trước (`\[tin tức]`) để engine đọc thành chữ thay vì hiểu là tag.
 
 ```bash
@@ -301,7 +303,7 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application
 | **`kinh_di`** *(alias: `horror`)* | `[kinh dị]`, `[ma mị]`, `[truyện ma]` | Hậu kỳ | `0.895×` (`-1.92 st`), tự tách vế hồi hộp (`0.48s–1.50s`), `HorrorDark` trầm gần mic + vang phòng tối nhẹ `89/149 ms` |
 | `trang_trong` *(alias: `serious`)* | `[trang trọng]`, `[nghiêm túc]` | Hậu kỳ | `0.985×` (`-0.26 st`), nhịp chững chạc `0.92×`, rõ chữ |
 
-- **Model** — engine dịch `speaker_emb` của giọng theo một hướng cảm xúc (trung bình trên nhiều người nói của bộ [ViSEC](https://huggingface.co/datasets/hustep-lab/ViSEC), CC-BY-4.0) rồi để model tự sinh ngữ điệu: không đổi tốc độ băng, không EQ, không tốn thêm thời gian render. Chỉnh mức bằng `--emotion-strength <0–2>` (mặc định `1`; `0` cho kết quả trùng từng bit với lúc không đặt cảm xúc; trên `1.5` giọng bắt đầu lệch khỏi giọng gốc). Chỉ áp dụng cho họ `v3-Turbo` (`base`, `q8`, `enhanced`); model `nano` vẫn dùng hậu kỳ như `v0.2.5`.
+- **Model** — engine dịch `speaker_emb` của giọng theo một hướng cảm xúc (trung bình trên nhiều người nói của bộ [ViSEC](https://huggingface.co/datasets/Dennis290/ViSEC) — Thanh và cs., ICASSP 2024, CC-BY-4.0) rồi để model tự sinh ngữ điệu: không đổi tốc độ băng, không EQ, không tốn thêm thời gian render. Chỉnh mức bằng `--emotion-strength <0–2>` (mặc định `1`; `0` cho kết quả trùng từng bit với lúc không đặt cảm xúc; trên `1.5` giọng bắt đầu lệch khỏi giọng gốc). Chỉ áp dụng cho họ `v3-Turbo` (`base`, `q8`, `enhanced`); model `nano` vẫn dùng hậu kỳ như `v0.2.5` — ở đó `gian` đọc như `gap_gap`, còn `--emotion-strength` / `--emotion-ref-weight` không có tác dụng (CLI in ghi chú, HTTP trả `X-VieNeu-Warning`).
 - **Hậu kỳ** — đổi tốc độ băng (kéo theo cao độ) + EQ trên âm thanh đã sinh, như `v0.2.5`.
 - Số đo từng cảm xúc: [docs/emotions/README.md § 4](docs/emotions/README.md#4-số-đo-cảm-xúc-bản-sau-v025).
 
@@ -316,6 +318,7 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application
 | :--- | :---: | :--- |
 | Bản ghi có cảm xúc của **chính người đang đọc** (ví dụ giọng clone từ clip bình thường + một clip giận của người đó) | 100% | Cảm xúc của mẫu truyền sang rõ (giận: arousal 0.61 → 0.77) |
 | Giọng của **người khác** | 35% | Cách đọc đổi nhẹ, màu giọng `-v` được giữ; cảm xúc của mẫu hầu như **không** truyền sang |
+| **Hai giọng preset khác tên** (`-v "Hà My" --emotion-ref "Mai Chi"`) | luôn 35% | Hai preset là hai người khác nhau dù embedding giống nhau đến đâu, nên giọng `-v` không bị thay; muốn trộn nhiều hơn thì đặt `--emotion-ref-weight` |
 
 Trong `speaker_emb`, cảm xúc và danh tính người nói trộn lẫn nhau, nên chưa có cách lấy cảm xúc của người khác mà vẫn giữ nguyên giọng: tăng `--emotion-ref-weight` lên `0.7` thì giọng đã ngả hẳn sang người trong mẫu. Tệp `.wav` cần bộ mã hoá giọng (`./vieneu download --with-clone`); thiếu nó engine báo rõ và chỉ dùng mã âm thanh. Vì lý do bảo mật, request qua HTTP API chỉ nhận tên giọng preset / `id` giọng clone (chặn đọc tệp cục bộ; truyền `"none"` để xoá mặc định server).
 

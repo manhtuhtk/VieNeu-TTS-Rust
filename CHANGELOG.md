@@ -7,23 +7,27 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 ## [Chưa phát hành]
 
 ### Cảm xúc do model tự sinh (🧪 thử nghiệm, họ `v3-Turbo`)
-- **`vui` / `buon` / `gap_gap` không còn là đổi tốc độ băng + EQ.** Engine dịch `speaker_emb` của giọng theo hướng cảm xúc (trung bình trên nhiều người nói của bộ ViSEC, CC-BY-4.0; `crates/vieneu-tts/src/emotion_steer.rs`) và để model tự đổi ngữ điệu. Đo trên 3 giọng × 2 seed, cùng một câu trung tính: arousal `0.60` (không cảm xúc) → `0.77` (`gian`), `0.69` (`gap_gap`), `0.65` (`vui`), `0.48` (`buon`); bản hậu kỳ của `v0.2.5` không làm đổi arousal. WER giữ ở 0, độ giống giọng giảm 0.03–0.06 điểm cosine, tốc độ render không đổi.
+- **`vui` / `buon` / `gap_gap` không còn là đổi tốc độ băng + EQ.** Engine dịch `speaker_emb` của giọng theo hướng cảm xúc (trung bình trên nhiều người nói của bộ ViSEC — Thanh và cs., ICASSP 2024, CC-BY-4.0; `crates/vieneu-tts/src/emotion_steer.rs`) và để model tự đổi ngữ điệu. Đo trên 3 giọng × 2 seed, cùng một câu trung tính: arousal `0.60` (không cảm xúc) → `0.77` (`gian`), `0.69` (`gap_gap`), `0.65` (`vui`), `0.48` (`buon`); bản hậu kỳ của `v0.2.5` không làm đổi arousal. WER giữ ở 0, độ giống giọng giảm 0.03–0.06 điểm cosine, tốc độ render không đổi.
 - **Cảm xúc mới `gian`** (`--emotion gian`, tag `[giận]` / `[tức giận]` / `[giận dữ]`, alias `angry`). `gap_gap` dùng cùng hướng ở liều nhẹ hơn.
-- **`--emotion-strength <0–2>`** (`emotion_strength` / `emotionStrength` trên HTTP API và `worker`): mức cảm xúc, mặc định `1`; `0` cho kết quả trùng từng bit với lúc không đặt cảm xúc.
-- `ke_chuyen`, `thi_tham`, `kinh_di`, `trang_trong` và toàn bộ cảm xúc trên model `nano` giữ cách hậu kỳ của `v0.2.5`.
+- **`--emotion-strength <0–2>`** (`emotion_strength` / `emotionStrength` trên HTTP API và `worker`): mức cảm xúc, mặc định `1`; `0` cho kết quả trùng từng bit với lúc không đặt cảm xúc, kể cả ở `--prosody auto` / `expressive` và với tag `[vui]`… trong văn bản.
+- `ke_chuyen`, `thi_tham`, `kinh_di`, `trang_trong` và toàn bộ cảm xúc trên model `nano` giữ cách hậu kỳ của `v0.2.5` (trên `nano`, `gian` đọc như `gap_gap`; gửi `emotion_strength` / `emotion_ref_weight` cho `nano` thì CLI in ghi chú và HTTP trả `X-VieNeu-Warning`).
+- Đoạn đọc bằng embedding đã dịch được kiểm thêm hai điều: không tự kết thúc (chạy hết trần frame) thì thử lại, và khoảng lặng đầu đoạn dài quá 0,3 giây thì cắt còn 0,1 giây (giọng Xuân Vĩnh với `buon`), ở cả `speak` lẫn `stream`.
 
 ### `--emotion-ref`
 - **Trộn cả `speaker_emb` của mẫu**, không chỉ ghép mã âm thanh (ở `v0.2.5` mẫu gần như không tác động đến cảm xúc). Mẫu là bản ghi có cảm xúc của chính người đang đọc: trộn 100%, cảm xúc truyền sang rõ. Mẫu của người khác: trộn 35%, giữ màu giọng `-v` nhưng cảm xúc hầu như không truyền sang.
-- **`--emotion-ref-weight <0–1|auto>`** (`emotion_ref_weight` / `emotionRefWeight`) để đặt tay tỷ lệ trộn. Tệp `.wav` làm mẫu cần `download --with-clone`; thiếu thì engine cảnh báo và chỉ dùng mã âm thanh.
+- **`--emotion-ref-weight <0–1|auto>`** (`emotion_ref_weight` / `emotionRefWeight`) để đặt tay tỷ lệ trộn; `auto` ghi rõ trong JSON / `worker` sẽ bỏ mức đặt ở lớp ngoài (mặc định server, `options` của request). Tệp `.wav` làm mẫu cần `download --with-clone`; thiếu thì engine cảnh báo và chỉ dùng mã âm thanh.
+- **Hai giọng preset khác tên luôn trộn ở mức 35%** khi để `auto` (trước đó cặp có embedding gần nhau như Hà My / Mai Chi bị trộn 100%, tức thay hẳn giọng `-v`).
 
 ### Sửa lỗi nhận diện ngữ cảnh (`--prosody auto`)
 - **Từ khoá khớp theo từ nguyên vẹn:** `của` không còn bị tính là thán từ `ủa` (trên 11.660 câu VIVOS, 1.545 câu bị gắn nhầm ngữ cảnh lời thoại vì lỗi này).
-- **Tông kinh dị không tự bật ở `auto`:** các cụm như `sau gáy`, `bóng đen`, `máu chảy` chỉ làm tối giọng khi dùng `--prosody expressive`, `--emotion kinh_di`, hoặc khi văn bản đã có tag `[kinh dị]` phía trước.
+- **Tông kinh dị không tự bật ở `auto`:** các cụm như `sau gáy`, `bóng đen`, `máu chảy` chỉ làm tối giọng khi dùng `--prosody expressive`, `--emotion kinh_di`, hoặc khi văn bản đã có tag `[kinh dị]` phía trước (kể cả tag đứng riêng một dòng); `[/emotion]` / `[bình thường]` kết thúc đoạn kinh dị.
+- **Lời thoại nhận theo cấu trúc câu:** cụm ngắn trong ngoặc kép giữa câu (`thị trường "đóng băng"`), chữ `này,` giữa câu và các cụm `quay lại`, `đừng đi` không còn bị tính là lời thoại; câu nói kéo dài nhiều câu trong một cặp `“…”` giữ nhãn lời thoại đến khi đóng ngoặc. Trên 2,9 triệu ký tự kiểm thử, phần văn bản bị gắn nhãn lời thoại giảm từ 18–21% xuống 6–8% với tin tức và từ 39% xuống 28% với truyện.
+- **Dấu lửng cuối câu dài (trên 12 từ) là liệt kê**, không còn bị đọc chậm kiểu trầm tư; `bỗng nhiên` và `kể từ đó` không còn là từ khoá trầm tư.
 - **`\[...]` đọc nguyên văn** một cụm trong ngoặc vuông trùng tên tag (`\[tin tức]`), thay vì bị nuốt thành tag.
 
 ### Khác
 - `vieneu g2p` in thêm `steer=<liều>` cho từng đoạn; `POST /v1/g2p` trả thêm `steer_dose`.
-- Studio cảm xúc: dựng lại 13 mẫu bị ảnh hưởng và thêm 4 mẫu `gian` (tổng 36 mẫu), kèm bảng số đo ở `docs/emotions/README.md`.
+- Studio cảm xúc: dựng lại 14 mẫu và thêm 4 mẫu `gian` (tổng 36 mẫu), kèm bảng số đo ở `docs/emotions/README.md`.
 
 ## [0.2.5] - 2026-12-21
 
