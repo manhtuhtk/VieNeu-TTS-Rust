@@ -4,6 +4,27 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [Chưa phát hành]
+
+### Cảm xúc do model tự sinh (🧪 thử nghiệm, họ `v3-Turbo`)
+- **`vui` / `buon` / `gap_gap` không còn là đổi tốc độ băng + EQ.** Engine dịch `speaker_emb` của giọng theo hướng cảm xúc (trung bình trên nhiều người nói của bộ ViSEC, CC-BY-4.0; `crates/vieneu-tts/src/emotion_steer.rs`) và để model tự đổi ngữ điệu. Đo trên 3 giọng × 2 seed, cùng một câu trung tính: arousal `0.60` (không cảm xúc) → `0.77` (`gian`), `0.69` (`gap_gap`), `0.65` (`vui`), `0.48` (`buon`); bản hậu kỳ của `v0.2.5` không làm đổi arousal. WER giữ ở 0, độ giống giọng giảm 0.03–0.06 điểm cosine, tốc độ render không đổi.
+- **Cảm xúc mới `gian`** (`--emotion gian`, tag `[giận]` / `[tức giận]` / `[giận dữ]`, alias `angry`). `gap_gap` dùng cùng hướng ở liều nhẹ hơn.
+- **`--emotion-strength <0–2>`** (`emotion_strength` / `emotionStrength` trên HTTP API và `worker`): mức cảm xúc, mặc định `1`; `0` cho kết quả trùng từng bit với lúc không đặt cảm xúc.
+- `ke_chuyen`, `thi_tham`, `kinh_di`, `trang_trong` và toàn bộ cảm xúc trên model `nano` giữ cách hậu kỳ của `v0.2.5`.
+
+### `--emotion-ref`
+- **Trộn cả `speaker_emb` của mẫu**, không chỉ ghép mã âm thanh (ở `v0.2.5` mẫu gần như không tác động đến cảm xúc). Mẫu là bản ghi có cảm xúc của chính người đang đọc: trộn 100%, cảm xúc truyền sang rõ. Mẫu của người khác: trộn 35%, giữ màu giọng `-v` nhưng cảm xúc hầu như không truyền sang.
+- **`--emotion-ref-weight <0–1|auto>`** (`emotion_ref_weight` / `emotionRefWeight`) để đặt tay tỷ lệ trộn. Tệp `.wav` làm mẫu cần `download --with-clone`; thiếu thì engine cảnh báo và chỉ dùng mã âm thanh.
+
+### Sửa lỗi nhận diện ngữ cảnh (`--prosody auto`)
+- **Từ khoá khớp theo từ nguyên vẹn:** `của` không còn bị tính là thán từ `ủa` (trên 11.660 câu VIVOS, 1.545 câu bị gắn nhầm ngữ cảnh lời thoại vì lỗi này).
+- **Tông kinh dị không tự bật ở `auto`:** các cụm như `sau gáy`, `bóng đen`, `máu chảy` chỉ làm tối giọng khi dùng `--prosody expressive`, `--emotion kinh_di`, hoặc khi văn bản đã có tag `[kinh dị]` phía trước.
+- **`\[...]` đọc nguyên văn** một cụm trong ngoặc vuông trùng tên tag (`\[tin tức]`), thay vì bị nuốt thành tag.
+
+### Khác
+- `vieneu g2p` in thêm `steer=<liều>` cho từng đoạn; `POST /v1/g2p` trả thêm `steer_dose`.
+- Studio cảm xúc: dựng lại 13 mẫu bị ảnh hưởng và thêm 4 mẫu `gian` (tổng 36 mẫu), kèm bảng số đo ở `docs/emotions/README.md`.
+
 ## [0.2.5] - 2026-12-21
 
 ### Cải thiện chất lượng âm thanh (Clean-Voice 48 kHz)
