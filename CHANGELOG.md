@@ -4,7 +4,7 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
-## [Chưa phát hành]
+## [0.2.6] - 2026-12-22
 
 ### Cảm xúc do model tự sinh (🧪 thử nghiệm, họ `v3-Turbo`)
 - **`vui` / `buon` / `gap_gap` không còn là đổi tốc độ băng + EQ.** Engine dịch `speaker_emb` của giọng theo hướng cảm xúc (trung bình trên nhiều người nói của bộ ViSEC — Thanh và cs., ICASSP 2024, CC-BY-4.0; `crates/vieneu-tts/src/emotion_steer.rs`) và để model tự đổi ngữ điệu. Đo trên 3 giọng × 2 seed, cùng một câu trung tính: arousal `0.60` (không cảm xúc) → `0.77` (`gian`), `0.69` (`gap_gap`), `0.65` (`vui`), `0.48` (`buon`); bản hậu kỳ của `v0.2.5` không làm đổi arousal. WER giữ ở 0, độ giống giọng giảm 0.03–0.06 điểm cosine, tốc độ render không đổi.

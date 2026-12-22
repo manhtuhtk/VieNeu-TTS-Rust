@@ -1,15 +1,15 @@
-# 🎭 Studio Ngữ cảnh & Cảm xúc `v0.2.5`
+# 🎭 Studio Ngữ cảnh & Cảm xúc `v0.2.6`
 
 > **🎧 Nghe đối chiếu trực tiếp A/B/C/D + bảng so sánh tương tác (WAV 48 kHz gốc không nén):** https://vuisme.github.io/VieNeu-TTS-Rust/emotions/
 >
 > Quay lại [README](../../README.md) · [Studio Tốc độ & Model v0.2.2](https://vuisme.github.io/VieNeu-TTS-Rust/) · [Benchmark CI đa OS](../bench/README.md)
 
 > [!NOTE]
-> **Phân biệt trạng thái tính năng ở `v0.2.5`:**
+> **Phân biệt trạng thái tính năng ở `v0.2.6`:**
 > - **Ngữ cảnh → Ngữ điệu (`--prosody auto` mặc định bật · `expressive` · `off`, `--style`)**: **Chính thức**, bật sẵn `auto` trên mọi lệnh CLI, HTTP API và `worker`.
 > - **Riêng Cảm xúc mở rộng (`--emotion`, `--emotion-ref`, tag `[vui]`/`[buồn]`/`[kinh dị]`/`[cười lạnh]`/…)**: **🧪 Đang thử nghiệm (Experimental)** và tiếp tục được tinh chỉnh.
 > - Toàn bộ **36 mẫu WAV 48 kHz** dưới đây chạy cùng cấu hình **Candle CPU FP32 (`base`)**, `--seed 42`, đạt chuẩn Clean-Voice (`On10 = 0.0000`, `Harsh ≤ -20.5 dB`).
-> - **18 mẫu dựng từ bản sau `v0.2.5` (chưa phát hành):** `*_02_vui`, `*_03_buon`, `*_05_gian`, `multi_*`, `emref_*`, `horror_02_*` và `hai_dang_01c_expressive` (tệp cũ của mẫu này không tái lập được bằng chính `v0.2.5`, nên dựng lại để lệnh ghi bên cạnh cho đúng tệp). Ở bản này `vui` / `buồn` / `giận` / `gấp gáp` do **model tự đổi ngữ điệu** (dịch `speaker_emb` theo hướng cảm xúc) thay cho đổi tốc độ băng + EQ, và `--emotion-ref` trộn cả embedding của mẫu. 18 mẫu còn lại giữ nguyên tệp của `v0.2.5`.
+> - **18 mẫu cập nhật ở `v0.2.6`:** `*_02_vui`, `*_03_buon`, `*_05_gian`, `multi_*`, `emref_*`, `horror_02_*` và `hai_dang_01c_expressive` (tệp cũ của mẫu này không tái lập được bằng chính `v0.2.5`, nên dựng lại để lệnh ghi bên cạnh cho đúng tệp). Ở bản này `vui` / `buồn` / `giận` / `gấp gáp` do **model tự đổi ngữ điệu** (dịch `speaker_emb` theo hướng cảm xúc) thay cho đổi tốc độ băng + EQ, và `--emotion-ref` trộn cả embedding của mẫu. 18 mẫu còn lại giữ nguyên tệp của `v0.2.5`.
 
 ## 📊 Bảng so sánh tổng quan các chế độ Ngữ cảnh & Cảm xúc
 
@@ -93,7 +93,7 @@ Chuyển liền mạch 5 trạng thái cảm xúc trong một lượt đọc (`[
 
 ---
 
-## 4. Số đo cảm xúc (bản sau `v0.2.5`)
+## 4. Số đo cảm xúc (`v0.2.6`)
 
 Cùng một câu trung tính (*"Hôm nay tôi vừa nhận được kết quả rồi. Mọi chuyện diễn ra đúng như những gì chúng ta đã dự đoán từ trước."*), `--prosody off`, 3 giọng (Hải Đăng, Trúc Ly, Thiện Minh) × 2 seed = 6 lượt mỗi dòng. *Arousal*: model `audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim`; *P(…)*: bộ phân loại 4 lớp huấn luyện trên ViSEC; *Giống giọng*: cosine `speaker_emb` so với giọng preset; WER (Whisper) bằng 0 ở mọi dòng.
 
@@ -112,4 +112,4 @@ Cùng một câu trung tính (*"Hôm nay tôi vừa nhận được kết quả 
 
 ---
 
-*36 mẫu: 18 mẫu tạo bằng `vieneu v0.2.5`, 18 mẫu tạo bằng bản sau `v0.2.5` (Candle / CPU / FP32 (48 kHz), `pnnbao-ump/VieNeu-TTS-v3-Turbo`).*
+*36 mẫu: 18 mẫu tạo bằng `vieneu v0.2.5` (không đổi ở `v0.2.6`), 18 mẫu tạo bằng `vieneu v0.2.6` (Candle / CPU / FP32 (48 kHz), `pnnbao-ump/VieNeu-TTS-v3-Turbo`).*
