@@ -26,3 +26,6 @@
 # Python bytecode (bench scripts)
 __pycache__/
 *.pyc
+
+# Gói triển khai (deploy/macos/package.sh)
+/dist/
