@@ -753,7 +753,8 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
     let dict = resolve_sea_g2p_dict(&home)
         .ok_or_else(|| "Không tìm thấy models/sea_g2p.bin (chạy `vieneu download`).".to_string())?;
     let g2p = SeaG2pPipeline::open(&dict)?;
-    let steer_emotions = !matches!(common.variant, ModelVariant::Nano);
+    // Same rule as the engine: v3-Nano (stock or a custom Nano folder) does not steer.
+    let steer_emotions = !common.variant.is_nano_path(&home);
     let planned = vieneu_tts::plan_prosody_chunks(
         &g2p,
         &text,
@@ -762,7 +763,7 @@ fn cmd_g2p(args: &[String]) -> Result<(), String> {
         common.params.prosody_mode,
         common.params.style_override,
         common.params.emotion_override,
-        steer_emotions,
+        steer_emotions.then_some(common.params.emotion_strength),
     );
     let ckpt = common.variant.resolve_checkpoint_dir(&home);
     let tok = [

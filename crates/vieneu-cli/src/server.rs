@@ -380,7 +380,8 @@ fn spawn_engine_worker(
                     } => {
                         let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).map(
                             |engine| {
-                                let steer_emotions = engine.steers_emotions();
+                                let steer_strength = engine.steer_strength(&params);
+                                let steer_emotions = steer_strength.is_some();
                                 let planned = vieneu_tts::plan_prosody_chunks(
                                     engine.g2p(),
                                     &text,
@@ -389,7 +390,7 @@ fn spawn_engine_worker(
                                     params.prosody_mode,
                                     params.style_override,
                                     params.emotion_override,
-                                    steer_emotions,
+                                    steer_strength,
                                 );
                                 planned
                                     .into_iter()
@@ -1096,6 +1097,14 @@ fn notice_headers(meta: &ServerMeta, req: &SynthOverrides, stream_buffered: bool
         out.push((
             HeaderName::from_static("x-vieneu-warning"),
             HeaderValue::from_static("steps/cfg/sway are only supported by the nano model; ignored"),
+        ));
+    }
+    if (req.emotion_strength.is_some() || req.emotion_ref_weight.is_some()) && meta.is_nano {
+        out.push((
+            HeaderName::from_static("x-vieneu-warning"),
+            HeaderValue::from_static(
+                "emotion_strength/emotion_ref_weight only apply to v3-Turbo; ignored (nano keeps post-processing emotions)",
+            ),
         ));
     }
     if stream_buffered {

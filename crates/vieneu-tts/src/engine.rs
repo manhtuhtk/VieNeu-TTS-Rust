@@ -1546,6 +1546,89 @@ fn edge_silence(wav: &[f32], sr: u32) -> (usize, usize) {
     (first * win, n_samp.saturating_sub((last_above + 1) * win))
 }
 
+/// Longest silent lead-in a steered chunk may keep, and what an over-long one is cut down to.
+const STEERED_LEAD_MAX_SECS: f64 = 0.30;
+const STEERED_LEAD_KEEP_SECS: f64 = 0.10;
+
+/// Cuts an over-long silence off the start of a chunk voiced with a moved speaker embedding.
+/// A few voices answer a steered emotion with most of a second of near-silence before the
+/// first word (Xuân Vĩnh with `buồn`); a normal lead-in passes through untouched, sample for
+/// sample. Works on a stream: feed pieces of any size to [`LeadGate::push`], then
+/// [`LeadGate::finish`].
+struct LeadGate {
+    win: usize,
+    keep: usize,
+    max_lead: usize,
+    thresh: f32,
+    /// Silence seen so far and still held back (at most `keep` once `max_lead` is passed).
+    held: Vec<f32>,
+    /// Samples not yet making up a whole window.
+    partial: Vec<f32>,
+    silent: usize,
+    open: bool,
+}
+
+impl LeadGate {
+    fn new(sr: u32) -> Self {
+        Self {
+            win: ((0.01 * sr as f64) as usize).max(1),
+            keep: (STEERED_LEAD_KEEP_SECS * sr as f64) as usize,
+            max_lead: (STEERED_LEAD_MAX_SECS * sr as f64) as usize,
+            thresh: 10.0f32.powf(EDGE_THRESH_DB / 20.0),
+            held: Vec::new(),
+            partial: Vec::new(),
+            silent: 0,
+            open: false,
+        }
+    }
+
+    fn push(&mut self, wav: &[f32]) -> Vec<f32> {
+        if self.open {
+            return wav.to_vec();
+        }
+        self.partial.extend_from_slice(wav);
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while !self.open && self.partial.len() - pos >= self.win {
+            let window = &self.partial[pos..pos + self.win];
+            pos += self.win;
+            let mean_abs = window.iter().map(|x| x.abs()).sum::<f32>() / self.win as f32;
+            if mean_abs > self.thresh {
+                out.append(&mut self.held);
+                out.extend_from_slice(window);
+                self.open = true;
+            } else {
+                self.held.extend_from_slice(window);
+                self.silent += self.win;
+                if self.silent > self.max_lead && self.held.len() > self.keep {
+                    let cut = self.held.len() - self.keep;
+                    self.held.drain(..cut);
+                }
+            }
+        }
+        self.partial.drain(..pos);
+        if self.open {
+            out.append(&mut self.partial);
+        }
+        out
+    }
+
+    /// Whatever is still held back when the chunk ends without ever getting loud.
+    fn finish(&mut self) -> Vec<f32> {
+        let mut out = std::mem::take(&mut self.held);
+        out.append(&mut self.partial);
+        self.open = true;
+        out
+    }
+
+    fn trim(wav: Vec<f32>, sr: u32) -> Vec<f32> {
+        let mut gate = Self::new(sr);
+        let mut out = gate.push(&wav);
+        out.extend(gate.finish());
+        out
+    }
+}
+
 fn pause_pad_samples(prev_wav: &[f32], next_wav: &[f32], sr: u32, pause_s: f64) -> usize {
     let (lead_prev, mut tail) = edge_silence(prev_wav, sr);
     if lead_prev == prev_wav.len() {
@@ -3113,6 +3196,9 @@ pub struct VieNeuEngine {
     emotion_ref_cache_order: VecDeque<String>,
     emotion_ref_cache: HashMap<String, EmotionReference>,
     last_raw_ref_emb: Option<Vec<f32>>,
+    /// Set while a chunk is voiced with an embedding moved by emotion steering or an
+    /// `--emotion-ref` blend: that embedding, which is also the speaker-similarity rerank target.
+    rerank_target: Option<Vec<f32>>,
 }
 
 impl VieNeuEngine {
@@ -3249,6 +3335,7 @@ impl VieNeuEngine {
                 emotion_ref_cache_order: VecDeque::new(),
                 emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
+                rerank_target: None,
             });
         }
 
@@ -3467,6 +3554,7 @@ impl VieNeuEngine {
                 emotion_ref_cache_order: VecDeque::new(),
                 emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
+                rerank_target: None,
             });
         }
 
@@ -3592,6 +3680,7 @@ impl VieNeuEngine {
             emotion_ref_cache_order: VecDeque::new(),
             emotion_ref_cache: HashMap::new(),
             last_raw_ref_emb: None,
+            rerank_target: None,
         })
     }
 
@@ -4952,6 +5041,12 @@ impl VieNeuEngine {
             }
         };
 
+        // Without its embedding the reference is only half resolved (the speaker encoder is not
+        // installed, or failed this once): leave it out of the cache so a long-running server
+        // picks the embedding up as soon as the encoder is there.
+        if result.codes.is_some() && result.speaker_emb.is_none() {
+            return Ok(result);
+        }
         self.emotion_ref_cache
             .insert(cache_key.clone(), result.clone());
         self.emotion_ref_cache_order.push_back(cache_key);
@@ -5168,9 +5263,20 @@ impl VieNeuEngine {
         if frames.is_empty() {
             return Ok(Vec::new());
         }
+        // A chunk voiced with a moved embedding (steered emotion, emotion-ref blend) that never
+        // reaches end-of-speech has either run on past its text or stalled before it; the
+        // syllable-based check below only looks at very short chunks, so flag it here and let
+        // the retries look for a take that ends by itself.
+        let moved_emb = self.rerank_target.is_some();
+        let assess = |wav: &[f32], n_frames: usize| {
+            let mut eval = babble_suspect(wav, VOICE_SAMPLE_RATE, phonemes, cap, min_frames, n_frames);
+            if moved_emb && params.frame_cap && n_frames >= cap.saturating_sub(1) {
+                eval.suspect = true;
+            }
+            eval
+        };
         let mut best_wav = self.decode_codes_full(&frames)?;
-        let mut best_eval =
-            babble_suspect(&best_wav, VOICE_SAMPLE_RATE, phonemes, cap, min_frames, frames.len());
+        let mut best_eval = assess(&best_wav, frames.len());
         if params.babble_retries > 0 && params.frame_cap {
             let mut tries = 0usize;
             while best_eval.suspect && tries < params.babble_retries {
@@ -5188,8 +5294,7 @@ impl VieNeuEngine {
                     continue;
                 }
                 let w2 = self.decode_codes_full(&f2)?;
-                let cand =
-                    babble_suspect(&w2, VOICE_SAMPLE_RATE, phonemes, cap, min_frames, f2.len());
+                let cand = assess(&w2, f2.len());
                 if babble_prefer(cand, best_eval) {
                     best_wav = w2;
                     best_eval = cand;
@@ -5199,9 +5304,12 @@ impl VieNeuEngine {
         // Best-of-4 SECS speaker-similarity reranking at natural temperature scored directly
         // against the original reference speaker embedding (`raw_ref_emb`).
         if is_cloning && cap <= 240 && !best_eval.suspect {
+            // Scored against the clone's reference, except when this chunk is voiced with a
+            // moved embedding: the neutral reference would then favour the least emotional take.
             let target_emb: Vec<f32> = self
-                .last_raw_ref_emb
+                .rerank_target
                 .clone()
+                .or_else(|| self.last_raw_ref_emb.clone())
                 .unwrap_or_else(|| speaker_emb.to_vec());
             let mut best_sim = self
                 .ensure_speaker_encoder()
@@ -5245,6 +5353,9 @@ impl VieNeuEngine {
                     }
                 }
             }
+        }
+        if moved_emb {
+            best_wav = LeadGate::trim(best_wav, VOICE_SAMPLE_RATE);
         }
         micro_fade_in(&mut best_wav, VOICE_SAMPLE_RATE);
         Ok(best_wav)
@@ -5297,8 +5408,39 @@ impl VieNeuEngine {
 
     /// `true` when span emotions are voiced by steering the speaker embedding (v3-Turbo).
     /// v3-Nano has its own embedding space with no measured emotion directions.
+    ///
+    /// A custom checkpoint without a 192-d speaker embedding cannot be steered either, so its
+    /// emotions keep the post-processing profiles.
     pub fn steers_emotions(&self) -> bool {
         !matches!(self.core, EngineCore::OnnxNano { .. })
+            && self.cfg.use_speaker_embedding
+            && self.heads.spk_dim == crate::emotion_steer::EMB_DIM
+    }
+
+    /// Says once that the steering knobs do nothing on a model that does not steer.
+    fn note_unsteered_knobs(&self, params: &SynthParams) {
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let set = params.emotion_strength != SynthParams::default().emotion_strength
+            || params.emotion_ref_weight.is_some();
+        if set && !self.steers_emotions() && !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[emotion] --emotion-strength / --emotion-ref-weight chỉ có tác dụng trên v3-Turbo; model này vẫn dùng hậu kỳ cho vui / buồn / giận / gấp gáp."
+            );
+        }
+    }
+
+    /// What the prosody planner needs to know about steering: `Some(emotion_strength)` when
+    /// this model steers emotions, `None` when it does not.
+    pub fn steer_strength(&self, params: &SynthParams) -> Option<f32> {
+        self.steers_emotions().then_some(params.emotion_strength)
+    }
+
+    /// Name of the built-in voice whose stored embedding is exactly `emb`.
+    fn preset_name_of(&self, emb: &[f32]) -> Option<&str> {
+        self.presets
+            .iter()
+            .find(|(_, preset)| preset.speaker_emb.as_slice() == emb)
+            .map(|(name, _)| name.as_str())
     }
 
     /// The speaker embedding the whole request is voiced with: the active voice's, blended
@@ -5326,13 +5468,30 @@ impl VieNeuEngine {
             return Cow::Borrowed(speaker_emb);
         }
         let similarity = crate::emotion_steer::cosine(speaker_emb, ref_emb);
-        let weight = params
-            .emotion_ref_weight
-            .unwrap_or_else(|| crate::emotion_steer::auto_ref_weight(speaker_emb, ref_emb));
+        // Two different built-in voices are two different people however close their
+        // embeddings are (Hà My / Mai Chi: 0.64), so the automatic weight stays at the
+        // cross-speaker level and the voice asked for with `-v` is kept.
+        let different_presets = matches!(
+            (self.preset_name_of(speaker_emb), self.preset_name_of(ref_emb)),
+            (Some(voice), Some(reference)) if voice != reference
+        );
+        let weight = params.emotion_ref_weight.unwrap_or_else(|| {
+            let auto = crate::emotion_steer::auto_ref_weight(speaker_emb, ref_emb);
+            if different_presets {
+                auto.min(crate::emotion_steer::CROSS_SPEAKER_REF_WEIGHT)
+            } else {
+                auto
+            }
+        });
         eprintln!(
-            "[emotion-ref] Trộn {:.0}% embedding của mẫu vào giọng đang dùng (độ giống giữa hai giọng: {:.2}).",
+            "[emotion-ref] Trộn {:.0}% embedding của mẫu vào giọng đang dùng (độ giống giữa hai giọng: {:.2}{}).",
             weight * 100.0,
-            similarity
+            similarity,
+            if different_presets && params.emotion_ref_weight.is_none() {
+                "; hai giọng dựng sẵn khác nhau nên chỉ trộn nhẹ, đặt --emotion-ref-weight để trộn nhiều hơn"
+            } else {
+                ""
+            }
         );
         if weight <= 0.0 {
             return Cow::Borrowed(speaker_emb);
@@ -5351,6 +5510,8 @@ impl VieNeuEngine {
         is_cloning: bool,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
+        self.note_unsteered_knobs(params);
+        self.rerank_target = None;
         let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
         let planned = crate::prosody::plan_prosody_chunks(
             &self.g2p,
@@ -5360,7 +5521,7 @@ impl VieNeuEngine {
             params.prosody_mode,
             params.style_override,
             params.emotion_override,
-            self.steers_emotions(),
+            self.steer_strength(params),
         );
         if planned.is_empty() {
             return Ok(Vec::new());
@@ -5434,7 +5595,10 @@ impl VieNeuEngine {
                 pc.emotion,
                 params.emotion_strength,
             );
-            let raw_w = self.infer_phoneme_chunk_with_style(
+            let moved = matches!(voice_emb, std::borrow::Cow::Owned(_))
+                || matches!(chunk_emb, std::borrow::Cow::Owned(_));
+            self.rerank_target = moved.then(|| chunk_emb.to_vec());
+            let chunk_result = self.infer_phoneme_chunk_with_style(
                 &ph,
                 &chunk_emb,
                 ref_codes,
@@ -5442,7 +5606,9 @@ impl VieNeuEngine {
                 &chunk_params,
                 is_cloning,
                 rng,
-            )?;
+            );
+            self.rerank_target = None;
+            let raw_w = chunk_result?;
             let var_w = crate::prosody::varispeed_sinc(&raw_w, pc.varispeed);
             let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
             let mut w = crate::wsola::time_stretch_wsola(&var_w, sr, chunk_speed);
@@ -5482,6 +5648,8 @@ impl VieNeuEngine {
     where
         F: FnMut(&[f32]) -> Result<(), String>,
     {
+        self.note_unsteered_knobs(params);
+        self.rerank_target = None;
         let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
         let planned = crate::prosody::plan_prosody_chunks(
             &self.g2p,
@@ -5491,7 +5659,7 @@ impl VieNeuEngine {
             params.prosody_mode,
             params.style_override,
             params.emotion_override,
-            self.steers_emotions(),
+            self.steer_strength(params),
         );
         if planned.is_empty() {
             return Ok(());
@@ -5588,7 +5756,12 @@ impl VieNeuEngine {
                 params.emotion_strength,
             );
 
+            let moved = matches!(voice_emb, std::borrow::Cow::Owned(_))
+                || matches!(chunk_emb, std::borrow::Cow::Owned(_));
+            self.rerank_target = moved.then(|| chunk_emb.to_vec());
+
             let mut first_in_chunk = true;
+            let mut lead_gate = moved.then(|| LeadGate::new(sr));
             let mut varispeeder = crate::prosody::VarispeedStream::new(pc.varispeed);
             let mut stretcher = crate::wsola::WsolaStream::new(sr, chunk_speed);
             let mut shaper = crate::prosody::AcousticShaper::new(sr, pc.acoustic);
@@ -5596,17 +5769,28 @@ impl VieNeuEngine {
                 let is_end = raw.is_none();
                 let mut sub = match raw {
                     Some(v) if !v.is_empty() => {
+                        let v = match lead_gate.as_mut() {
+                            Some(gate) => gate.push(&v),
+                            None => v,
+                        };
+                        if v.is_empty() {
+                            return Ok(0);
+                        }
                         let v_var = varispeeder.push(&v);
                         stretcher.push(&v_var)
                     }
                     Some(_) => return Ok(0),
                     None => {
-                        let v_var = varispeeder.finish();
-                        let mut out = if v_var.is_empty() {
+                        let held = lead_gate.as_mut().map(LeadGate::finish).unwrap_or_default();
+                        let mut out = if held.is_empty() {
                             Vec::new()
                         } else {
-                            stretcher.push(&v_var)
+                            stretcher.push(&varispeeder.push(&held))
                         };
+                        let v_var = varispeeder.finish();
+                        if !v_var.is_empty() {
+                            out.extend_from_slice(&stretcher.push(&v_var));
+                        }
                         out.extend_from_slice(&stretcher.finish());
                         out
                     }
@@ -7843,6 +8027,36 @@ mod tests {
 
     fn workspace_home() -> PathBuf {
         resolve_home(None)
+    }
+
+    #[test]
+    fn lead_gate_trims_only_an_overlong_silent_lead_in() {
+        let sr = 48_000u32;
+        let quiet = |secs: f64| vec![0.001f32; (secs * sr as f64) as usize];
+        let loud = |secs: f64| vec![0.2f32; (secs * sr as f64) as usize];
+
+        // A normal lead-in passes through sample for sample.
+        let normal: Vec<f32> = [quiet(0.12), loud(0.5)].concat();
+        assert_eq!(LeadGate::trim(normal.clone(), sr), normal);
+
+        // 0.8 s of silence before the first word is cut down to 0.10 s.
+        let stalled: Vec<f32> = [quiet(0.8), loud(0.5)].concat();
+        let trimmed = LeadGate::trim(stalled.clone(), sr);
+        assert_eq!(trimmed.len(), (0.6 * sr as f64) as usize);
+        assert!(trimmed[..4_800].iter().all(|v| *v == 0.001));
+        assert!(trimmed[4_800..].iter().all(|v| *v == 0.2));
+
+        // Fed in uneven pieces it gives the same samples as in one go.
+        let mut gate = LeadGate::new(sr);
+        let mut streamed = Vec::new();
+        for piece in stalled.chunks(1_777) {
+            streamed.extend(gate.push(piece));
+        }
+        streamed.extend(gate.finish());
+        assert_eq!(streamed, trimmed);
+
+        // A chunk that never gets loud is not lost.
+        assert!(!LeadGate::trim(quiet(0.2), sr).is_empty());
     }
 
     #[test]

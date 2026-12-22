@@ -112,10 +112,46 @@ pub struct SynthOverrides {
     #[serde(alias = "emotionRef")]
     pub emotion_ref: Option<String>,
     /// [Experimental] Share of the emotion reference's speaker embedding in that blend
-    /// (0–1). Unset = automatic: 1.0 for a reference of the same speaker, down to 0.35 for
-    /// a different speaker.
-    #[serde(alias = "emotionRefWeight")]
-    pub emotion_ref_weight: Option<f32>,
+    /// (0–1), or `auto`: 1.0 for a reference of the same speaker, down to 0.35 for a
+    /// different speaker. `auto` is also what applies when nothing sets a weight; saying it
+    /// explicitly replaces a weight set by an outer layer (server default, request options).
+    #[serde(alias = "emotionRefWeight", deserialize_with = "de_ref_weight")]
+    pub emotion_ref_weight: Option<RefWeight>,
+}
+
+/// How much of the `--emotion-ref` speaker embedding to blend in, as a caller asked for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RefWeight {
+    /// Choose from how alike the two voices are.
+    Auto,
+    Fixed(f32),
+}
+
+impl RefWeight {
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        raw.parse::<f32>().ok().map(Self::Fixed)
+    }
+}
+
+/// A weight given as a number, or as the word `auto`. JSON `null` leaves it unset.
+fn de_ref_weight<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<RefWeight>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Num(f32),
+        Text(String),
+    }
+    match Option::<Raw>::deserialize(de)? {
+        None => Ok(None),
+        Some(Raw::Num(v)) => Ok(Some(RefWeight::Fixed(v))),
+        Some(Raw::Text(t)) => RefWeight::parse(&t).map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!("emotion_ref_weight phải là số 0–1 hoặc \"auto\" (nhận `{t}`)"))
+        }),
+    }
 }
 
 /// Ranges of the numeric knobs (inclusive). Single source for every front-end.
@@ -226,8 +262,10 @@ impl SynthOverrides {
         if let Some(ref v) = self.emotion_ref {
             p.emotion_ref = normalize_emotion_ref_str(v);
         }
-        if let Some(v) = self.emotion_ref_weight {
-            p.emotion_ref_weight = Some(clamp_f(v, range::EMOTION_REF_WEIGHT));
+        match self.emotion_ref_weight {
+            Some(RefWeight::Fixed(v)) => p.emotion_ref_weight = Some(clamp_f(v, range::EMOTION_REF_WEIGHT)),
+            Some(RefWeight::Auto) => p.emotion_ref_weight = None,
+            None => {}
         }
         p
     }
@@ -290,12 +328,8 @@ impl SynthOverrides {
             "emotion_strength" | "emotionStrength" => float!(emotion_strength),
             "emotion_ref" | "emotionRef" => self.emotion_ref = Some(v.to_string()),
             "emotion_ref_weight" | "emotionRefWeight" => {
-                // `auto` keeps the automatic weight (same speaker 1.0 … other speaker 0.35).
-                if v.eq_ignore_ascii_case("auto") {
-                    self.emotion_ref_weight = None;
-                } else {
-                    float!(emotion_ref_weight);
-                }
+                // `auto` = automatic weight (same speaker 1.0 … other speaker 0.35).
+                self.emotion_ref_weight = Some(RefWeight::parse(v).ok_or_else(|| num_err("số thực hoặc `auto`"))?);
             }
             _ => return Ok(false),
         }
@@ -380,6 +414,21 @@ mod tests {
         let p = merged.apply(&base);
         assert!((p.emotion_strength - 0.5).abs() < 1e-6);
         assert_eq!(p.emotion_ref_weight, Some(0.2));
+
+        let auto: SynthOverrides = serde_json::from_str(r#"{"emotionRefWeight": "auto"}"#).unwrap();
+        assert_eq!(auto.emotion_ref_weight, Some(RefWeight::Auto));
+        let null: SynthOverrides = serde_json::from_str(r#"{"emotion_ref_weight": null}"#).unwrap();
+        assert_eq!(null.emotion_ref_weight, None);
+        assert!(serde_json::from_str::<SynthOverrides>(r#"{"emotion_ref_weight": "nhiều"}"#).is_err());
+
+        // An explicit `auto` replaces a weight set by an outer layer; leaving it out does not.
+        let mut layered = SynthOverrides::default();
+        layered.set_from_str("emotion_ref_weight", "0.8").unwrap();
+        let mut keep = layered.clone();
+        keep.merge(&null);
+        assert_eq!(keep.apply(&base).emotion_ref_weight, Some(0.8));
+        layered.merge(&auto);
+        assert_eq!(layered.apply(&base).emotion_ref_weight, None);
     }
 
     #[test]

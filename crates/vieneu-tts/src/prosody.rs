@@ -552,19 +552,62 @@ fn contains_marker(low: &str, marker: &str) -> bool {
     false
 }
 
+/// Longest quoted phrase (in words) still treated as a quoted *term* rather than speech.
+const QUOTED_TERM_MAX_WORDS: usize = 6;
+
+/// True when a quoted span reads as a term dropped into a clause (`thị trường "đóng băng"`,
+/// `chương trình “Vì ai đó cần bạn”`) rather than something a person says: it is short, has no
+/// sentence punctuation of its own, and follows a word directly instead of a speech lead-in
+/// such as `nói:` or a comma.
+fn is_quoted_term(before: &str, inner: &str) -> bool {
+    let inner = inner.trim();
+    let Some(last) = inner.chars().next_back() else {
+        return true;
+    };
+    if matches!(last, '.' | ',' | '!' | '?' | '…') || inner.split_whitespace().count() > QUOTED_TERM_MAX_WORDS {
+        return false;
+    }
+    before.trim_end().chars().next_back().is_some_and(char::is_alphanumeric)
+}
+
+/// True when the sentence carries quoted speech: an opening quote that is still open at the end
+/// of the sentence, or a closed `“…”` / `"…"` span that is not just a quoted term.
+fn has_spoken_quote(t: &str) -> bool {
+    let mut rest = t;
+    let mut consumed = 0usize;
+    loop {
+        let Some(open_rel) = rest.find(['“', '"']) else {
+            return false;
+        };
+        let open_ch = rest[open_rel..].chars().next().unwrap_or('"');
+        let close_ch = if open_ch == '“' { '”' } else { '"' };
+        let inner_start = open_rel + open_ch.len_utf8();
+        let Some(close_rel) = rest[inner_start..].find(close_ch) else {
+            // Unclosed: a curly opener always starts speech that runs past this sentence; a lone
+            // straight quote only counts at the very start (`"Đi thôi.`), as before.
+            return open_ch == '“' || consumed + open_rel == 0;
+        };
+        let inner = &rest[inner_start..inner_start + close_rel];
+        if !is_quoted_term(&t[..consumed + open_rel], inner) {
+            return true;
+        }
+        let next = inner_start + close_rel + close_ch.len_utf8();
+        consumed += next;
+        rest = &rest[next..];
+    }
+}
+
 fn is_dialogue_sentence(raw: &str) -> bool {
     let t = raw.trim();
-    if t.starts_with('—')
-        || t.starts_with('–')
-        || t.starts_with("- ")
-        || t.starts_with('"')
-        || t.starts_with('“')
-        || t.contains("“")
-        || (t.matches('"').count() >= 2)
-    {
+    if t.starts_with('—') || t.starts_with('–') || t.starts_with("- ") || has_spoken_quote(t) {
         return true;
     }
     let low = t.to_lowercase();
+    // `này,` only calls someone at the start of a sentence (`Này, lấy giùm tôi ly nước.`);
+    // anywhere else it is the demonstrative (`trong trường hợp này, …`).
+    if low.starts_with("này,") {
+        return true;
+    }
     const DIALOGUE_MARKERS: &[&str] = &[
         "trời ơi",
         "ôi trời",
@@ -576,10 +619,7 @@ fn is_dialogue_sentence(raw: &str) -> bool {
         "nhỉ",
         "cơ mà",
         "thôi nào",
-        "đừng đi",
-        "quay lại",
         "nghe này",
-        "này,",
         "anh ơi",
         "em ơi",
         "bạn ơi",
@@ -626,8 +666,17 @@ fn is_data_news_sentence(raw: &str) -> bool {
     NEWS_MARKERS.iter().any(|m| contains_marker(&low, m))
 }
 
+/// Longest sentence (in words) whose trailing `…` is read as a thought trailing off. Longer
+/// ones are almost always lists ending in "and so on" (`nông sản, lâm sản, khoáng sản...`).
+const TRAILING_OFF_MAX_WORDS: usize = 12;
+
+/// A trailing ellipsis that marks hesitation or a thought left hanging, not the end of a list.
+fn is_trailing_off(raw: &str) -> bool {
+    has_trailing_ellipsis(raw) && raw.split_whitespace().count() <= TRAILING_OFF_MAX_WORDS
+}
+
 fn is_reflective_story_sentence(raw: &str) -> bool {
-    if has_trailing_ellipsis(raw) {
+    if is_trailing_off(raw) {
         return true;
     }
     let low = raw.to_lowercase();
@@ -642,7 +691,6 @@ fn is_reflective_story_sentence(raw: &str) -> bool {
         "ngày xưa",
         "năm ấy",
         "hôm ấy",
-        "bỗng nhiên",
         "chợt nhận ra",
         "xa xăm",
         "hoài niệm",
@@ -650,7 +698,6 @@ fn is_reflective_story_sentence(raw: &str) -> bool {
         "nghẹn ngào",
         "lặng người",
         "thì thầm",
-        "kể từ đó",
         "từ thuở",
         "gió lạnh",
         "mưa rơi",
@@ -702,7 +749,7 @@ fn classify_sentence_context(raw: &str, allow_horror: bool) -> ContextKind {
         .trim_end_matches(|c| matches!(c, '"' | '\'' | '”' | '’' | ')' | '»'));
     let ends_q = trimmed.ends_with('?');
     let ends_e = trimmed.ends_with('!');
-    let is_ellipsis = has_trailing_ellipsis(raw);
+    let is_ellipsis = is_trailing_off(raw);
 
     if is_data_news_sentence(raw) && !ends_e {
         return ContextKind::DataNews;
@@ -728,16 +775,42 @@ fn classify_sentence_context(raw: &str, allow_horror: bool) -> ContextKind {
     ContextKind::Neutral
 }
 
-fn classify_raw_boundary(raw: &str, next_raw: Option<&str>) -> RawBoundary {
+/// How many sentences an opening `“` may stay open before it is treated as a stray mark.
+const MAX_QUOTE_CARRY_SENTENCES: usize = 6;
+
+/// Marks the sentences that start inside a `“…”` quote opened by an earlier sentence of the
+/// same run. The sentence splitter keeps a balanced quote in one piece, so this only matters
+/// when a paragraph's quotes do not balance and it falls back to splitting at every full stop:
+/// without it the second sentence of a spoken line reads as narration and gets a turn pause.
+fn sentences_inside_open_quote(sents: &[String]) -> Vec<bool> {
+    let mut inside = vec![false; sents.len()];
+    let mut open = 0usize;
+    let mut carried = 0usize;
+    for (i, sent) in sents.iter().enumerate() {
+        if open > 0 {
+            if carried < MAX_QUOTE_CARRY_SENTENCES {
+                inside[i] = true;
+                carried += 1;
+            } else {
+                open = 0;
+            }
+        }
+        open = (open + sent.matches('“').count()).saturating_sub(sent.matches('”').count());
+        if open == 0 {
+            carried = 0;
+        }
+    }
+    inside
+}
+
+fn classify_raw_boundary(raw: &str, cur_diag: bool, next_diag: Option<bool>) -> RawBoundary {
     if has_trailing_ellipsis(raw) {
         return RawBoundary::Ellipsis;
     }
     let trimmed = raw
         .trim_end()
         .trim_end_matches(|c| matches!(c, '"' | '\'' | '”' | '’' | ')' | '»'));
-    let cur_diag = is_dialogue_sentence(raw);
-    let next_diag = next_raw.map(is_dialogue_sentence).unwrap_or(false);
-    if cur_diag != next_diag && next_raw.is_some() {
+    if next_diag.is_some_and(|next| next != cur_diag) {
         return RawBoundary::DialogueTurn;
     }
     match trimmed.chars().last() {
@@ -756,9 +829,14 @@ struct SpanRun {
     span_emotion: SpanEmotion,
     forced_acoustic: Option<AcousticProfile>,
     explicit_pause_after: Option<f64>,
+    /// An explicit reset tag (`[/emotion]`, `[bình thường]`) stands right before this run.
+    after_reset: bool,
 }
 
-fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<SpanRun> {
+/// Splits a paragraph at its tags. The second value is the last `[kinh dị]` or reset tag when
+/// no text follows it in this paragraph (a tag on a line of its own), so that it still arms
+/// or disarms keyword horror for the paragraphs that follow.
+fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> (Vec<SpanRun>, Option<SpanEmotion>) {
     static TAG_RE: OnceLock<Regex> = OnceLock::new();
     let re = TAG_RE.get_or_init(|| Regex::new(r"\\?\[[^\]]+\]|<\|emotion_\d+\|>").unwrap());
 
@@ -779,6 +857,7 @@ fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<Span
                 span_emotion: cur_emotion,
                 forced_acoustic: cur_forced_acoustic.take(),
                 explicit_pause_after: pause_after,
+                after_reset: false,
             });
             cur_text.clear();
         } else if let Some(p) = pause_after {
@@ -788,6 +867,8 @@ fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<Span
         }
     };
 
+    // Horror and reset tags with `runs.len()` at that point = index of the run that follows.
+    let mut marks: Vec<(usize, SpanEmotion)> = Vec::new();
     let mut last = 0usize;
     for m in re.find_iter(para) {
         let before = &para[last..m.start()];
@@ -879,6 +960,9 @@ fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<Span
                     None,
                 );
                 cur_emotion = new_span;
+                if matches!(new_span, SpanEmotion::Neutral | SpanEmotion::Horror) {
+                    marks.push((runs.len(), new_span));
+                }
             }
         }
         last = m.end();
@@ -891,7 +975,15 @@ fn split_paragraph_by_tags(para: &str, initial_emotion: SpanEmotion) -> Vec<Span
         &mut cur_forced_acoustic,
         None,
     );
-    runs
+    let mut trailing = None;
+    for (idx, span) in marks {
+        match runs.get_mut(idx) {
+            // A horror tag followed by text needs no mark: its run is a horror span.
+            Some(run) => run.after_reset = span == SpanEmotion::Neutral,
+            None => trailing = Some(span),
+        }
+    }
+    (runs, trailing)
 }
 
 fn strip_leading_dialogue_marker(raw: &str) -> &str {
@@ -1109,9 +1201,11 @@ fn span_profile(
 
 /// Plans context-aware prosody chunks for `text`.
 ///
-/// `steer_emotions` says whether the engine will voice `vui` / `buồn` / `giận` / `gấp gáp`
-/// by steering the speaker embedding (v3-Turbo); pass `false` for v3-Nano so those emotions
-/// keep their post-processing profile.
+/// `steer_strength` is `Some(emotion_strength)` when the engine voices `vui` / `buồn` / `giận`
+/// / `gấp gáp` by steering the speaker embedding (v3-Turbo), and `None` for v3-Nano so those
+/// emotions keep their post-processing profile. A strength of 0 (or less) turns the steered
+/// emotions off altogether: they are planned as neutral text, so the result is the same as
+/// when no emotion was asked for.
 pub fn plan_prosody_chunks(
     g2p: &SeaG2pPipeline,
     text: &str,
@@ -1120,8 +1214,18 @@ pub fn plan_prosody_chunks(
     mode: ProsodyMode,
     style_override: StyleChoice,
     emotion_override: SpanEmotion,
-    steer_emotions: bool,
+    steer_strength: Option<f32>,
 ) -> Vec<ProsodyChunk> {
+    let steer_emotions = steer_strength.is_some();
+    let steering_off = steer_strength.is_some_and(|s| !(s > 0.0));
+    let mute = |emotion: SpanEmotion| {
+        if steering_off && crate::emotion_steer::is_steered(emotion) {
+            SpanEmotion::Neutral
+        } else {
+            emotion
+        }
+    };
+    let emotion_override = mute(emotion_override);
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -1160,14 +1264,30 @@ pub fn plan_prosody_chunks(
     // A span tag ends with its paragraph, so a horror story tagged `[kinh dị]` once relies on
     // the horror keywords to stay dark in the paragraphs that follow. Untagged text in `auto`
     // never arms this, which keeps ordinary prose from being read as a ghost story.
-    let mut horror_armed = expressive || emotion_override == SpanEmotion::Horror;
+    // An explicit `[/emotion]` / `[bình thường]` ends the horror story again.
+    let horror_default = expressive || emotion_override == SpanEmotion::Horror;
+    let mut horror_armed = horror_default;
+    // Tag standing alone at the end of the previous paragraph.
+    let mut carried_tag: Option<SpanEmotion> = None;
 
     for (pi, para) in paragraphs.iter().enumerate() {
         let is_last_para = pi + 1 == paragraphs.len();
-        let runs = split_paragraph_by_tags(para, emotion_override);
+        let (mut runs, trailing_tag) = split_paragraph_by_tags(para, emotion_override);
+        match carried_tag.take() {
+            Some(SpanEmotion::Horror) => horror_armed = true,
+            Some(_) => horror_armed = horror_default,
+            None => {}
+        }
+        carried_tag = trailing_tag;
+        for run in &mut runs {
+            run.span_emotion = mute(run.span_emotion);
+        }
 
         for (ri, run) in runs.iter().enumerate() {
             let is_last_run = ri + 1 == runs.len();
+            if run.after_reset {
+                horror_armed = horror_default;
+            }
             if run.span_emotion == SpanEmotion::Horror {
                 horror_armed = true;
             }
@@ -1176,12 +1296,21 @@ pub fn plan_prosody_chunks(
                 continue;
             }
 
+            let in_open_quote = if auto_ctx {
+                sentences_inside_open_quote(&sents)
+            } else {
+                Vec::new()
+            };
+            let spoken = |i: usize| in_open_quote[i] || is_dialogue_sentence(&sents[i]);
+
             for (si, raw_sent) in sents.iter().enumerate() {
                 let is_last_sent = si + 1 == sents.len();
-                let next_sent = sents.get(si + 1).map(String::as_str);
 
                 let ctx = if auto_ctx {
-                    classify_sentence_context(raw_sent, horror_armed)
+                    match classify_sentence_context(raw_sent, horror_armed) {
+                        ContextKind::Neutral if in_open_quote[si] => ContextKind::Dialogue,
+                        other => other,
+                    }
                 } else {
                     ContextKind::Neutral
                 };
@@ -1293,8 +1422,11 @@ pub fn plan_prosody_chunks(
                     )
                 };
 
+                // A `[suỵt]` cue colours a neutral run only; a steered emotion keeps its own voice
+                // (as the post-processing emotions always did) instead of being muffled whole.
+                let steered_run = steer_emotions && crate::emotion_steer::is_steered(run.span_emotion);
                 if let Some(forced_ac) = run.forced_acoustic {
-                    if acoustic == AcousticProfile::Neutral {
+                    if acoustic == AcousticProfile::Neutral && !steered_run {
                         acoustic = forced_ac;
                     }
                 }
@@ -1305,7 +1437,7 @@ pub fn plan_prosody_chunks(
                 let raw_bound = if is_last_sent && is_last_run && !is_last_para {
                     RawBoundary::Paragraph
                 } else if auto_ctx {
-                    classify_raw_boundary(raw_sent, next_sent)
+                    classify_raw_boundary(raw_sent, spoken(si), (!is_last_sent).then(|| spoken(si + 1)))
                 } else {
                     RawBoundary::Sentence
                 };
@@ -2138,6 +2270,59 @@ mod tests {
     }
 
     #[test]
+    fn quoted_terms_are_not_dialogue() {
+        for narration in [
+            "Thị trường trái phiếu \"đóng băng\" khiến doanh nghiệp gặp khó.",
+            "Chương trình “Vì ai đó cần bạn” góp phần xây dựng văn hóa giao thông.",
+            "Trong trường hợp này, bệnh nhân cần nhập viện ngay.",
+            "Anh quay lại bàn làm việc và tiếp tục xem tin tức.",
+        ] {
+            assert_eq!(classify_sentence_context(narration, false), ContextKind::Neutral, "{narration}");
+        }
+        for speech in [
+            "Bác sĩ Tuệ nói: \"Lực lượng mỏng, các ca bệnh lại ngày một nhiều\".",
+            "Tước Nhi kinh ngạc: “Ôi trời”.",
+            "\"Ừ\" anh gật đầu rồi bước đi.",
+            "Cô khẽ đáp, “Em biết rồi.”",
+            "Ông cho biết \"việc mở khóa nguồn tài chính xanh là một thách thức chính ở Việt Nam\".",
+            "Anh mỉm cười: “Em càng ngày càng đáng yêu.",
+            "Này, lấy giùm tôi ly nước đi.",
+        ] {
+            assert_eq!(classify_sentence_context(speech, false), ContextKind::Dialogue, "{speech}");
+        }
+    }
+
+    #[test]
+    fn trailing_ellipsis_is_reflective_only_for_short_sentences() {
+        assert_eq!(classify_sentence_context("Nếu anh ấy không về nữa thì…", false), ContextKind::Reflective);
+        let list = "Cảng đẩy mạnh khai thác nguồn hàng xuất khẩu như nông sản, lâm sản, khoáng sản, thủy sản đông lạnh...";
+        assert_eq!(classify_sentence_context(list, false), ContextKind::Neutral);
+        // The longer pause after an ellipsis is kept either way.
+        assert_eq!(classify_raw_boundary(list, false, Some(false)), RawBoundary::Ellipsis);
+    }
+
+    #[test]
+    fn open_quote_carries_over_sentences_until_closed() {
+        let sents: Vec<String> = [
+            "Cô nói: “Nhà em xảy ra chuyện rồi.",
+            "Anh về ngay đi.",
+            "Em chờ ở cổng.”",
+            "Rồi cô cúp máy.",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(sentences_inside_open_quote(&sents), vec![false, true, true, false]);
+
+        // A stray opener must not turn the rest of a long paragraph into dialogue.
+        let mut stray: Vec<String> = vec!["Tựa đề “dang dở.".to_string()];
+        stray.extend((0..10).map(|i| format!("Câu kể số {i}.")));
+        let inside = sentences_inside_open_quote(&stray);
+        assert_eq!(inside.iter().filter(|b| **b).count(), MAX_QUOTE_CARRY_SENTENCES);
+        assert!(!inside[stray.len() - 1]);
+    }
+
+    #[test]
     fn keyword_horror_is_gated() {
         let medical = "Bệnh nhân bị đau sau gáy kéo dài nhiều tuần.";
         assert_eq!(classify_sentence_context(medical, false), ContextKind::Neutral);
@@ -2180,7 +2365,7 @@ mod tests {
 
     #[test]
     fn escaped_bracket_is_read_aloud_not_parsed_as_tag() {
-        let runs = split_paragraph_by_tags(
+        let (runs, _) = split_paragraph_by_tags(
             r"Xem thêm ở mục \[tin tức] trên trang chủ. [vui] Hay quá!",
             SpanEmotion::Neutral,
         );
@@ -2193,7 +2378,7 @@ mod tests {
 
     #[test]
     fn split_paragraph_preserves_explicit_pauses_and_unknown_brackets() {
-        let runs = split_paragraph_by_tags(
+        let (runs, _) = split_paragraph_by_tags(
             "[kể chuyện] Theo tài liệu [1], trời tối dần. [nghỉ 0.8s] [thì thầm] Im lặng nào!",
             SpanEmotion::Neutral,
         );
