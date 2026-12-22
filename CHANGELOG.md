@@ -19,6 +19,10 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
   - Worker JSON: tuỳ chọn `speed` và `duration`.
 - Module mới `vieneu_tts::tempo`: `time_stretch` (WSOLA giữ cao độ), `fit_to_length`, `plan_speed`.
 
+### Sửa lỗi (Fixed)
+- **Văn bản dài không có dấu câu không còn làm sập server.** Một đoạn liền mạch ~50 000 ký tự làm `fancy-regex` (trong `sea-g2p`) vượt giới hạn 1 triệu lần quay lui; `replace_all` panic, luồng engine chết và mọi request sau trả `503`. `SeaG2pPipeline::normalize`/`run` nay cắt đoạn quá 1 000 ký tự trước khi chuẩn hoá (ưu tiên sau dấu câu, không cắt giữa `<en>`/`<math>`); câu bình thường vẫn đi nguyên khối như cũ.
+- **Engine worker của `serve` tự phục hồi sau panic:** chỉ request gây lỗi trả `500`, model được bỏ và nạp lại ở request sau thay vì để server treo ở `503`.
+
 ---
 
 ## [0.2.2] - 2026-12-20

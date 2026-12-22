@@ -312,18 +312,18 @@ Lỗi do server kiểm tra trả JSON dạng OpenAI:
 | `415` | `/v1/audio/speech` hoặc `/v1/g2p` thiếu `Content-Type: application/json` (**text thường**, không phải JSON) |
 | `422` | JSON thiếu trường bắt buộc hoặc sai kiểu ở `/v1/audio/speech`, `/v1/g2p` (**text thường**, ví dụ `missing field 'input'`) |
 | `500` | Không ghi được file giọng, worker bị gián đoạn, lỗi mã hoá |
-| `503` | Engine worker đã dừng |
+| `503` | Engine worker đã dừng (server đang tắt) |
 
 Client nên đọc `error.message` khi body là JSON, và lấy nguyên văn body khi không phải.
 
 ## 9. Những điểm dễ vấp
 
-> **Lỗi đã biết, làm sập engine (v0.2.2):** nếu `input` có **một đoạn liền mạch không có dấu câu dài vài
-> chục nghìn ký tự** (đã gặp với 50 000 ký tự "xin chào xin chào..."), bước chuẩn hoá văn bản (`fancy-regex`
-> trong `sea-g2p`) bị tràn ngăn xếp và luồng engine dừng hẳn. Request đó trả `500`, **mọi request sau trả
-> `503`** cho tới khi khởi động lại server. Văn bản có dấu câu bình thường dài 40 000 ký tự vẫn chạy tốt.
-> Cách tránh: client tách văn bản theo câu và gửi mỗi request một đoạn vừa phải (ví dụ vài câu, dưới
-> 2 000 ký tự), đồng thời theo dõi `503` để tự khởi động lại server.
+> **Lỗi sập engine với văn bản dài không có dấu câu: đã sửa trên nhánh `feat/speed-control`.**
+> Trước đây, một đoạn liền mạch không có dấu câu dài vài chục nghìn ký tự làm `fancy-regex` trong
+> `sea-g2p` vượt giới hạn quay lui và panic: request đó trả `500`, mọi request sau trả `503` cho tới khi
+> khởi động lại server. Nay đoạn quá 1 000 ký tự được cắt nhỏ trước khi chuẩn hoá (ưu tiên cắt sau dấu
+> câu, không cắt giữa thẻ `<en>`/`<math>`). Nếu engine vẫn panic vì lỗi khác, chỉ request đó trả
+> `500` "Worker bị gián đoạn.", model được nạp lại ở request sau và server tiếp tục phục vụ.
 
 - **Tạo giọng clone nên luôn gửi `id`.** Nếu bỏ trống, `id` được tạo từ `name` bằng cách **bỏ mọi ký tự
   không phải ASCII**: `"Giọng Thử"` thành `ging-th`. Tên không còn ký tự nào thì thành `voice-xxxxxxxx` ngẫu nhiên.

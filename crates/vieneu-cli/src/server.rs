@@ -199,7 +199,22 @@ fn run_idle_loop<E, C>(
             },
         };
         if let Some(cmd) = next_cmd {
-            dispatch(&mut slot, &loaded_flag, cmd);
+            // A panic inside one command must not end the worker: every later
+            // request would then get 503 until the process restarts, and the
+            // process itself stays up, so a supervisor would never notice. The
+            // panicking request's reply sender is dropped with the unwind, so
+            // its caller gets an error. The engine may have been left half
+            // updated, so drop it; the next request loads a clean one.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch(&mut slot, &loaded_flag, cmd)
+            }));
+            if outcome.is_err() {
+                eprintln!(
+                    "[vieneu] Engine gặp lỗi nghiêm trọng (panic) khi xử lý một yêu cầu; đã huỷ yêu cầu đó và sẽ nạp lại model ở yêu cầu sau."
+                );
+                slot = None;
+                trim_process_memory();
+            }
             loaded_flag.store(slot.is_some(), Ordering::Release);
         }
     }
@@ -2146,6 +2161,64 @@ mod tests {
             .expect("unload notification channel closed");
         assert!(!loaded_flag.load(Ordering::Acquire));
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_idle_loop_survives_a_panicking_command() {
+        // A panic while serving one request (e.g. inside a third-party regex)
+        // must fail only that request: the worker keeps serving later ones,
+        // with the possibly half-updated engine dropped so it reloads clean.
+        enum MockCmd {
+            Boom,
+            Work(oneshot::Sender<usize>),
+        }
+
+        let loads = Arc::new(AtomicUsize::new(1));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let loaded_flag = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel::<MockCmd>(4);
+
+        let loads_w = loads.clone();
+        let drops_w = drops.clone();
+        let flag_w = loaded_flag.clone();
+        let handle = std::thread::spawn(move || {
+            run_idle_loop(
+                Some(TrackedEngine {
+                    drops: drops_w.clone(),
+                }),
+                rx,
+                None,
+                flag_w,
+                || {},
+                move |slot, flag, cmd| match cmd {
+                    MockCmd::Boom => panic!("simulated engine panic"),
+                    MockCmd::Work(reply) => {
+                        if slot.is_none() {
+                            loads_w.fetch_add(1, Ordering::SeqCst);
+                            *slot = Some(TrackedEngine {
+                                drops: drops_w.clone(),
+                            });
+                            flag.store(true, Ordering::Release);
+                        }
+                        let _ = reply.send(loads_w.load(Ordering::SeqCst));
+                    }
+                },
+            );
+        });
+
+        tx.send(MockCmd::Boom).await.unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(MockCmd::Work(reply_tx)).await.unwrap();
+        let load_num = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .expect("worker did not answer after a panic")
+            .expect("worker died after a panic");
+        assert_eq!(load_num, 2, "engine should be reloaded after the panic");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(loaded_flag.load(Ordering::Acquire));
 
         drop(tx);
         handle.join().unwrap();

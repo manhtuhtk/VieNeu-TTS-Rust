@@ -661,7 +661,16 @@ impl SeaG2pPipeline {
         if text.is_empty() {
             return String::new();
         }
-        self.normalizer.normalize(text, punc_norm)
+        let segments = split_for_normalize(text, NORMALIZE_SEGMENT_MAX_CHARS);
+        if segments.len() == 1 {
+            return self.normalizer.normalize(text, punc_norm);
+        }
+        segments
+            .iter()
+            .map(|seg| self.normalizer.normalize(seg, punc_norm))
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Exact port of `sea_g2p.SEAPipeline.run(text, punc_norm)` for `lang="vi"`.
@@ -669,9 +678,80 @@ impl SeaG2pPipeline {
         if text.is_empty() {
             return String::new();
         }
-        let normalized = self.normalizer.normalize(text, punc_norm);
+        let normalized = self.normalize(text, punc_norm);
         self.engine.phonemize(&normalized)
     }
+}
+
+/// Longest run, in chars, handed to sea-g2p's normalizer in one call.
+///
+/// Its fancy-regex passes count backtracking across the whole string while
+/// searching for a match, so one long run with nothing for them to match (a
+/// ~50k-char "sentence" without punctuation) exceeds the 1M backtrack limit, and
+/// `replace_all` unwraps that error into a panic that kills the server's engine
+/// worker. Real sentences are far shorter than this, so normal text goes through
+/// in one piece, exactly as before.
+const NORMALIZE_SEGMENT_MAX_CHARS: usize = 1000;
+
+/// Cuts `text` into pieces of at most `max_chars` chars for the normalizer.
+///
+/// A cut goes after whitespace, preferably whitespace that follows punctuation
+/// in the second half of the window, and never inside an `<en>` or `<math>`
+/// span. Only a run with no usable whitespace at all is cut mid-word. The pieces
+/// concatenate back to `text`.
+pub fn split_for_normalize(text: &str, max_chars: usize) -> Vec<&str> {
+    let max_chars = max_chars.max(1);
+    let mut out = Vec::new();
+    let mut rest = text;
+    while rest.chars().nth(max_chars).is_some() {
+        let cut = normalize_cut_point(rest, max_chars);
+        let (head, tail) = rest.split_at(cut);
+        out.push(head);
+        rest = tail;
+    }
+    if !rest.is_empty() || out.is_empty() {
+        out.push(rest);
+    }
+    out
+}
+
+/// Byte index where the first piece of `s` should end; `s` is longer than
+/// `max_chars` chars.
+fn normalize_cut_point(s: &str, max_chars: usize) -> usize {
+    let limit = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
+    let window = &s[..limit];
+    let lower = window.to_ascii_lowercase();
+
+    let mut depth = 0usize;
+    let mut prev: Option<char> = None;
+    let (mut after_punct, mut after_space, mut any_space) = (None, None, None);
+    for (i, c) in window.char_indices() {
+        if c == '<' {
+            let tail = &lower[i..];
+            if tail.starts_with("<en>") || tail.starts_with("<math>") {
+                depth += 1;
+            } else if tail.starts_with("</en>") || tail.starts_with("</math>") {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        if c.is_whitespace() {
+            let end = i + c.len_utf8();
+            any_space = Some(end);
+            if depth == 0 {
+                after_space = Some(end);
+                if matches!(prev, Some('.' | '!' | '?' | ';' | ':' | ',' | '…')) {
+                    after_punct = Some(end);
+                }
+            }
+        }
+        prev = Some(c);
+    }
+
+    after_punct
+        .filter(|&end| end >= limit / 2)
+        .or(after_space)
+        .or(any_space)
+        .unwrap_or(limit)
 }
 
 pub fn apply_punc_norm(text: &str) -> String {
@@ -8343,5 +8423,75 @@ mod tests {
         let (d4, c4) = max_abs_and_cos(&wav_ref, &wav_host);
         println!("MOSS decode (host attention)  : max|d|={d4:.3e} cos={c4:.9}");
         assert!(c4 > 0.999_99 && d4 < 1e-3);
+    }
+
+    #[test]
+    fn test_split_for_normalize_short_text_is_one_untouched_segment() {
+        let text = "Xin chào, đây là một câu ngắn.";
+        assert_eq!(split_for_normalize(text, 1000), vec![text]);
+    }
+
+    #[test]
+    fn test_split_for_normalize_bounds_long_unpunctuated_text() {
+        let text = "xin chào ".repeat(6250);
+        let segs = split_for_normalize(&text, 1000);
+        assert!(segs.len() > 1);
+        for s in &segs {
+            assert!(s.chars().count() <= 1000, "segment too long: {}", s.chars().count());
+        }
+        let rejoined: Vec<&str> = segs.iter().flat_map(|s| s.split_whitespace()).collect();
+        let original: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(rejoined, original);
+    }
+
+    #[test]
+    fn test_split_for_normalize_prefers_punctuation_boundary() {
+        // One comma near the limit: the cut must land right after it,
+        // not at the last space before the limit.
+        let head = "một ".repeat(150); // 600 chars
+        let text = format!("{head}hai, {}", "ba ".repeat(300));
+        let segs = split_for_normalize(&text, 1000);
+        assert!(segs[0].trim_end().ends_with("hai,"), "first segment: {:?}", &segs[0][segs[0].len() - 20..]);
+    }
+
+    #[test]
+    fn test_split_for_normalize_never_cuts_inside_tags() {
+        let en = format!("<en>{}</en>", "hello world ".repeat(10));
+        let text = format!("{}{} {}", "chữ ".repeat(240), en, "chữ ".repeat(240));
+        let segs = split_for_normalize(&text, 1000);
+        assert!(segs.iter().any(|s| s.contains(en.as_str())), "<en> span was split");
+        for s in &segs {
+            assert_eq!(s.matches("<en>").count(), s.matches("</en>").count());
+        }
+    }
+
+    #[test]
+    fn test_split_for_normalize_hard_cuts_text_without_spaces() {
+        let text = "a".repeat(2500);
+        let segs = split_for_normalize(&text, 1000);
+        assert_eq!(segs.concat(), text);
+        assert!(segs.iter().all(|s| s.chars().count() <= 1000));
+    }
+
+    #[test]
+    fn test_g2p_normalize_survives_very_long_unpunctuated_text() {
+        // Regression: a 56k-char sentence with no punctuation made fancy-regex
+        // exceed its backtrack limit inside `replace_all().unwrap()` and panic,
+        // which killed the HTTP server's engine worker for good.
+        let home = workspace_home();
+        let Some(dict) = resolve_sea_g2p_dict(&home) else {
+            return;
+        };
+        let g2p = SeaG2pPipeline::open(&dict).expect("open SeaG2pPipeline");
+        let text = "xin chào ".repeat(6250);
+
+        let norm = g2p.normalize(&text, false);
+        assert_eq!(norm.split_whitespace().count(), 12_500);
+
+        let (chunks, _) = normalize_to_chunks_v3_with_gaps(&g2p, &text, 180, 20);
+        assert!(chunks.len() > 100);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 200));
+
+        assert!(!g2p.run(&text, false).is_empty());
     }
 }
