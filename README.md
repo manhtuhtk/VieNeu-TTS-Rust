@@ -16,10 +16,10 @@ Gồm thư viện Rust (`vieneu-tts`), CLI (`vieneu`) và HTTP API tương thíc
 - **Sẵn để tích hợp:** HTTP API đúng chuẩn OpenAI TTS (dùng được với OpenAI SDK), streaming, tự giải phóng RAM khi nhàn rỗi.
 
 > [!TIP]
-> **Có gì mới ở `v0.2.6`:**
-> - **🧪 Cảm xúc do model tự sinh & `--emotion-ref` trộn embedding *(Đang thử nghiệm / Experimental)*:** `vui` / `buon` / `gian` *(mới)* / `gap_gap` trên họ `v3-Turbo` dịch trực tiếp `speaker_emb` theo hướng cảm xúc ViSEC thay cho đổi tốc độ băng + EQ (`--emotion-strength <0–2>`, `0` trùng từng bit với không cảm xúc); `--emotion-ref` trộn cả embedding giọng mẫu (`--emotion-ref-weight <0–1|auto>`, bảo vệ 35% giữa hai giọng preset khác tên); giữ các sắc thái hậu kỳ (`kinh_di`, `thi_tham`, `ke_chuyen`, `trang_trong`) & tag nội tuyến (`[kinh dị]`, `[cười lạnh]`, `[nghỉ 0.8s]`…). 🎧 [Studio nghe so sánh 36 mẫu + bảng đối chiếu](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/) · [bảng Markdown](docs/emotions/README.md).
-> - **Ngữ cảnh → Ngữ điệu tự động chuẩn xác hơn (Chính thức · mặc định bật `--prosody auto`) & Clean-Voice 48 kHz:** nhận diện lời thoại theo cấu trúc câu, tách dấu lửng liệt kê vs trầm tư, khớp từ khoá nguyên vẹn (`của` ≠ `ủa`), khoá từ khoá kinh dị ở `auto` (reset bằng `[/emotion]`), escape `\[...]` đọc nguyên văn; giữ nền âm thanh `v0.2.5` chống nuốt chữ đầu câu (`On10 = 0.0000`) và khử chói dải `2.5–5.5 kHz`.
-> - **Tuỳ chỉnh tốc độ `--speed <0.5–2.0>` giữ nguyên cao độ** (từ `v0.2.4`), **mặc định CPU-first** (từ `v0.2.3`) và tốc độ CPU nhanh hơn Python FP32 gốc trên Windows/Linux/macOS. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
+> **Có gì mới ở `v0.2.7`:**
+> - **Sửa lỗi rerank giọng clone đã lưu & thêm `--clone-candidates <1–4>` (`#5`):** không còn sinh thừa 4 bản rồi bỏ 3 khi máy thiếu `speaker_encoder.onnx` (nhanh ~3,5–4×, khớp 1:1 với preset); tách embedding chấm SECS theo từng `VoiceProfile` (`raw_ref_emb`) để tránh chấm nhầm sang giọng vừa enroll gần nhất trên server/worker; thêm `--clone-candidates <1–4>` (`clone_candidates` / `cloneCandidates`, mặc định `4`, đặt `1` để tắt rerank lấy độ trễ thấp trên CPU).
+> - **🧪 Cảm xúc do model tự sinh & `--emotion-ref` trộn embedding *(từ `v0.2.6`, Đang thử nghiệm / Experimental)*:** `vui` / `buon` / `gian` / `gap_gap` trên họ `v3-Turbo` dịch trực tiếp `speaker_emb` theo hướng cảm xúc ViSEC (`--emotion-strength <0–2>`); `--emotion-ref` trộn cả embedding giọng mẫu (`--emotion-ref-weight <0–1|auto>`). 🎧 [Studio nghe so sánh 36 mẫu + bảng đối chiếu](https://vuisme.github.io/VieNeu-TTS-Rust/emotions/) · [bảng Markdown](docs/emotions/README.md).
+> - **Ngữ cảnh → Ngữ điệu tự động (`--prosody auto`) · `--speed <0.5–2.0>` · CPU-first:** nền âm thanh `48 kHz` sạch tiếng, tốc độ CPU nhanh hơn Python FP32 gốc trên Windows/Linux/macOS. Xem [CHANGELOG](CHANGELOG.md) và [kết quả đo + audio mẫu](docs/bench/README.md).
 
 **Mục lục:** [Bắt đầu nhanh](#1-bắt-đầu-nhanh) · [Hiệu năng](#2-hiệu-năng) · [Chọn model](#3-chọn-model) · [Dùng CLI](#4-dùng-cli) · [HTTP API](#5-http-api-chuẩn-openai) · [Giọng đọc, Ngữ cảnh & Cảm xúc](#6-giọng-đọc-ngữ-cảnh--cảm-xúc) · [Nhân bản giọng](#7-nhân-bản-giọng) · [Cấu hình & tinh chỉnh](#8-cấu-hình--tinh-chỉnh) · [Docker](#9-docker) · [Cập nhật & build](#10-cập-nhật--build-từ-mã-nguồn)
 
@@ -210,6 +210,7 @@ Chạy dưới `systemd`: `ExecStart=/opt/vieneu/vieneu serve --host 0.0.0.0 --p
 | `max_new_frames` · `maxNewFrames` | `--max-new-frames` | 50–1200 (300) |
 | `max_chars` · `maxChars` | `--max-chars` | 60–400 (180) |
 | `babble_retries` · `babbleRetries` | `--babble-retries` | 0–3 (2) |
+| `clone_candidates` · `cloneCandidates` | `--clone-candidates` | 1–4 (4; đặt 1 để tắt rerank SECS trên `v3-Turbo`, tự bỏ qua nếu thiếu `speaker_encoder.onnx`) |
 | `denoise` · `use_ref_codes` (`useRefCodes`) | `--no-denoise` · `--no-ref-codes` | true/false (true) |
 | `seed` | `--seed` | số nguyên ≥ 0 |
 | `speed` | `--speed` | 0.5–2 (1, giữ nguyên cao độ giọng — mọi model) |
@@ -363,7 +364,7 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 ```
 
 - Điểm giống giọng **SECS**: ≥ 0.80 rất giống · 0.70–0.79 tốt · < 0.65 nên đổi đoạn mẫu sạch hơn.
-- Mẫu thu sạch trong phòng kín: thử `--no-denoise`. Giọng dao động nhiều: giảm `--temp 0.65`. File `.mp3`/`.m4a` cần `ffmpeg`.
+- Mẫu thu sạch trong phòng kín: thử `--no-denoise`. Giọng dao động nhiều: giảm `--temp 0.65`. Cần độ trễ thấp trên CPU khi đọc bằng giọng clone đã lưu: đặt `--clone-candidates 1` (tắt rerank 4 bản). File `.mp3`/`.m4a` cần `ffmpeg`.
 - Dùng trong code Rust: xem `VieNeuEngine::enroll_voice_profile` và `infer_text` trong crate [`vieneu-tts`](crates/vieneu-tts).
 
 ---

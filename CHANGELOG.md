@@ -4,6 +4,14 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [0.2.7] - 2026-12-24
+
+### Sửa lỗi & Tuỳ chọn rerank SECS cho giọng nhân bản (`#5`)
+- **Bỏ hẳn bước sinh thừa Best-of-4 khi thiếu `speaker_encoder.onnx` / ONNX Runtime:** trước đây khi đọc giọng clone đã lưu (`voices/<id>.json` hoặc `--voice-file`) trên máy không cài `--with-clone`, engine vẫn sinh và giải mã đủ 4 phương án rồi bỏ 3 (chậm ~3,5–4× mà output WAV giống từng byte). Nay chỉ chạy rerank khi nạp được `speaker_encoder.onnx` và chấm được bản đầu; thiếu encoder thì tốc độ khớp 1:1 với giọng preset (`~1,0×`).
+- **Chấm điểm SECS đúng theo từng giọng đang đọc (khắc phục lỗi nhiễm chéo giữa các giọng):** `VoiceProfile` lưu thêm trường tuỳ chọn `raw_ref_emb` (tương thích ngược 100% với tệp `voices/*.json` cũ — tự dùng `speaker_emb` của chính giọng đó) và truyền tường minh theo từng yêu cầu tổng hợp (`VieNeuEngine::infer_text_with_voice_and_ref`) thay vì đọc trạng thái dùng chung `last_raw_ref_emb` của engine. Đăng ký giọng mới qua `POST /v1/voices/clone`, `POST /v1/audio/clone` hay `worker` `referenceAudio` không còn làm đổi kết quả hay tụt SECS của các giọng đã lưu khác.
+- **Thêm tuỳ chọn `--clone-candidates <1–4>`** (`clone_candidates` trên HTTP API JSON/multipart, `cloneCandidates` trên `worker`; mặc định `4`): cho phép người dùng hạ xuống `1` (tắt rerank, nhanh hơn ~6× trên CPU khi có `speaker_encoder.onnx`) hoặc `2–3` để cân bằng độ trễ và độ ổn định âm sắc. Trên model `nano`, HTTP API trả header `X-VieNeu-Warning`.
+- **Đồng nhất kiểm tra chạm trần frame khi dịch cảm xúc:** các ứng viên phụ trong vòng rerank dùng chung bộ đánh giá `assess` (chặn ứng viên chạm trần `cap - 1` khi `moved_emb` bật), và dọn sạch `rerank_target` sau mỗi chunk streaming.
+
 ## [0.2.6] - 2026-12-22
 
 ### Cảm xúc do model tự sinh (🧪 thử nghiệm, họ `v3-Turbo`)
