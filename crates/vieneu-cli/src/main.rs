@@ -52,6 +52,9 @@ TUỲ CHỌN CHUNG:
                               Docker :cuda12, tự build `--features cuda`, hoặc sau `download --ort cuda --backend onnx`)
   --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo CPU thực cấp, tối đa 16 luồng)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
+  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (GPU mặc định: 32; hoặc VIENEU_MAX_BATCH_SIZE)
+  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (GPU mặc định: 16; hoặc VIENEU_MAX_STREAMS)
+  --no-cuda-graphs            Tắt CUDA Graph capture/replay trên GPU CUDA (hoặc VIENEU_CUDA_GRAPHS=0)
   -b, -m                      Viết tắt của --backend, --model
 
 THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị mặc định, request ghi đè được):
@@ -108,6 +111,37 @@ VÍ DỤ NHANH:
     );
 }
 
+fn parse_batch_limit(raw: &str, flag: &str) -> Result<usize, String> {
+    let v: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{flag} phải là số nguyên từ 1 đến 64."))?;
+    if v == 0 {
+        return Err(format!("{flag} phải >= 1 (tối đa 64)."));
+    }
+    Ok(v.clamp(1, 64))
+}
+
+fn parse_env_bool_default(name: &str, default: bool) -> bool {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => false,
+        "1" | "true" | "on" | "yes" => true,
+        _ => default,
+    }
+}
+
+fn apply_engine_batch_config(engine: &mut VieNeuEngine, common: &CommonOpts) {
+    let max_batch = common
+        .max_batch_size
+        .unwrap_or_else(|| engine.max_batch_size());
+    let max_streams = common.max_streams.unwrap_or_else(|| engine.max_streams());
+    let graphs = common.use_cuda_graphs && engine.use_cuda_graphs();
+    engine.set_batch_config(max_batch, max_streams, graphs);
+}
+
 struct CommonOpts {
     home_override: Option<PathBuf>,
     variant: ModelVariant,
@@ -116,6 +150,9 @@ struct CommonOpts {
     auto_download: bool,
     threads: usize,
     idle_timeout_secs: u64,
+    max_batch_size: Option<usize>,
+    max_streams: Option<usize>,
+    use_cuda_graphs: bool,
     seed: Option<u64>,
     params: SynthParams,
     /// Synthesis knobs given on the command line (also the defaults of `serve` / `worker`).
@@ -137,6 +174,13 @@ impl Default for CommonOpts {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
+        let max_batch_size = std::env::var("VIENEU_MAX_BATCH_SIZE")
+            .ok()
+            .and_then(|s| parse_batch_limit(&s, "VIENEU_MAX_BATCH_SIZE").ok());
+        let max_streams = std::env::var("VIENEU_MAX_STREAMS")
+            .ok()
+            .and_then(|s| parse_batch_limit(&s, "VIENEU_MAX_STREAMS").ok());
+        let use_cuda_graphs = parse_env_bool_default("VIENEU_CUDA_GRAPHS", true);
         Self {
             home_override: None,
             variant,
@@ -145,6 +189,9 @@ impl Default for CommonOpts {
             auto_download: false,
             threads: 0,
             idle_timeout_secs,
+            max_batch_size,
+            max_streams,
+            use_cuda_graphs,
             seed: None,
             params: SynthParams::default(),
             overrides: SynthOverrides::default(),
@@ -178,10 +225,13 @@ fn print_command_help(cmd: &str) -> bool {
   -H, --host <địa chỉ>        Mặc định 127.0.0.1 (0.0.0.0 để mở ra mạng)
   -p, --port <cổng>           Mặc định 8080
   --api-key <khoá>            Bắt buộc header Authorization: Bearer <khoá> (hoặc VIENEU_API_KEY)
+  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (hoặc VIENEU_MAX_BATCH_SIZE)
+  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (hoặc VIENEU_MAX_STREAMS)
+  --no-cuda-graphs            Tắt CUDA Graph capture/replay trên GPU CUDA (hoặc VIENEU_CUDA_GRAPHS=0)
   Tham số tổng hợp (--temp, --seed, --no-denoise…) trở thành mặc định của server."#,
         "worker" => r#"vieneu worker [tuỳ chọn]  — Daemon JSON-lines qua stdin/stdout
   Mỗi dòng stdin là một request JSON; mỗi dòng stdout là một sự kiện JSON. Xem README mục `worker`.
-  --threads, tham số tổng hợp: giá trị mặc định; `options` của từng request ghi đè được."#,
+  --threads, --max-batch-size, --max-streams, --no-cuda-graphs, tham số tổng hợp: giá trị mặc định; `options` của từng request ghi đè được."#,
         "download" => r#"vieneu download [tuỳ chọn]  — Tải model từ HuggingFace
   -m, --model <base|q8|nano|enhanced|all>  Gói cần tải (mặc định: base)
   -b, --backend <auto|candle|onnx>         onnx = tải đồ thị ONNX cũ
@@ -274,6 +324,20 @@ fn try_parse_common(
                         .to_string()
                 })?;
             common.idle_timeout_secs = v;
+            Ok(true)
+        }
+        "--max-batch-size" => {
+            let raw = next_val(args, i, "--max-batch-size")?;
+            common.max_batch_size = Some(parse_batch_limit(raw, "--max-batch-size")?);
+            Ok(true)
+        }
+        "--max-streams" => {
+            let raw = next_val(args, i, "--max-streams")?;
+            common.max_streams = Some(parse_batch_limit(raw, "--max-streams")?);
+            Ok(true)
+        }
+        "--no-cuda-graphs" => {
+            common.use_cuda_graphs = false;
             Ok(true)
         }
         "--no-denoise" => {
@@ -552,6 +616,18 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "chưa cài (không cần cho Candle TTS; chạy `vieneu download --with-clone` nếu cần clone/nano/onnx)".to_string())
     );
     println!("ORT CUDA ready  : {} (CPU threads: {})", cuda_ok, cpu_threads());
+    if vieneu_tts::candle_has_compiled_gpu() {
+        println!(
+            "GPU batching    : batch={} | streams={} | CUDA Graphs={} (VIENEU_MAX_BATCH_SIZE / VIENEU_MAX_STREAMS / VIENEU_CUDA_GRAPHS)",
+            common
+                .max_batch_size
+                .unwrap_or(vieneu_tts::DEFAULT_GPU_MAX_BATCH_SIZE),
+            common
+                .max_streams
+                .unwrap_or(vieneu_tts::DEFAULT_GPU_MAX_STREAMS),
+            if common.use_cuda_graphs { "on" } else { "off" },
+        );
+    }
     println!(
         "FFmpeg helper   : {}",
         ffmpeg
@@ -863,6 +939,7 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
         common.threads,
         common.want_cuda,
     )?;
+    apply_engine_batch_config(&mut engine, &common);
     let load_ms = t_load.elapsed().as_millis();
     let sr = engine.sample_rate();
 
@@ -964,6 +1041,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         common.threads,
         common.want_cuda,
     )?;
+    apply_engine_batch_config(&mut engine, &common);
     let load_ms = t_load.elapsed().as_millis();
     let sr = engine.sample_rate();
 
@@ -1112,6 +1190,7 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         common.threads,
         common.want_cuda,
     )?;
+    apply_engine_batch_config(&mut engine, &common);
     let load_ms = t_load.elapsed().as_millis();
     let sr = engine.sample_rate();
 
@@ -1257,6 +1336,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         threads: common.threads,
         api_key,
         idle_timeout_secs: common.idle_timeout_secs,
+        max_batch_size: common.max_batch_size,
+        max_streams: common.max_streams,
+        use_cuda_graphs: common.use_cuda_graphs,
         defaults: common.overrides,
     }))
 }
@@ -1281,6 +1363,9 @@ fn cmd_worker(args: &[String]) -> Result<i32, String> {
             idle_timeout_secs: common.idle_timeout_secs,
             threads: common.threads,
             defaults: common.overrides,
+            max_batch_size: common.max_batch_size,
+            max_streams: common.max_streams,
+            use_cuda_graphs: common.use_cuda_graphs,
         },
     ))
 }
@@ -1655,5 +1740,54 @@ mod cli_tests {
             let mut i = 0;
             assert!(try_parse_common(&args, &mut i, &mut opts).is_err());
         }
+    }
+
+    #[test]
+    fn test_batch_stream_and_cuda_graph_flags() {
+        let mut opts = CommonOpts::default();
+        if std::env::var("VIENEU_MAX_BATCH_SIZE").is_err() {
+            assert_eq!(opts.max_batch_size, None);
+        }
+        if std::env::var("VIENEU_MAX_STREAMS").is_err() {
+            assert_eq!(opts.max_streams, None);
+        }
+        if std::env::var("VIENEU_CUDA_GRAPHS").is_err() {
+            assert!(opts.use_cuda_graphs);
+        }
+
+        for (flag, raw, expected) in [
+            ("--max-batch-size", "1", 1),
+            ("--max-batch-size", "32", 32),
+            ("--max-batch-size", "128", 64),
+        ] {
+            let args: Vec<String> = vec![flag.into(), raw.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.max_batch_size, Some(expected));
+        }
+
+        for (flag, raw, expected) in [
+            ("--max-streams", "1", 1),
+            ("--max-streams", "16", 16),
+            ("--max-streams", "99", 64),
+        ] {
+            let args: Vec<String> = vec![flag.into(), raw.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.max_streams, Some(expected));
+        }
+
+        for flag in ["--max-batch-size", "--max-streams"] {
+            for bad in ["0", "-1", "abc"] {
+                let args: Vec<String> = vec![flag.into(), bad.into()];
+                let mut i = 0;
+                assert!(try_parse_common(&args, &mut i, &mut opts).is_err());
+            }
+        }
+
+        let no_graphs: Vec<String> = vec!["--no-cuda-graphs".into()];
+        let mut i = 0;
+        assert!(try_parse_common(&no_graphs, &mut i, &mut opts).unwrap());
+        assert!(!opts.use_cuda_graphs);
     }
 }

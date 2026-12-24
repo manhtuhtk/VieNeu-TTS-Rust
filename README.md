@@ -95,6 +95,26 @@ Gõ `vieneu --help` để xem toàn bộ lệnh, `vieneu info` để kiểm tra 
 - **Số đo thực chiến `v0.2.2` (văn bản ngắn ~5.4s & đoạn dài ~35.5s trên i7-14700F + RTX 3060, đủ 11 chế độ):** [docs/BENCHMARK-v0.2.2.md](docs/BENCHMARK-v0.2.2.md) · [🎧 Studio nghe so sánh trực tiếp A/B](https://vuisme.github.io/VieNeu-TTS-Rust/) *(lưu trữ v0.2.0: [docs/BENCHMARK-v0.2.0.md](docs/BENCHMARK-v0.2.0.md))*.
 - **Laptop phổ thông, chỉ CPU (Ryzen 7 7445HS, 6 nhân / 12 luồng), `v0.2.2`:** đoạn dài ~35 s, `q8` sinh trong `6.1 s` (RTF `0.175`, RAM `500 MB`), `base` FP32 `11.7 s` (RTF `0.321`, RAM `719 MB`). [Bảng đầy đủ](docs/BENCHMARK-v0.2.2.md#7-phần-5--máy-thứ-hai-laptop-amd-ryzen-7-7445hs-chỉ-cpu) · [🎧 nghe mẫu](https://vuisme.github.io/VieNeu-TTS-Rust/#laptop-long) · [so với `v0.2.1`](docs/bench-local/README.md).
 
+### Động cơ GPU thông lượng cao (Pure-Rust Candle `v3-Turbo`)
+
+Áp dụng khi chạy GPU với backend Candle `v3-Turbo` — **NVIDIA CUDA** (`BF16` / GGUF `Q8_0`) và **Apple Metal** (`F16`):
+
+- **Device-Resident Zero-Sync Decode + Static/Ring KV Cache + CUDA Graphs:** embedding, tied LM head, `GpuRepHistory` (`ch=0`), lấy mẫu phân tầng 3 mức RVQ và GQA query-folding đều giữ trên GPU (thay thế 17 điểm dừng đồng bộ CPU↔GPU và 27 lần `Tensor::cat` mỗi frame). Trên CUDA, đồ thị được chụp và phát lại theo từng bucket `{1, 2, 4, 8, 16, 32, 64}` và tự lùi về *Device-Resident Eager* nếu phần cứng/driver không hỗ trợ. Có thể tắt bằng `--no-cuda-graphs` hoặc `VIENEU_CUDA_GRAPHS=0`.
+- **Static Batching (`--max-batch-size <1–64>`, env `VIENEU_MAX_BATCH_SIZE`, mặc định `32` trên GPU / `1` trên CPU):** kết hợp prefill theo batch căn trái (*left-padded*), giải mã codec `MOSS` theo cửa sổ (`MOSS_BATCH_CHUNK_FRAMES = 16`) và hậu xử lý DSP 48 kHz song song trên CPU (`varispeed`, `WSOLA`, `AcousticShaper`). Tự động tăng tốc cho `speak` văn bản dài / HTTP batch, nhân bản giọng Best-of-N (khử trùng prefill 4×), `worker` nhiều scene và gom nhóm batch liên request trên HTTP.
+- **Continuous Batching Streaming (`--max-streams <1–64>`, env `VIENEU_MAX_STREAMS`, mặc định `16` trên GPU / `1` trên CPU):** `TurboStreamScheduler` ghép kênh nhiều luồng HTTP đồng thời trên một GPU với `leadin = 2`, bước `K = 4`, bể codec `MossBatchedStreamPool` căn phải (không tốn chi phí codec cho slot rảnh, hỗ trợ *partial-cache-commit* cho luồng lệch pha), backpressure không khoá qua `try_send` (`4 MiB / 2 MiB` HWM/LWM), giải phóng slot tức thì khi client ngắt kết nối, xen kẽ quantum với request batch và giữ nguyên tự giải phóng model `--idle-timeout`.
+- **Tính tất định & tương thích:** hạt giống con `StdRng` theo từng dòng giữ nguyên tính bất biến của `--seed` qua các kích thước batch và số luồng đồng thời. Đường CPU `host_fast` (`FP32` / `Q8_0` SIMD) và ONNX / `v3-Nano` được giữ nguyên hoàn toàn.
+
+**Tự đo thông lượng trên NVIDIA CUDA hoặc Apple Metal** (chỉ cần Python 3 stdlib, không cần cài thư viện ngoài; xem tuỳ chọn đầy đủ bằng `--help`):
+
+```bash
+# 1. Khởi chạy server GPU (CUDA: Docker :cuda12 hoặc build --features cuda; macOS: gói arm64 hoặc --features metal,accelerate)
+./vieneu serve --gpu --max-batch-size 32 --max-streams 16
+
+# 2. Chạy benchmark HTTP (ngắn, dài 35s/180s, clone Best-of-4 khi thêm --clone-voice, và stream 16 CCU)
+python3 scripts/bench_gpu_throughput.py --url http://127.0.0.1:8080 --ccu 16
+# Tuỳ chọn: --scenarios short,long35,long180,clone,stream --clone-voice <id> --json-out bench.json
+```
+
 ---
 
 ## 3. Chọn model
@@ -167,8 +187,11 @@ Tuỳ chọn hay dùng: `--speed <0.5–2>` (tốc độ đọc giữ nguyên ca
 ```bash
 ./vieneu serve --host 0.0.0.0 --port 8080                      # model tự giải phóng khỏi RAM sau 20 s nhàn rỗi
 ./vieneu serve --model q8 --port 8080 --idle-timeout 0         # giữ model luôn nóng
+./vieneu serve --gpu --max-batch-size 32 --max-streams 16      # GPU CUDA/Metal: static batching & continuous streaming
 ./vieneu serve --port 8080 --api-key "sk-my-secret"            # bắt buộc Authorization: Bearer
 ```
+
+<sub>Tuỳ chọn thông lượng GPU cấp server (Candle `v3-Turbo`): `--max-batch-size <1–64>`, `--max-streams <1–64>`, `--no-cuda-graphs` — chi tiết ở [mục 2](#động-cơ-gpu-thông-lượng-cao-pure-rust-candle-v3-turbo) và [mục 8](#8-cấu-hình--tinh-chỉnh).</sub>
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" \
@@ -378,6 +401,9 @@ curl -X POST http://127.0.0.1:8080/v1/voices/clone -F "id=giong_toi" -F "name=Gi
 | `VIENEU_BACKEND` | `auto` | `auto` (ưu tiên Candle; tự sang ONNX CUDA khi có `--gpu` + ORT CUDA) · `candle` · `onnx` |
 | `VIENEU_HOME` | cạnh file chạy | Thư mục chứa `models/`, `voices/`, `runtime/` |
 | `VIENEU_IDLE_TIMEOUT` | `20` | Giây nhàn rỗi trước khi giải phóng model (`0` = giữ luôn) |
+| `VIENEU_MAX_BATCH_SIZE` | `32` (GPU) / `1` (CPU) | Kích thước static batch (`1–64`, tương đương `--max-batch-size`) cho Candle `v3-Turbo` |
+| `VIENEU_MAX_STREAMS` | `16` (GPU) / `1` (CPU) | Số luồng streaming đồng thời tối đa (`1–64`, tương đương `--max-streams`) trên Candle `v3-Turbo` |
+| `VIENEU_CUDA_GRAPHS` | `1` (CUDA) | `0` = tắt chụp/phát lại CUDA Graph (`--no-cuda-graphs`), tự lùi về *Device-Resident Eager* |
 | `VIENEU_API_KEY` | – | Khoá `Bearer` cho HTTP API |
 | `HF_TOKEN` · `HF_ENDPOINT` | – | Token HuggingFace (model gated) · mirror HuggingFace |
 | `HTTPS_PROXY` · `ALL_PROXY` · `NO_PROXY` · `SSL_CERT_FILE` | – | Tải model qua proxy HTTP hoặc SOCKS5 (`socks5h://`) / chứng chỉ của proxy |

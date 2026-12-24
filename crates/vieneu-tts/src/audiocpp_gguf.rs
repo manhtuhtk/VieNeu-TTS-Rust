@@ -96,23 +96,69 @@ impl CandleLinear {
                 }
             }
             Self::Quantized { qmatmul, bias } => {
-                let orig_dtype = x.dtype();
-                let x_f32 = if orig_dtype != DType::F32 {
-                    x.to_dtype(DType::F32)?
-                } else {
-                    x.clone()
-                };
-                let mut out = qmatmul.forward(&x_f32)?;
-                if let Some(b) = bias {
-                    out = out.broadcast_add(b)?;
-                }
-                if orig_dtype != DType::F32 {
-                    out.to_dtype(orig_dtype)
-                } else {
+                if x.device().is_cuda() {
+                    // `QCudaStorage` requires contiguous inputs and natively supports BF16/F16/F32.
+                    let x_in = x.contiguous()?;
+                    let mut out = qmatmul.forward(&x_in)?;
+                    if let Some(b) = bias {
+                        let b_in = if b.dtype() != out.dtype() {
+                            b.to_dtype(out.dtype())?
+                        } else {
+                            b.clone()
+                        };
+                        out = out.broadcast_add(&b_in)?;
+                    }
                     Ok(out)
+                } else {
+                    // CPU and Metal `QStorage` require contiguous F32 for M > 1.
+                    let orig_dtype = x.dtype();
+                    let x_f32 = if orig_dtype != DType::F32 {
+                        x.to_dtype(DType::F32)?.contiguous()?
+                    } else {
+                        x.contiguous()?
+                    };
+                    let mut out = qmatmul.forward(&x_f32)?;
+                    if let Some(b) = bias {
+                        out = out.broadcast_add(b)?;
+                    }
+                    if orig_dtype != DType::F32 {
+                        out.to_dtype(orig_dtype)
+                    } else {
+                        Ok(out)
+                    }
                 }
             }
         }
+    }
+
+    /// Input feature dimension (`in_features`) when statically known.
+    pub fn in_features(&self) -> Option<usize> {
+        match self {
+            Self::Dense { weight, .. } => weight.dim(1).ok(),
+            Self::Quantized {
+                qmatmul: QMatMul::QTensor(qt),
+                ..
+            } => qt.shape().dims().get(1).copied(),
+            Self::Quantized { .. } => None,
+        }
+    }
+
+    /// Pre-allocates Candle's global per-device `fast_mmvq` / `fast_mmq` CUDA scratch
+    /// workspaces up to `max_tokens` so pointers captured inside CUDA Graphs never dangle.
+    pub fn warm_cuda_workspace(
+        &self,
+        max_tokens: usize,
+        in_dim: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> candle_core::Result<()> {
+        if self.is_quantized() && device.is_cuda() {
+            let dummy_small = Tensor::zeros((8, in_dim), dtype, device)?;
+            let _ = self.forward(&dummy_small)?;
+            let dummy_large = Tensor::zeros((max_tokens.max(16), in_dim), dtype, device)?;
+            let _ = self.forward(&dummy_large)?;
+        }
+        Ok(())
     }
 
     /// The `[out, in]` FP32-capable dense weight when this layer has no bias and is not

@@ -140,4 +140,30 @@ cargo build --release --bin vieneu                                  # CPU mặc 
   if (Test-Path "assets") { Copy-Item "models\voices_v3_turbo.json" "assets\voices_v3_turbo.json" -Force }
   ```
 
+## Động cơ GPU thông lượng cao & tương thích ngược
+
+Nâng cấp hoàn toàn **tương thích ngược 100%**: giữ nguyên `models/`, `voices/`, hợp đồng HTTP API, đường CPU `host_fast` (`FP32` / `Q8_0` SIMD) và toàn bộ nhánh ONNX / `v3-Nano`. Người dùng CLI/Docker không cần đổi lệnh cũ.
+
+**Dành cho lập trình viên nhúng thư viện `vieneu-tts`:** nếu mã nguồn của bạn khởi tạo trực tiếp struct `WorkerOptions`, hãy bổ sung 3 trường mới (có thể dùng giá trị mặc định bên dưới để giữ nguyên hành vi theo backend):
+- `max_batch_size: Option<usize>` — mặc định `None` (`32` trên GPU, `1` trên CPU)
+- `max_streams: Option<usize>` — mặc định `None` (`16` trên GPU, `1` trên CPU)
+- `use_cuda_graphs: bool` — mặc định `true` (chỉ tác động trên Candle CUDA; tự lùi về *Device-Resident Eager* nếu không hỗ trợ)
+
+**Tuỳ chọn mới trên động cơ Pure-Rust Candle `v3-Turbo` (CUDA `BF16` / GGUF `Q8_0` & Apple Metal `F16`):**
+
+| Cờ CLI | Biến môi trường | Mặc định | Ghi chú |
+| :--- | :--- | :---: | :--- |
+| `--max-batch-size <1–64>` | `VIENEU_MAX_BATCH_SIZE` | `32` (GPU) / `1` (CPU) | Static batching (left-padded prefill, codec `MOSS` cửa sổ `16` frame, DSP 48 kHz song song CPU) |
+| `--max-streams <1–64>` | `VIENEU_MAX_STREAMS` | `16` (GPU) / `1` (CPU) | Continuous batching streaming qua `TurboStreamScheduler` (`leadin = 2`, `K = 4`, `MossBatchedStreamPool`) |
+| `--no-cuda-graphs` | `VIENEU_CUDA_GRAPHS=0` | Bật trên CUDA | Tắt chụp/phát lại CUDA Graph theo bucket `{1, 2, 4, 8, 16, 32, 64}` |
+
+**Kiểm tra & tự đo thông lượng trên NVIDIA GPU / Apple Metal:**
+
+```bash
+./vieneu serve --gpu --max-batch-size 32 --max-streams 16
+python3 scripts/bench_gpu_throughput.py --url http://127.0.0.1:8080 --ccu 16
+```
+
+Xem chi tiết kiến trúc ở [README § 2](../README.md#động-cơ-gpu-thông-lượng-cao-pure-rust-candle-v3-turbo).
+
 ---

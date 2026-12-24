@@ -26,27 +26,30 @@ use serde_json::{Value, json};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot};
 use vieneu_tts::{
-    BackendPreference, ModelVariant, NANO_MODEL_REPO, PresetVoiceInfo, SynthParams, VOICE_MODEL,
-    VOICE_MODEL_ENHANCED, VieNeuEngine, VoiceProfile, WinJobObject, max_expected_frames,
-    phonemize_text_with_emotions, resolve_ffmpeg,
-    syllable_count, trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
+    BackendPreference, BatchQuantumHandle, BatchUtteranceReq, ModelVariant, NANO_MODEL_REPO,
+    PresetVoiceInfo, STREAM_CODEC_HOP_FRAMES, StreamChunkSink, StreamSendStatus, SynthParams,
+    VOICE_MODEL, VOICE_MODEL_ENHANCED, VieNeuEngine, VoiceProfile, WinJobObject,
+    max_expected_frames, phonemize_text_with_emotions, resolve_ffmpeg, syllable_count,
+    trim_process_memory, vietnamese_to_slug, write_wav_pcm16_mono,
 };
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_BODY_BYTES: usize = 25 * 1024 * 1024; // 25 MB for audio uploads
+const STREAM_CHANNEL_CAPACITY: usize = 512;
 
 use vieneu_tts::synth_opts::{OPENAI_VOICE_ALIASES, SynthOverrides, map_openai_voice_alias as map_openai_alias};
 
@@ -60,6 +63,9 @@ pub struct ServerConfig {
     pub threads: usize,
     pub api_key: Option<String>,
     pub idle_timeout_secs: u64,
+    pub max_batch_size: Option<usize>,
+    pub max_streams: Option<usize>,
+    pub use_cuda_graphs: bool,
     /// Synthesis knobs from the command line; each request's own fields override them.
     pub defaults: SynthOverrides,
 }
@@ -71,6 +77,9 @@ struct ServerMeta {
     default_voice: String,
     preset_infos: Vec<PresetVoiceInfo>,
     idle_timeout_secs: u64,
+    max_batch_size: usize,
+    max_streams: usize,
+    cuda_graphs: bool,
     model_loaded: Arc<AtomicBool>,
     /// Server-wide synthesis defaults (from `vieneu serve` flags).
     defaults: SynthOverrides,
@@ -85,6 +94,21 @@ struct EngineReloadConfig {
     threads: usize,
     want_cuda: bool,
     idle_timeout_secs: u64,
+    max_batch_size: Option<usize>,
+    max_streams: Option<usize>,
+    use_cuda_graphs: bool,
+}
+
+fn apply_batch_config(
+    engine: &mut VieNeuEngine,
+    max_batch_size: Option<usize>,
+    max_streams: Option<usize>,
+    use_cuda_graphs: bool,
+) {
+    let max_batch = max_batch_size.unwrap_or_else(|| engine.max_batch_size());
+    let max_streams = max_streams.unwrap_or_else(|| engine.max_streams());
+    let graphs = use_cuda_graphs && engine.use_cuda_graphs();
+    engine.set_batch_config(max_batch, max_streams, graphs);
 }
 
 #[derive(Clone)]
@@ -120,6 +144,145 @@ struct G2pChunkInfo {
     gap_secs: f64,
 }
 
+fn elapsed_ms_u64(epoch: Instant) -> u64 {
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+struct StreamSinkStats {
+    buffered_bytes: AtomicUsize,
+    last_drain_ms: AtomicU64,
+    epoch: Instant,
+}
+
+struct ChannelStreamSink {
+    tx: mpsc::Sender<Result<Bytes, String>>,
+    stats: Arc<StreamSinkStats>,
+}
+
+impl ChannelStreamSink {
+    fn err_sender(&self) -> mpsc::Sender<Result<Bytes, String>> {
+        self.tx.clone()
+    }
+}
+
+fn new_stream_channel() -> (
+    ChannelStreamSink,
+    mpsc::Receiver<Result<Bytes, String>>,
+    Arc<StreamSinkStats>,
+) {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_CAPACITY);
+    let stats = Arc::new(StreamSinkStats {
+        buffered_bytes: AtomicUsize::new(0),
+        last_drain_ms: AtomicU64::new(0),
+        epoch: Instant::now(),
+    });
+    let sink = ChannelStreamSink {
+        tx,
+        stats: stats.clone(),
+    };
+    (sink, rx, stats)
+}
+
+fn saturating_sub_atomic(atom: &AtomicUsize, n: usize) {
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(actual) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(n),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = actual;
+    }
+}
+
+fn mark_stream_item_drained(item: &Result<Bytes, String>, stats: &StreamSinkStats) {
+    stats
+        .last_drain_ms
+        .store(elapsed_ms_u64(stats.epoch), Ordering::Release);
+    if let Ok(bytes) = item {
+        saturating_sub_atomic(&stats.buffered_bytes, bytes.len());
+    }
+}
+
+impl StreamChunkSink for ChannelStreamSink {
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.stats.buffered_bytes.load(Ordering::Acquire)
+    }
+
+    fn last_drain_age_ms(&self) -> u64 {
+        elapsed_ms_u64(self.stats.epoch)
+            .saturating_sub(self.stats.last_drain_ms.load(Ordering::Acquire))
+    }
+
+    fn try_send_bytes(&mut self, data: Vec<u8>) -> StreamSendStatus {
+        if data.is_empty() {
+            return if self.tx.is_closed() {
+                StreamSendStatus::Closed
+            } else {
+                StreamSendStatus::Sent
+            };
+        }
+        let len = data.len();
+        // Increment before try_send so the async consumer can never decrement below zero.
+        let prev = self.stats.buffered_bytes.fetch_add(len, Ordering::AcqRel);
+        if prev == 0 {
+            self.stats
+                .last_drain_ms
+                .store(elapsed_ms_u64(self.stats.epoch), Ordering::Release);
+        }
+        match self.tx.try_send(Ok(Bytes::from(data))) {
+            Ok(()) => StreamSendStatus::Sent,
+            Err(TrySendError::Full(_)) => {
+                saturating_sub_atomic(&self.stats.buffered_bytes, len);
+                StreamSendStatus::Full
+            }
+            Err(TrySendError::Closed(_)) => {
+                saturating_sub_atomic(&self.stats.buffered_bytes, len);
+                StreamSendStatus::Closed
+            }
+        }
+    }
+
+    fn send_error(&mut self, err: String) {
+        let _ = self.tx.try_send(Err(err));
+    }
+}
+
+fn sink_send_blocking(sink: &mut dyn StreamChunkSink, data: Vec<u8>) -> Result<(), String> {
+    let wait_started = Instant::now();
+    loop {
+        if sink.is_closed() {
+            return Err("Client disconnected".to_string());
+        }
+        match sink.try_send_bytes(data.clone()) {
+            StreamSendStatus::Sent => return Ok(()),
+            StreamSendStatus::Closed => return Err("Client disconnected".to_string()),
+            StreamSendStatus::Full => {
+                if wait_started.elapsed() > Duration::from_secs(60) {
+                    return Err("Client read timeout".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+struct PendingBatchMeta {
+    started: Instant,
+    sr: u32,
+    rerank_emb: Option<Vec<f32>>,
+    reply: oneshot::Sender<Result<SpeechOutput, String>>,
+}
+
+struct PendingBatchItem {
+    req: BatchUtteranceReq,
+    meta: PendingBatchMeta,
+}
+
 enum EngineCmd {
     SynthesizeBatch {
         text: String,
@@ -136,7 +299,7 @@ enum EngineCmd {
         params: SynthParams,
         seed: Option<u64>,
         wav_header: bool,
-        chunk_tx: mpsc::Sender<Result<Bytes, String>>,
+        sink: ChannelStreamSink,
     },
     EnrollClone {
         ref_path: PathBuf,
@@ -158,7 +321,7 @@ enum EngineCmd {
         params: SynthParams,
         seed: Option<u64>,
         wav_header: bool,
-        chunk_tx: mpsc::Sender<Result<Bytes, String>>,
+        sink: ChannelStreamSink,
     },
     G2p {
         text: String,
@@ -170,6 +333,7 @@ enum EngineCmd {
     },
 }
 
+#[cfg(test)]
 fn run_idle_loop<E, C>(
     mut slot: Option<E>,
     mut rx: mpsc::Receiver<C>,
@@ -218,13 +382,19 @@ fn ensure_engine_loaded<'a>(
 ) -> Result<&'a mut VieNeuEngine, String> {
     if slot.is_none() {
         let t0 = Instant::now();
-        let eng = VieNeuEngine::load_variant_with_backend(
+        let mut eng = VieNeuEngine::load_variant_with_backend(
             &cfg.home,
             &cfg.variant,
             cfg.backend,
             cfg.threads,
             cfg.want_cuda,
         )?;
+        apply_batch_config(
+            &mut eng,
+            cfg.max_batch_size,
+            cfg.max_streams,
+            cfg.use_cuda_graphs,
+        );
         eprintln!(
             "[vieneu] Đã nạp lại model {} ({}) trong {} ms.",
             eng.model_name(),
@@ -237,72 +407,166 @@ fn ensure_engine_loaded<'a>(
     Ok(slot.as_mut().unwrap())
 }
 
-fn spawn_engine_worker(
-    initial_engine: VieNeuEngine,
-    reload_cfg: EngineReloadConfig,
-    model_loaded: Arc<AtomicBool>,
-) -> mpsc::Sender<EngineCmd> {
-    let (tx, rx) = mpsc::channel::<EngineCmd>(32);
-    let idle_timeout = (reload_cfg.idle_timeout_secs > 0)
-        .then(|| Duration::from_secs(reload_cfg.idle_timeout_secs));
-    std::thread::Builder::new()
-        .name("vieneu-engine-worker".to_string())
-        .spawn(move || {
-            let idle_secs = reload_cfg.idle_timeout_secs;
-            run_idle_loop(
-                Some(initial_engine),
-                rx,
-                idle_timeout,
-                model_loaded,
-                move || {
-                    eprintln!(
-                        "[vieneu] Đã tự động giải phóng model khỏi RAM/VRAM sau {idle_secs}s nhàn rỗi."
-                    );
-                },
-                move |slot, loaded_flag, cmd| match cmd {
-                    EngineCmd::Unload { reply } => {
-                        let was_loaded = slot.take().is_some();
-                        if was_loaded {
-                            loaded_flag.store(false, Ordering::Release);
-                            trim_process_memory();
-                            eprintln!(
-                                "[vieneu] Đã giải phóng model khỏi RAM/VRAM theo yêu cầu API."
-                            );
+fn deliver_ready_batch_utterances(
+    engine: &mut VieNeuEngine,
+    handle: &mut BatchQuantumHandle,
+    metas: &mut [Option<PendingBatchMeta>],
+) {
+    for (idx, res) in engine.take_ready_utterances(handle) {
+        let Some(meta) = metas.get_mut(idx).and_then(Option::take) else {
+            continue;
+        };
+        let out = res.map(|mut wav| {
+            let synth_ms = meta.started.elapsed().as_millis() as u64;
+            normalize_peak(&mut wav);
+            let secs_score = meta
+                .rerank_emb
+                .as_deref()
+                .and_then(|emb| engine.measure_similarity_to_emb(&wav, meta.sr, emb).ok());
+            let seconds = wav.len() as f64 / meta.sr as f64;
+            let rtf = if seconds > 0.0 {
+                (synth_ms as f64 / 1000.0) / seconds
+            } else {
+                0.0
+            };
+            SpeechOutput {
+                wav_samples: wav,
+                sample_rate: meta.sr,
+                synth_ms,
+                seconds,
+                rtf,
+                secs_score,
+            }
+        });
+        let _ = meta.reply.send(out);
+    }
+}
+
+fn fail_pending_batch_metas(metas: &mut [Option<PendingBatchMeta>], err: &str) {
+    for slot in metas.iter_mut() {
+        if let Some(meta) = slot.take() {
+            let _ = meta.reply.send(Err(err.to_string()));
+        }
+    }
+}
+
+fn handle_worker_cmd(
+    slot: &mut Option<VieNeuEngine>,
+    reload_cfg: &EngineReloadConfig,
+    loaded_flag: &AtomicBool,
+    pending_batches: &mut VecDeque<PendingBatchItem>,
+    active_batch: &mut Option<(BatchQuantumHandle, Vec<Option<PendingBatchMeta>>)>,
+    cmd: EngineCmd,
+) -> bool {
+    match cmd {
+        EngineCmd::Unload { reply } => {
+            if let Some(engine) = slot.as_mut() {
+                engine.cancel_all_streams("Model unloaded");
+            }
+            while let Some(item) = pending_batches.pop_front() {
+                let _ = item.meta.reply.send(Err("Model unloaded".to_string()));
+            }
+            if let Some((_, mut metas)) = active_batch.take() {
+                fail_pending_batch_metas(&mut metas, "Model unloaded");
+            }
+            let was_loaded = slot.take().is_some();
+            if was_loaded {
+                loaded_flag.store(false, Ordering::Release);
+                trim_process_memory();
+                eprintln!("[vieneu] Đã giải phóng model khỏi RAM/VRAM theo yêu cầu API.");
+            }
+            let _ = reply.send(was_loaded);
+            true
+        }
+        EngineCmd::SynthesizeBatch {
+            text,
+            voice,
+            custom_profile,
+            params,
+            seed,
+            reply,
+        } => {
+            match ensure_engine_loaded(slot, reload_cfg, loaded_flag) {
+                Ok(engine) => {
+                    if engine.is_batched_turbo_enabled() {
+                        match resolve_emb_and_codes(engine, &voice, custom_profile.as_ref()) {
+                            Ok(resolved) => {
+                                pending_batches.push_back(PendingBatchItem {
+                                    req: BatchUtteranceReq {
+                                        text,
+                                        speaker_emb: resolved.speaker_emb,
+                                        ref_codes: resolved.ref_codes,
+                                        raw_ref_emb: resolved.raw_ref_emb,
+                                        params,
+                                        is_cloning: resolved.is_cloning,
+                                        seed,
+                                    },
+                                    meta: PendingBatchMeta {
+                                        started: Instant::now(),
+                                        sr: engine.sample_rate(),
+                                        rerank_emb: None,
+                                        reply,
+                                    },
+                                });
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
                         }
-                        let _ = reply.send(was_loaded);
-                    }
-                    EngineCmd::SynthesizeBatch {
-                        text,
-                        voice,
-                        custom_profile,
-                        params,
-                        seed,
-                        reply,
-                    } => {
-                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
-                            |engine| {
-                                handle_batch(
-                                    engine,
-                                    &text,
-                                    &voice,
-                                    custom_profile.as_ref(),
-                                    &params,
-                                    seed,
-                                )
-                            },
+                    } else {
+                        let res = handle_batch(
+                            engine,
+                            &text,
+                            &voice,
+                            custom_profile.as_ref(),
+                            &params,
+                            seed,
                         );
                         let _ = reply.send(res);
                     }
-                    EngineCmd::SynthesizeStream {
-                        text,
-                        voice,
-                        custom_profile,
-                        params,
-                        seed,
-                        wav_header,
-                        chunk_tx,
-                    } => match ensure_engine_loaded(slot, &reload_cfg, loaded_flag) {
-                        Ok(engine) => handle_stream(
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+            false
+        }
+        EngineCmd::SynthesizeStream {
+            text,
+            voice,
+            custom_profile,
+            params,
+            seed,
+            wav_header,
+            mut sink,
+        } => {
+            let err_tx = sink.err_sender();
+            match ensure_engine_loaded(slot, reload_cfg, loaded_flag) {
+                Ok(engine) => {
+                    if engine.is_batched_turbo_enabled() {
+                        match resolve_emb_and_codes(engine, &voice, custom_profile.as_ref()) {
+                            Ok(resolved) => {
+                                let res = engine
+                                    .plan_stream_request(
+                                        &text,
+                                        &resolved.speaker_emb,
+                                        resolved.ref_codes.as_deref(),
+                                        &params,
+                                        seed,
+                                        wav_header,
+                                        Box::new(sink),
+                                    )
+                                    .and_then(|req| engine.enqueue_stream_request(req));
+                                if let Err(e) = res {
+                                    let _ = err_tx.try_send(Err(e));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = err_tx.try_send(Err(e));
+                            }
+                        }
+                    } else {
+                        handle_stream(
                             engine,
                             &text,
                             &voice,
@@ -310,127 +574,395 @@ fn spawn_engine_worker(
                             &params,
                             seed,
                             wav_header,
-                            &chunk_tx,
-                        ),
-                        Err(e) => {
-                            let _ = chunk_tx.blocking_send(Err(e));
-                        }
-                    },
-                    EngineCmd::EnrollClone {
-                        ref_path,
-                        name,
-                        denoise,
-                        use_ref_codes,
-                        reply,
-                    } => {
-                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
-                            |engine| {
-                                engine.enroll_voice_profile(
-                                    &ref_path,
-                                    &name,
-                                    denoise,
-                                    use_ref_codes,
-                                )
-                            },
+                            &mut sink,
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = err_tx.try_send(Err(e));
+                }
+            }
+            false
+        }
+        EngineCmd::EnrollClone {
+            ref_path,
+            name,
+            denoise,
+            use_ref_codes,
+            reply,
+        } => {
+            let res = ensure_engine_loaded(slot, reload_cfg, loaded_flag).and_then(|engine| {
+                engine.enroll_voice_profile(&ref_path, &name, denoise, use_ref_codes)
+            });
+            let _ = std::fs::remove_file(&ref_path);
+            let _ = reply.send(res);
+            false
+        }
+        EngineCmd::OneShotClone {
+            ref_path,
+            text,
+            params,
+            seed,
+            reply,
+        } => {
+            match ensure_engine_loaded(slot, reload_cfg, loaded_flag) {
+                Ok(engine) => {
+                    if engine.is_batched_turbo_enabled() {
+                        let profile_res = engine.enroll_voice_profile(
+                            &ref_path,
+                            "http-oneshot",
+                            params.denoise,
+                            params.use_ref_codes,
                         );
                         let _ = std::fs::remove_file(&ref_path);
-                        let _ = reply.send(res);
-                    }
-                    EngineCmd::OneShotClone {
-                        ref_path,
-                        text,
-                        params,
-                        seed,
-                        reply,
-                    } => {
-                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).and_then(
-                            |engine| handle_oneshot_clone(engine, &ref_path, &text, &params, seed),
-                        );
-                        let _ = std::fs::remove_file(&ref_path);
-                        let _ = reply.send(res);
-                    }
-                    EngineCmd::OneShotCloneStream {
-                        ref_path,
-                        text,
-                        params,
-                        seed,
-                        wav_header,
-                        chunk_tx,
-                    } => {
-                        match ensure_engine_loaded(slot, &reload_cfg, loaded_flag) {
-                            Ok(engine) => handle_oneshot_clone_stream(
-                                engine,
-                                &ref_path,
-                                &text,
-                                &params,
-                                seed,
-                                wav_header,
-                                &chunk_tx,
-                            ),
+                        match profile_res {
+                            Ok(profile) => {
+                                let rerank_emb = Some(profile.rerank_emb().to_vec());
+                                pending_batches.push_back(PendingBatchItem {
+                                    req: BatchUtteranceReq {
+                                        text,
+                                        speaker_emb: profile.speaker_emb,
+                                        ref_codes: profile.codes,
+                                        raw_ref_emb: profile.raw_ref_emb,
+                                        params,
+                                        is_cloning: true,
+                                        seed,
+                                    },
+                                    meta: PendingBatchMeta {
+                                        started: Instant::now(),
+                                        sr: engine.sample_rate(),
+                                        rerank_emb,
+                                        reply,
+                                    },
+                                });
+                            }
                             Err(e) => {
-                                let _ = chunk_tx.blocking_send(Err(e));
+                                let _ = reply.send(Err(e));
                             }
                         }
+                    } else {
+                        let res = handle_oneshot_clone(engine, &ref_path, &text, &params, seed);
                         let _ = std::fs::remove_file(&ref_path);
-                    }
-                    EngineCmd::G2p {
-                        text,
-                        params,
-                        reply,
-                    } => {
-                        let res = ensure_engine_loaded(slot, &reload_cfg, loaded_flag).map(
-                            |engine| {
-                                let steer_strength = engine.steer_strength(&params);
-                                let steer_emotions = steer_strength.is_some();
-                                let planned = vieneu_tts::plan_prosody_chunks(
-                                    engine.g2p(),
-                                    &text,
-                                    params.max_chars,
-                                    [1.0, 0.0, 0.0],
-                                    params.prosody_mode,
-                                    params.style_override,
-                                    params.emotion_override,
-                                    steer_strength,
-                                );
-                                planned
-                                    .into_iter()
-                                    .map(|chunk| {
-                                        let phonemes = phonemize_text_with_emotions(
-                                            engine.g2p(),
-                                            &chunk.text,
-                                        );
-                                        let syllables = syllable_count(&phonemes);
-                                        let frame_cap = max_expected_frames(&phonemes);
-                                        let token_ids = engine.encode_phonemes(&phonemes);
-                                        G2pChunkInfo {
-                                            normalized: chunk.text,
-                                            phonemes,
-                                            syllables,
-                                            frame_cap,
-                                            token_ids,
-                                            context: chunk.context_label.to_string(),
-                                            emotion: chunk.emotion.as_str().to_string(),
-                                            steer_dose: if steer_emotions {
-                                                vieneu_tts::emotion_steer::effective_dose(
-                                                    chunk.emotion,
-                                                    params.emotion_strength,
-                                                )
-                                            } else {
-                                                0.0
-                                            },
-                                            style_weights: chunk.style_weights,
-                                            varispeed: chunk.varispeed,
-                                            acoustic: chunk.acoustic.as_str().to_string(),
-                                            gap_secs: chunk.post_gap_secs,
-                                        }
-                                    })
-                                    .collect()
-                            },
-                        );
                         let _ = reply.send(res);
                     }
-                },
-            );
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&ref_path);
+                    let _ = reply.send(Err(e));
+                }
+            }
+            false
+        }
+        EngineCmd::OneShotCloneStream {
+            ref_path,
+            text,
+            params,
+            seed,
+            wav_header,
+            mut sink,
+        } => {
+            let err_tx = sink.err_sender();
+            match ensure_engine_loaded(slot, reload_cfg, loaded_flag) {
+                Ok(engine) => {
+                    if engine.is_batched_turbo_enabled() {
+                        let profile_res = engine.enroll_voice_profile(
+                            &ref_path,
+                            "http-oneshot-stream",
+                            params.denoise,
+                            params.use_ref_codes,
+                        );
+                        let _ = std::fs::remove_file(&ref_path);
+                        match profile_res {
+                            Ok(profile) => {
+                                let res = engine
+                                    .plan_stream_request(
+                                        &text,
+                                        &profile.speaker_emb,
+                                        profile.codes.as_deref(),
+                                        &params,
+                                        seed,
+                                        wav_header,
+                                        Box::new(sink),
+                                    )
+                                    .and_then(|req| engine.enqueue_stream_request(req));
+                                if let Err(e) = res {
+                                    let _ = err_tx.try_send(Err(e));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = err_tx.try_send(Err(e));
+                            }
+                        }
+                    } else {
+                        handle_oneshot_clone_stream(
+                            engine,
+                            &ref_path,
+                            &text,
+                            &params,
+                            seed,
+                            wav_header,
+                            &mut sink,
+                        );
+                        let _ = std::fs::remove_file(&ref_path);
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&ref_path);
+                    let _ = err_tx.try_send(Err(e));
+                }
+            }
+            false
+        }
+        EngineCmd::G2p {
+            text,
+            params,
+            reply,
+        } => {
+            let res = ensure_engine_loaded(slot, reload_cfg, loaded_flag).map(|engine| {
+                let steer_strength = engine.steer_strength(&params);
+                let steer_emotions = steer_strength.is_some();
+                let planned = vieneu_tts::plan_prosody_chunks(
+                    engine.g2p(),
+                    &text,
+                    params.max_chars,
+                    [1.0, 0.0, 0.0],
+                    params.prosody_mode,
+                    params.style_override,
+                    params.emotion_override,
+                    steer_strength,
+                );
+                planned
+                    .into_iter()
+                    .map(|chunk| {
+                        let phonemes = phonemize_text_with_emotions(engine.g2p(), &chunk.text);
+                        let syllables = syllable_count(&phonemes);
+                        let frame_cap = max_expected_frames(&phonemes);
+                        let token_ids = engine.encode_phonemes(&phonemes);
+                        G2pChunkInfo {
+                            normalized: chunk.text,
+                            phonemes,
+                            syllables,
+                            frame_cap,
+                            token_ids,
+                            context: chunk.context_label.to_string(),
+                            emotion: chunk.emotion.as_str().to_string(),
+                            steer_dose: if steer_emotions {
+                                vieneu_tts::emotion_steer::effective_dose(
+                                    chunk.emotion,
+                                    params.emotion_strength,
+                                )
+                            } else {
+                                0.0
+                            },
+                            style_weights: chunk.style_weights,
+                            varispeed: chunk.varispeed,
+                            acoustic: chunk.acoustic.as_str().to_string(),
+                            gap_secs: chunk.post_gap_secs,
+                        }
+                    })
+                    .collect()
+            });
+            let _ = reply.send(res);
+            false
+        }
+    }
+}
+
+fn spawn_engine_worker(
+    initial_engine: VieNeuEngine,
+    reload_cfg: EngineReloadConfig,
+    model_loaded: Arc<AtomicBool>,
+) -> mpsc::Sender<EngineCmd> {
+    let (tx, mut rx) = mpsc::channel::<EngineCmd>(128);
+    let idle_timeout = (reload_cfg.idle_timeout_secs > 0)
+        .then(|| Duration::from_secs(reload_cfg.idle_timeout_secs));
+    std::thread::Builder::new()
+        .name("vieneu-engine-worker".to_string())
+        .spawn(move || {
+            let idle_secs = reload_cfg.idle_timeout_secs;
+            let mut slot: Option<VieNeuEngine> = Some(initial_engine);
+            let mut pending_batches: VecDeque<PendingBatchItem> = VecDeque::new();
+            let mut active_batch: Option<(BatchQuantumHandle, Vec<Option<PendingBatchMeta>>)> =
+                None;
+            let mut fallback_rng = StdRng::from_entropy();
+            model_loaded.store(slot.is_some(), Ordering::Release);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("failed to build VieNeu engine worker timer runtime");
+
+            loop {
+                let has_work = !pending_batches.is_empty()
+                    || active_batch.is_some()
+                    || slot.as_ref().is_some_and(|e| e.has_stream_work());
+
+                if !has_work {
+                    let next_cmd = match (&slot, idle_timeout) {
+                        (Some(_), Some(dur)) => {
+                            match rt.block_on(async { tokio::time::timeout(dur, rx.recv()).await })
+                            {
+                                Ok(Some(cmd)) => Some(cmd),
+                                Ok(None) => break,
+                                Err(_) => {
+                                    slot = None;
+                                    model_loaded.store(false, Ordering::Release);
+                                    trim_process_memory();
+                                    eprintln!(
+                                        "[vieneu] Đã tự động giải phóng model khỏi RAM/VRAM sau {idle_secs}s nhàn rỗi."
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        _ => match rt.block_on(rx.recv()) {
+                            Some(cmd) => Some(cmd),
+                            None => break,
+                        },
+                    };
+                    if let Some(cmd) = next_cmd {
+                        let unloaded = handle_worker_cmd(
+                            &mut slot,
+                            &reload_cfg,
+                            &model_loaded,
+                            &mut pending_batches,
+                            &mut active_batch,
+                            cmd,
+                        );
+                        model_loaded.store(slot.is_some(), Ordering::Release);
+                        if unloaded {
+                            continue;
+                        }
+                        while let Ok(extra) = rx.try_recv() {
+                            let unloaded_extra = handle_worker_cmd(
+                                &mut slot,
+                                &reload_cfg,
+                                &model_loaded,
+                                &mut pending_batches,
+                                &mut active_batch,
+                                extra,
+                            );
+                            model_loaded.store(slot.is_some(), Ordering::Release);
+                            if unloaded_extra {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Drain immediately ready commands so concurrent HTTP requests coalesce cleanly.
+                let mut unloaded = false;
+                while let Ok(cmd) = rx.try_recv() {
+                    if handle_worker_cmd(
+                        &mut slot,
+                        &reload_cfg,
+                        &model_loaded,
+                        &mut pending_batches,
+                        &mut active_batch,
+                        cmd,
+                    ) {
+                        model_loaded.store(slot.is_some(), Ordering::Release);
+                        unloaded = true;
+                        break;
+                    }
+                }
+                model_loaded.store(slot.is_some(), Ordering::Release);
+                if unloaded {
+                    continue;
+                }
+
+                if let Some(engine) = slot.as_mut() {
+                    while active_batch.is_none() && !pending_batches.is_empty() {
+                        if !engine.is_batched_turbo_enabled() || engine.max_batch_size() <= 1 {
+                            while let Some(item) = pending_batches.pop_front() {
+                                let _ = item.meta.reply.send(Err(
+                                    "Batched Turbo mode không còn khả dụng.".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                        let take_n = engine.max_batch_size().max(1).min(pending_batches.len());
+                        let mut reqs = Vec::with_capacity(take_n);
+                        let mut metas = Vec::with_capacity(take_n);
+                        for _ in 0..take_n {
+                            if let Some(item) = pending_batches.pop_front() {
+                                reqs.push(item.req);
+                                metas.push(Some(item.meta));
+                            }
+                        }
+                        match engine.start_batch_utterances(reqs, &mut fallback_rng) {
+                            Ok(mut handle) => {
+                                deliver_ready_batch_utterances(engine, &mut handle, &mut metas);
+                                if handle.is_done() {
+                                    fail_pending_batch_metas(
+                                        &mut metas,
+                                        "Batch kết thúc mà không trả về audio.",
+                                    );
+                                } else {
+                                    active_batch = Some((handle, metas));
+                                }
+                            }
+                            Err(e) => {
+                                fail_pending_batch_metas(&mut metas, &e);
+                            }
+                        }
+                    }
+
+                    let has_streams = engine.has_stream_work();
+                    let mut any_stream_progress = false;
+                    if has_streams {
+                        for _ in 0..STREAM_CODEC_HOP_FRAMES {
+                            if !engine.has_stream_work() {
+                                break;
+                            }
+                            match engine.tick_streams() {
+                                Ok(progressed) => {
+                                    any_stream_progress |= progressed;
+                                }
+                                Err(e) => {
+                                    eprintln!("[vieneu] Lỗi stream scheduler: {e}");
+                                    engine.cancel_all_streams(&e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((mut handle, mut metas)) = active_batch.take() {
+                        let batch_frames = if has_streams { 12 } else { 64 };
+                        match engine.step_batch_utterances(&mut handle, batch_frames) {
+                            Ok(done) => {
+                                deliver_ready_batch_utterances(engine, &mut handle, &mut metas);
+                                if done || handle.is_done() {
+                                    fail_pending_batch_metas(
+                                        &mut metas,
+                                        "Batch kết thúc mà không trả về audio.",
+                                    );
+                                } else {
+                                    active_batch = Some((handle, metas));
+                                }
+                            }
+                            Err(e) => {
+                                deliver_ready_batch_utterances(engine, &mut handle, &mut metas);
+                                fail_pending_batch_metas(&mut metas, &e);
+                            }
+                        }
+                    } else if has_streams && !any_stream_progress && engine.has_stream_work() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                } else {
+                    while let Some(item) = pending_batches.pop_front() {
+                        let _ = item
+                            .meta
+                            .reply
+                            .send(Err("Engine chưa được nạp.".to_string()));
+                    }
+                    if let Some((_, mut metas)) = active_batch.take() {
+                        fail_pending_batch_metas(&mut metas, "Engine chưa được nạp.");
+                    }
+                }
+                model_loaded.store(slot.is_some(), Ordering::Release);
+            }
         })
         .expect("failed to spawn VieNeu engine worker thread");
     tx
@@ -592,19 +1124,19 @@ fn handle_stream(
     params: &SynthParams,
     seed: Option<u64>,
     wav_header: bool,
-    chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
+    sink: &mut dyn StreamChunkSink,
 ) {
     let resolved = match resolve_emb_and_codes(engine, voice, custom_profile) {
         Ok(v) => v,
         Err(e) => {
-            let _ = chunk_tx.blocking_send(Err(e));
+            sink.send_error(e);
             return;
         }
     };
     let sr = engine.sample_rate();
     if wav_header {
         let hdr = streaming_wav_header(sr);
-        if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&hdr))).is_err() {
+        if sink_send_blocking(sink, hdr.to_vec()).is_err() {
             return;
         }
     }
@@ -621,13 +1153,11 @@ fn handle_stream(
                 return Ok(());
             }
             let pcm = samples_to_pcm16_bytes(chunk);
-            chunk_tx
-                .blocking_send(Ok(Bytes::from(pcm)))
-                .map_err(|_| "Client disconnected".to_string())
+            sink_send_blocking(sink, pcm)
         },
     );
     if let Err(e) = res {
-        let _ = chunk_tx.blocking_send(Err(e));
+        sink.send_error(e);
     }
 }
 
@@ -685,7 +1215,7 @@ fn handle_oneshot_clone_stream(
     params: &SynthParams,
     seed: Option<u64>,
     wav_header: bool,
-    chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
+    sink: &mut dyn StreamChunkSink,
 ) {
     let profile = match engine.enroll_voice_profile(
         ref_path,
@@ -695,14 +1225,14 @@ fn handle_oneshot_clone_stream(
     ) {
         Ok(v) => v,
         Err(e) => {
-            let _ = chunk_tx.blocking_send(Err(e));
+            sink.send_error(e);
             return;
         }
     };
     let sr = engine.sample_rate();
     if wav_header {
         let hdr = streaming_wav_header(sr);
-        if chunk_tx.blocking_send(Ok(Bytes::copy_from_slice(&hdr))).is_err() {
+        if sink_send_blocking(sink, hdr.to_vec()).is_err() {
             return;
         }
     }
@@ -719,13 +1249,11 @@ fn handle_oneshot_clone_stream(
                 return Ok(());
             }
             let pcm = samples_to_pcm16_bytes(chunk);
-            chunk_tx
-                .blocking_send(Ok(Bytes::from(pcm)))
-                .map_err(|_| "Client disconnected".to_string())
+            sink_send_blocking(sink, pcm)
         },
     );
     if let Err(e) = res {
-        let _ = chunk_tx.blocking_send(Err(e));
+        sink.send_error(e);
     }
 }
 
@@ -950,6 +1478,9 @@ async fn handle_health(State(state): State<ApiState>) -> impl IntoResponse {
         "backend": state.meta.backend_label,
         "model_loaded": state.meta.model_loaded.load(Ordering::Acquire),
         "idle_timeout_secs": state.meta.idle_timeout_secs,
+        "max_batch_size": state.meta.max_batch_size,
+        "max_streams": state.meta.max_streams,
+        "cuda_graphs": state.meta.cuda_graphs,
         "sample_rate": state.meta.sample_rate,
         "preset_voices": state.meta.preset_infos.len(),
         "custom_voices": custom_count,
@@ -1128,6 +1659,41 @@ fn notice_headers(meta: &ServerMeta, req: &SynthOverrides, stream_buffered: bool
     out
 }
 
+fn build_streaming_response(
+    chunk_rx: mpsc::Receiver<Result<Bytes, String>>,
+    stats: Arc<StreamSinkStats>,
+    wav_header: bool,
+    sample_rate: u32,
+    backend_label: Option<&str>,
+    notices: Vec<(HeaderName, HeaderValue)>,
+) -> Response {
+    let byte_stream = stream::unfold((chunk_rx, stats), |(mut rx, stats)| async move {
+        let item = rx.recv().await?;
+        mark_stream_item_drained(&item, &stats);
+        let mapped = item.map_err(std::io::Error::other);
+        Some((mapped, (rx, stats)))
+    });
+    let content_type = if wav_header {
+        "audio/wav".to_string()
+    } else {
+        format!(
+            "audio/pcm; rate={sample_rate}; encoding=signed-int; bits=16; channels=1"
+        )
+    };
+    let mut resp = Response::new(Body::from_stream(byte_stream));
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Some(label) = backend_label {
+        if let Ok(val) = HeaderValue::from_str(label) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-backend"), val);
+        }
+    }
+    resp.headers_mut().extend(notices);
+    resp
+}
+
 async fn handle_audio_speech(
     State(state): State<ApiState>,
     Json(req): Json<SpeechRequest>,
@@ -1160,7 +1726,7 @@ async fn handle_audio_speech(
 
     if want_stream && (format == "wav" || format == "pcm") {
         let wav_header = format == "wav";
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, String>>(16);
+        let (sink, chunk_rx, stats) = new_stream_channel();
         let cmd = EngineCmd::SynthesizeStream {
             text,
             voice,
@@ -1168,34 +1734,19 @@ async fn handle_audio_speech(
             params,
             seed,
             wav_header,
-            chunk_tx,
+            sink,
         };
         if state.tx.send(cmd).await.is_err() {
             return err_json(StatusCode::SERVICE_UNAVAILABLE, "Engine worker đang dừng.");
         }
-        let byte_stream = stream::unfold(chunk_rx, |mut rx| async move {
-            let item = rx.recv().await?;
-            let mapped = item.map_err(std::io::Error::other);
-            Some((mapped, rx))
-        });
-        let content_type = if wav_header {
-            "audio/wav".to_string()
-        } else {
-            format!(
-                "audio/pcm; rate={}; encoding=signed-int; bits=16; channels=1",
-                state.meta.sample_rate
-            )
-        };
-        let mut resp = Response::new(Body::from_stream(byte_stream));
-        if let Ok(ct) = HeaderValue::from_str(&content_type) {
-            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-        }
-        if let Ok(val) = HeaderValue::from_str(&state.meta.backend_label) {
-            resp.headers_mut()
-                .insert(HeaderName::from_static("x-backend"), val);
-        }
-        resp.headers_mut().extend(notices);
-        return resp;
+        return build_streaming_response(
+            chunk_rx,
+            stats,
+            wav_header,
+            state.meta.sample_rate,
+            Some(state.meta.backend_label.as_str()),
+            notices,
+        );
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -1586,37 +2137,29 @@ async fn handle_audio_clone(
     );
     if (want_stream || format == "pcm") && (format == "wav" || format == "pcm") {
         let wav_header = format == "wav";
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, String>>(16);
+        let (sink, chunk_rx, stats) = new_stream_channel();
         let cmd = EngineCmd::OneShotCloneStream {
             ref_path,
             text,
             params,
             seed,
             wav_header,
-            chunk_tx,
+            sink,
         };
-        if state.tx.send(cmd).await.is_err() {
+        if let Err(send_err) = state.tx.send(cmd).await {
+            if let EngineCmd::OneShotCloneStream { ref_path, .. } = send_err.0 {
+                let _ = std::fs::remove_file(ref_path);
+            }
             return err_json(StatusCode::SERVICE_UNAVAILABLE, "Engine worker đang dừng.");
         }
-        let byte_stream = stream::unfold(chunk_rx, |mut rx| async move {
-            let item = rx.recv().await?;
-            let mapped = item.map_err(std::io::Error::other);
-            Some((mapped, rx))
-        });
-        let content_type = if wav_header {
-            "audio/wav".to_string()
-        } else {
-            format!(
-                "audio/pcm; rate={}; encoding=signed-int; bits=16; channels=1",
-                state.meta.sample_rate
-            )
-        };
-        let mut resp = Response::new(Body::from_stream(byte_stream));
-        if let Ok(ct) = HeaderValue::from_str(&content_type) {
-            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-        }
-        resp.headers_mut().extend(notices);
-        return resp;
+        return build_streaming_response(
+            chunk_rx,
+            stats,
+            wav_header,
+            state.meta.sample_rate,
+            None,
+            notices,
+        );
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -1771,15 +2314,22 @@ async fn shutdown_signal() {
 
 pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
     let t_load = Instant::now();
-    let engine = VieNeuEngine::load_variant_with_backend(
+    let mut engine = VieNeuEngine::load_variant_with_backend(
         &cfg.home,
         &cfg.variant,
         cfg.backend,
         cfg.threads,
         cfg.want_cuda,
     )?;
+    apply_batch_config(
+        &mut engine,
+        cfg.max_batch_size,
+        cfg.max_streams,
+        cfg.use_cuda_graphs,
+    );
     let load_ms = t_load.elapsed().as_millis();
     let model_loaded = Arc::new(AtomicBool::new(true));
+    let batched_turbo_enabled = engine.is_batched_turbo_enabled();
 
     let meta = Arc::new(ServerMeta {
         model_name: engine.model_name(),
@@ -1791,6 +2341,9 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             .to_string(),
         preset_infos: engine.list_preset_voice_infos(),
         idle_timeout_secs: cfg.idle_timeout_secs,
+        max_batch_size: engine.max_batch_size(),
+        max_streams: engine.max_streams(),
+        cuda_graphs: engine.use_cuda_graphs(),
         model_loaded: model_loaded.clone(),
         defaults: cfg.defaults.clone(),
         is_nano: engine.is_nano(),
@@ -1804,6 +2357,9 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
             threads: cfg.threads,
             want_cuda: cfg.want_cuda,
             idle_timeout_secs: cfg.idle_timeout_secs,
+            max_batch_size: cfg.max_batch_size,
+            max_streams: cfg.max_streams,
+            use_cuda_graphs: cfg.use_cuda_graphs,
         },
         model_loaded,
     );
@@ -1831,6 +2387,12 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
         "  Model   : {} ({}) | load={} ms",
         meta.model_name, meta.backend_label, load_ms
     );
+    if batched_turbo_enabled {
+        println!(
+            "  Batching: max_batch_size={} | max_streams={} | cuda_graphs={}",
+            meta.max_batch_size, meta.max_streams, meta.cuda_graphs
+        );
+    }
     if cfg.idle_timeout_secs > 0 {
         println!(
             "  Idle RAM: tự giải phóng sau {}s nhàn rỗi (--idle-timeout 0 để giữ luôn)",
@@ -1861,7 +2423,6 @@ pub async fn run_http_server(cfg: ServerConfig) -> Result<(), String> {
 mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
-    use std::sync::atomic::AtomicUsize;
     use vieneu_tts::VOICE_SAMPLE_RATE;
 
     struct TrackedEngine {
@@ -1901,6 +2462,9 @@ mod tests {
                     is_default: true,
                 }],
                 idle_timeout_secs,
+                max_batch_size: 1,
+                max_streams: 1,
+                cuda_graphs: false,
                 model_loaded,
                 defaults: SynthOverrides::default(),
                 is_nano: false,
@@ -1912,6 +2476,38 @@ mod tests {
     fn mock_state(api_key: Option<String>) -> ApiState {
         let (tx, _rx) = mpsc::channel(4);
         mock_state_with_tx(api_key, 20, Arc::new(AtomicBool::new(true)), tx)
+    }
+
+    #[test]
+    fn test_channel_stream_sink_accounting_backpressure_and_closed() {
+        let (mut sink, mut rx, stats) = new_stream_channel();
+        assert!(!sink.is_closed());
+        assert_eq!(sink.buffered_bytes(), 0);
+
+        assert_eq!(sink.try_send_bytes(vec![1, 2, 3, 4]), StreamSendStatus::Sent);
+        assert_eq!(sink.buffered_bytes(), 4);
+        assert_eq!(sink.try_send_bytes(vec![5; 6]), StreamSendStatus::Sent);
+        assert_eq!(sink.buffered_bytes(), 10);
+
+        for _ in 0..(STREAM_CHANNEL_CAPACITY - 2) {
+            assert_eq!(sink.try_send_bytes(vec![0u8]), StreamSendStatus::Sent);
+        }
+        let full_bytes = 10 + (STREAM_CHANNEL_CAPACITY - 2);
+        assert_eq!(sink.buffered_bytes(), full_bytes);
+        assert_eq!(sink.try_send_bytes(vec![9, 8, 7]), StreamSendStatus::Full);
+        assert_eq!(sink.buffered_bytes(), full_bytes);
+
+        let first = rx.try_recv().unwrap();
+        mark_stream_item_drained(&first, &stats);
+        assert_eq!(sink.buffered_bytes(), full_bytes - 4);
+
+        sink.send_error("boom".to_string());
+        assert_eq!(sink.buffered_bytes(), full_bytes - 4);
+
+        drop(rx);
+        assert!(sink.is_closed());
+        assert_eq!(sink.try_send_bytes(vec![1, 2]), StreamSendStatus::Closed);
+        assert_eq!(sink.buffered_bytes(), full_bytes - 4);
     }
 
     #[test]
@@ -2043,6 +2639,9 @@ mod tests {
         assert_eq!(val["sample_rate"], 48000);
         assert_eq!(val["model_loaded"], true);
         assert_eq!(val["idle_timeout_secs"], 20);
+        assert_eq!(val["max_batch_size"], 1);
+        assert_eq!(val["max_streams"], 1);
+        assert_eq!(val["cuda_graphs"], false);
 
         // 2. /v1/models rejected without Bearer token
         let resp = app

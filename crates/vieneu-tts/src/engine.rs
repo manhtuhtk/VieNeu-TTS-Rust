@@ -84,6 +84,8 @@ const DEFAULT_REP_WINDOW: usize = 64;
 const BABBLE_MAX_SYLLABLES: usize = 3;
 const BABBLE_MAX_RETRIES: usize = 2;
 pub const DEFAULT_CLONE_CANDIDATES: usize = 4;
+pub const DEFAULT_GPU_MAX_BATCH_SIZE: usize = 32;
+pub const DEFAULT_GPU_MAX_STREAMS: usize = 16;
 const BURST_THRESH_DB: f32 = -18.0;
 const BURST_MIN_GAP_MS: usize = 60;
 const BURST_MIN_MS: usize = 30;
@@ -1453,7 +1455,7 @@ fn onset_rms_10ms(wav: &[f32], sr: u32) -> f32 {
     mean_sq.sqrt()
 }
 
-fn micro_fade_in(wav: &mut [f32], sr: u32) {
+pub(crate) fn micro_fade_in(wav: &mut [f32], sr: u32) {
     if wav.first().copied().unwrap_or(0.0).abs() <= 0.002 {
         return;
     }
@@ -1556,7 +1558,7 @@ const STEERED_LEAD_KEEP_SECS: f64 = 0.10;
 /// first word (Xuân Vĩnh with `buồn`); a normal lead-in passes through untouched, sample for
 /// sample. Works on a stream: feed pieces of any size to [`LeadGate::push`], then
 /// [`LeadGate::finish`].
-struct LeadGate {
+pub(crate) struct LeadGate {
     win: usize,
     keep: usize,
     max_lead: usize,
@@ -1570,7 +1572,7 @@ struct LeadGate {
 }
 
 impl LeadGate {
-    fn new(sr: u32) -> Self {
+    pub(crate) fn new(sr: u32) -> Self {
         Self {
             win: ((0.01 * sr as f64) as usize).max(1),
             keep: (STEERED_LEAD_KEEP_SECS * sr as f64) as usize,
@@ -1583,7 +1585,7 @@ impl LeadGate {
         }
     }
 
-    fn push(&mut self, wav: &[f32]) -> Vec<f32> {
+    pub(crate) fn push(&mut self, wav: &[f32]) -> Vec<f32> {
         if self.open {
             return wav.to_vec();
         }
@@ -1615,7 +1617,7 @@ impl LeadGate {
     }
 
     /// Whatever is still held back when the chunk ends without ever getting loud.
-    fn finish(&mut self) -> Vec<f32> {
+    pub(crate) fn finish(&mut self) -> Vec<f32> {
         let mut out = std::mem::take(&mut self.held);
         out.append(&mut self.partial);
         self.open = true;
@@ -1630,7 +1632,7 @@ impl LeadGate {
     }
 }
 
-fn pause_pad_samples(prev_wav: &[f32], next_wav: &[f32], sr: u32, pause_s: f64) -> usize {
+pub(crate) fn pause_pad_samples(prev_wav: &[f32], next_wav: &[f32], sr: u32, pause_s: f64) -> usize {
     let (lead_prev, mut tail) = edge_silence(prev_wav, sr);
     if lead_prev == prev_wav.len() {
         tail = prev_wav.len();
@@ -3217,6 +3219,11 @@ pub struct VieNeuEngine {
     /// Set while a chunk is voiced with an embedding moved by emotion steering or an
     /// `--emotion-ref` blend: that embedding, which is also the speaker-similarity rerank target.
     rerank_target: Option<Vec<f32>>,
+    max_batch_size: usize,
+    max_streams: usize,
+    use_cuda_graphs: bool,
+    batched_runner: Option<crate::batched_turbo::BatchedTurboRunner>,
+    stream_scheduler: Option<crate::turbo_stream_scheduler::TurboStreamScheduler>,
 }
 
 impl VieNeuEngine {
@@ -3354,6 +3361,11 @@ impl VieNeuEngine {
                 emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
                 rerank_target: None,
+                max_batch_size: 1,
+                max_streams: 1,
+                use_cuda_graphs: false,
+                batched_runner: None,
+                stream_scheduler: None,
             });
         }
 
@@ -3545,6 +3557,7 @@ impl VieNeuEngine {
             };
             let backend_label = model.backend_label.clone();
             let sample_rate = codec.sample_rate;
+            let on_cuda = model.device.is_cuda();
             return Ok(Self {
                 root: root.to_path_buf(),
                 checkpoint_dir: ckpt_dir_for_extras,
@@ -3573,6 +3586,19 @@ impl VieNeuEngine {
                 emotion_ref_cache: HashMap::new(),
                 last_raw_ref_emb: None,
                 rerank_target: None,
+                max_batch_size: if on_gpu {
+                    DEFAULT_GPU_MAX_BATCH_SIZE
+                } else {
+                    1
+                },
+                max_streams: if on_gpu {
+                    DEFAULT_GPU_MAX_STREAMS
+                } else {
+                    1
+                },
+                use_cuda_graphs: on_cuda,
+                batched_runner: None,
+                stream_scheduler: None,
             });
         }
 
@@ -3699,6 +3725,11 @@ impl VieNeuEngine {
             emotion_ref_cache: HashMap::new(),
             last_raw_ref_emb: None,
             rerank_target: None,
+            max_batch_size: 1,
+            max_streams: 1,
+            use_cuda_graphs: false,
+            batched_runner: None,
+            stream_scheduler: None,
         })
     }
 
@@ -3907,6 +3938,332 @@ impl VieNeuEngine {
 
     pub fn tokenizer(&self) -> &VieNeuTokenizer {
         &self.tokenizer
+    }
+
+    /// Configures dynamic batching, concurrent streaming slots, and CUDA Graph capture for
+    /// Candle `v3-Turbo`. Clamps sizes to `1..=64` and invalidates cached runners when changed.
+    pub fn set_batch_config(
+        &mut self,
+        max_batch_size: usize,
+        max_streams: usize,
+        use_cuda_graphs: bool,
+    ) {
+        let mb = max_batch_size.clamp(1, 64);
+        let ms = max_streams.clamp(1, 64);
+        let batch_changed = mb != self.max_batch_size;
+        let stream_changed = ms != self.max_streams;
+        let graphs_changed = use_cuda_graphs != self.use_cuda_graphs;
+        self.max_batch_size = mb;
+        self.max_streams = ms;
+        self.use_cuda_graphs = use_cuda_graphs;
+        if batch_changed || stream_changed {
+            self.batched_runner = None;
+            if stream_changed {
+                if let Some(mut sched) = self.stream_scheduler.take() {
+                    sched.cancel_all("Stream scheduler reconfigured");
+                }
+            }
+        } else if graphs_changed {
+            if let Some(runner) = self.batched_runner.as_mut() {
+                runner.batch_graphs.set_enabled(use_cuda_graphs);
+                runner.stream_graph.set_enabled(use_cuda_graphs);
+            }
+        }
+    }
+
+    pub fn max_batch_size(&self) -> usize {
+        self.max_batch_size
+    }
+
+    pub fn max_streams(&self) -> usize {
+        self.max_streams
+    }
+
+    pub fn use_cuda_graphs(&self) -> bool {
+        self.use_cuda_graphs
+    }
+
+    pub fn is_gpu_candle_turbo(&self) -> bool {
+        matches!(
+            &self.core,
+            EngineCore::CandleTurbo { model, .. }
+                if matches!(
+                    model.device,
+                    candle_core::Device::Cuda(_) | candle_core::Device::Metal(_)
+                )
+        )
+    }
+
+    pub fn is_batched_turbo_enabled(&self) -> bool {
+        match &self.core {
+            EngineCore::CandleTurbo { model, .. } => {
+                !model.is_host_fast()
+                    && (self.max_batch_size > 1
+                        || self.max_streams > 1
+                        || matches!(
+                            model.device,
+                            candle_core::Device::Cuda(_) | candle_core::Device::Metal(_)
+                        ))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn ensure_batched_runner(&mut self) -> Result<(), String> {
+        if self.batched_runner.is_some() {
+            return Ok(());
+        }
+        let EngineCore::CandleTurbo { model, .. } = &self.core else {
+            return Err("BatchedTurboRunner chỉ hỗ trợ backend Candle v3-Turbo.".to_string());
+        };
+        let style_ids = [
+            self.cfg.style_ids[0].max(0) as usize,
+            self.cfg.style_ids[1].max(0) as usize,
+            self.cfg.style_ids[2].max(0) as usize,
+        ];
+        let (xvec_w, xvec_b, xvec_ln_w, xvec_ln_b) = if self.cfg.use_speaker_embedding {
+            (
+                self.heads.xvec_w.as_deref(),
+                self.heads.xvec_b.as_deref(),
+                self.heads.xvec_ln_w.as_deref(),
+                self.heads.xvec_ln_b.as_deref(),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let heads = crate::batched_turbo::DeviceTurboHeads::from_host_weights(
+            &self.heads.text_emb,
+            &self.heads.audio_emb,
+            self.heads.text_vocab,
+            self.heads.audio_vocab,
+            self.cfg.n_vq,
+            self.heads.hidden,
+            self.cfg.sgs.max(0) as usize,
+            &style_ids,
+            xvec_w,
+            xvec_b,
+            xvec_ln_w,
+            xvec_ln_b,
+            self.heads.xvec_ln_eps,
+            self.heads.spk_dim,
+            model.dtype(),
+            model.device(),
+        )?;
+        if model.device().is_cuda() {
+            model.prewarm_quantized_cuda(self.max_batch_size.max(self.max_streams) * 256)?;
+        }
+        let runner = crate::batched_turbo::BatchedTurboRunner::new_with_eos(
+            model,
+            heads,
+            self.max_batch_size,
+            self.max_streams,
+            self.cfg.eos_speech.max(0) as u32,
+            self.use_cuda_graphs,
+        )?;
+        self.batched_runner = Some(runner);
+        Ok(())
+    }
+
+    pub fn ensure_stream_scheduler(&mut self) -> Result<(), String> {
+        self.ensure_batched_runner()?;
+        if self.stream_scheduler.is_some() {
+            return Ok(());
+        }
+        let EngineCore::CandleTurbo { model, codec } = &self.core else {
+            return Err("TurboStreamScheduler chỉ hỗ trợ backend Candle v3-Turbo.".to_string());
+        };
+        let on_gpu = matches!(
+            model.device,
+            candle_core::Device::Cuda(_) | candle_core::Device::Metal(_)
+        );
+        let leadin = if on_gpu {
+            crate::turbo_stream_scheduler::STREAM_LEADIN_FRAMES
+        } else {
+            STREAM_LEADIN_FRAMES
+        };
+        let sched = crate::turbo_stream_scheduler::TurboStreamScheduler::new(
+            codec,
+            self.max_streams,
+            self.sample_rate,
+            leadin,
+        )?;
+        self.stream_scheduler = Some(sched);
+        Ok(())
+    }
+
+    /// Pre-plans a multi-chunk streaming request (prosody chunking, emotion steering,
+    /// `emotion_ref` blending, frame bounds, and prompt rows) for [`TurboStreamScheduler`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_stream_request(
+        &mut self,
+        text: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        params: &SynthParams,
+        seed: Option<u64>,
+        wav_header: bool,
+        sink: Box<dyn crate::turbo_stream_scheduler::StreamChunkSink>,
+    ) -> Result<crate::turbo_stream_scheduler::StreamJobRequest, String> {
+        self.note_unsteered_knobs(params);
+        let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
+        let planned = crate::prosody::plan_prosody_chunks(
+            &self.g2p,
+            text,
+            params.max_chars,
+            voice_base_style,
+            params.prosody_mode,
+            params.style_override,
+            params.emotion_override,
+            self.steer_strength(params),
+        );
+        if planned.is_empty() {
+            return Ok(crate::turbo_stream_scheduler::StreamJobRequest {
+                chunks: Vec::new(),
+                sample_rate: self.sample_rate,
+                wav_header,
+                seed,
+                sink,
+            });
+        }
+        let resolved_em_ref = if let Some(ref er) = params.emotion_ref {
+            Some(self.resolve_emotion_reference(
+                er,
+                params.denoise,
+                params.emotion_ref_allow_paths,
+            )?)
+        } else {
+            None
+        };
+        let ref_codes: Option<&[Vec<i64>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.codes.as_deref())
+            .or(ref_codes);
+        let voice_emb = self.emotion_voice_emb(speaker_emb, resolved_em_ref.as_ref(), params);
+        let base_speed = params.nano_speed.clamp(0.5, 2.0);
+        let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
+            1.0f64
+        } else {
+            1.0 / (base_speed as f64)
+        };
+        let mut chunks = Vec::with_capacity(planned.len());
+        for (ci, pc) in planned.iter().enumerate() {
+            let ph = phonemize_text_with_emotions(&self.g2p, &pc.text);
+            let temperature = (params.temperature + pc.temp_delta).clamp(0.0, 1.5);
+            let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+            let chunk_emb = crate::emotion_steer::steer_speaker_emb(
+                &voice_emb,
+                pc.emotion,
+                params.emotion_strength,
+            );
+            let moved_emb = matches!(voice_emb, std::borrow::Cow::Owned(_))
+                || matches!(chunk_emb, std::borrow::Cow::Owned(_));
+            // Validate speaker embedding eagerly (exact parity with `infer_stream_text_with_voice`).
+            let _ = self.speaker_anchor(&chunk_emb)?;
+            let anchor_f32 = self
+                .cfg
+                .use_speaker_embedding
+                .then(|| chunk_emb.to_vec());
+            let cap = if params.frame_cap {
+                params.max_new_frames.min(max_expected_frames(&ph))
+            } else {
+                params.max_new_frames
+            };
+            let min_frames = if params.frame_cap {
+                min_expected_frames(&ph).min(cap)
+            } else {
+                0
+            };
+            let eff_ref = if params.use_ref_codes {
+                ref_codes
+            } else {
+                None
+            };
+            let rows = self.build_rows(&ph, eff_ref);
+            let prev_post_gap_secs = if ci > 0 {
+                planned[ci - 1].post_gap_secs * pause_scale
+            } else {
+                0.0
+            };
+            chunks.push(crate::turbo_stream_scheduler::StreamChunkSpec {
+                rows,
+                anchor_f32,
+                style_weights: pc.style_weights,
+                moved_emb,
+                temperature,
+                top_k: params.top_k,
+                top_p: params.top_p,
+                repetition_penalty: params.repetition_penalty,
+                repetition_window: params.repetition_window,
+                min_frames,
+                max_frames: cap,
+                varispeed: pc.varispeed,
+                chunk_speed,
+                acoustic: pc.acoustic,
+                prev_post_gap_secs,
+            });
+        }
+        Ok(crate::turbo_stream_scheduler::StreamJobRequest {
+            chunks,
+            sample_rate: self.sample_rate,
+            wav_header,
+            seed,
+            sink,
+        })
+    }
+
+    pub fn enqueue_stream_request(
+        &mut self,
+        req: crate::turbo_stream_scheduler::StreamJobRequest,
+    ) -> Result<(), String> {
+        if req.chunks.is_empty() {
+            return Ok(());
+        }
+        self.ensure_stream_scheduler()?;
+        if let Some(sched) = self.stream_scheduler.as_mut() {
+            sched.enqueue(req);
+        }
+        Ok(())
+    }
+
+    pub fn tick_streams(&mut self) -> Result<bool, String> {
+        if !self.has_stream_work() {
+            return Ok(false);
+        }
+        self.ensure_batched_runner()?;
+        let audio_pad = self.cfg.audio_pad;
+        match (
+            &self.core,
+            self.batched_runner.as_mut(),
+            self.stream_scheduler.as_mut(),
+        ) {
+            (EngineCore::CandleTurbo { model, codec }, Some(runner), Some(sched)) => {
+                sched.tick(model, runner, codec, audio_pad)
+            }
+            _ => Err("Stream scheduler chưa sẵn sàng.".to_string()),
+        }
+    }
+
+    pub fn has_stream_work(&self) -> bool {
+        self.stream_scheduler
+            .as_ref()
+            .is_some_and(|s| s.has_work())
+    }
+
+    pub fn is_stream_scheduler_idle(&self) -> bool {
+        self.stream_scheduler
+            .as_ref()
+            .is_none_or(|s| s.is_completely_idle())
+    }
+
+    pub fn cancel_all_streams(&mut self, reason: &str) {
+        if let Some(sched) = self.stream_scheduler.as_mut() {
+            sched.cancel_all(reason);
+        }
+    }
+
+    pub fn clear_batched_caches(&mut self) {
+        self.batched_runner = None;
+        self.stream_scheduler = None;
     }
 
     /// Enrolls a reference audio clip (`.wav`, `.mp3`, `.m4a`, `.ogg`, etc.) into a
@@ -5588,6 +5945,19 @@ impl VieNeuEngine {
         if planned.is_empty() {
             return Ok(Vec::new());
         }
+        if self.is_batched_turbo_enabled() {
+            let req = BatchUtteranceReq {
+                text: text.to_string(),
+                speaker_emb: speaker_emb.to_vec(),
+                ref_codes: ref_codes.map(|rc| rc.to_vec()),
+                raw_ref_emb: raw_ref_emb.map(|re| re.to_vec()),
+                params: params.clone(),
+                is_cloning,
+                seed: None,
+            };
+            let mut results = self.infer_batch_utterances(&[req], rng)?;
+            return results.pop().unwrap_or_else(|| Ok(Vec::new()));
+        }
         let resolved_em_ref = if let Some(ref er) = params.emotion_ref {
             Some(self.resolve_emotion_reference(
                 er,
@@ -5725,6 +6095,86 @@ impl VieNeuEngine {
             self.steer_strength(params),
         );
         if planned.is_empty() {
+            return Ok(());
+        }
+        if self.is_batched_turbo_enabled() {
+            struct F32CollectorSink {
+                chunks: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<f32>>>>,
+                err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+                closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl crate::turbo_stream_scheduler::StreamChunkSink for F32CollectorSink {
+                fn is_closed(&self) -> bool {
+                    self.closed.load(std::sync::atomic::Ordering::Acquire)
+                }
+                fn buffered_bytes(&self) -> usize {
+                    0
+                }
+                fn last_drain_age_ms(&self) -> u64 {
+                    0
+                }
+                fn try_send_bytes(&mut self, _data: Vec<u8>) -> crate::turbo_stream_scheduler::StreamSendStatus {
+                    if self.is_closed() {
+                        crate::turbo_stream_scheduler::StreamSendStatus::Closed
+                    } else {
+                        crate::turbo_stream_scheduler::StreamSendStatus::Sent
+                    }
+                }
+                fn try_send_f32(&mut self, samples: &[f32]) -> Option<crate::turbo_stream_scheduler::StreamSendStatus> {
+                    if self.is_closed() {
+                        return Some(crate::turbo_stream_scheduler::StreamSendStatus::Closed);
+                    }
+                    if let Ok(mut q) = self.chunks.lock() {
+                        q.push_back(samples.to_vec());
+                    }
+                    Some(crate::turbo_stream_scheduler::StreamSendStatus::Sent)
+                }
+                fn send_error(&mut self, err: String) {
+                    if let Ok(mut slot) = self.err.lock() {
+                        *slot = Some(err);
+                    }
+                }
+            }
+
+            let chunks_q = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let err_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink = F32CollectorSink {
+                chunks: chunks_q.clone(),
+                err: err_slot.clone(),
+                closed: closed.clone(),
+            };
+            let seed = rng.r#gen::<u64>();
+            let req = self.plan_stream_request(
+                text,
+                speaker_emb,
+                ref_codes,
+                params,
+                Some(seed),
+                false,
+                Box::new(sink),
+            )?;
+            self.enqueue_stream_request(req)?;
+            while self.has_stream_work() {
+                self.tick_streams()?;
+                loop {
+                    let next = chunks_q.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(buf) = next else { break };
+                    if let Err(e) = on_chunk(&buf) {
+                        closed.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = self.tick_streams();
+                        return Err(e);
+                    }
+                }
+            }
+            loop {
+                let next = chunks_q.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(buf) = next else { break };
+                on_chunk(&buf)?;
+            }
+            if let Some(e) = err_slot.lock().ok().and_then(|mut s| s.take()) {
+                return Err(e);
+            }
             return Ok(());
         }
         let resolved_em_ref = if let Some(ref er) = params.emotion_ref {
@@ -6165,6 +6615,652 @@ impl VieNeuEngine {
     }
 }
 
+/// Request entry for cross-request coalescing (`server.rs`) and cross-scene batching (`worker`).
+#[derive(Debug, Clone)]
+pub struct BatchUtteranceReq {
+    pub text: String,
+    pub speaker_emb: Vec<f32>,
+    pub ref_codes: Option<Vec<Vec<i64>>>,
+    pub raw_ref_emb: Option<Vec<f32>>,
+    pub params: SynthParams,
+    pub is_cloning: bool,
+    pub seed: Option<u64>,
+}
+
+struct PlannedChunkTask {
+    rows: Vec<Vec<i64>>,
+    /// Raw speaker embedding (`spk_dim`), projected via `DeviceTurboHeads::project_speaker_anchor`.
+    anchor_f32: Option<Vec<f32>>,
+    style_weights: [f32; 3],
+    phonemes: String,
+    moved_emb: bool,
+    rerank_target: Vec<f32>,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    rep_penalty: f32,
+    rep_window: usize,
+    frame_cap: bool,
+    min_frames: usize,
+    cap: usize,
+    babble_retries: usize,
+    eff_candidates: usize,
+    varispeed: f32,
+    chunk_speed: f32,
+    acoustic: crate::prosody::AcousticProfile,
+    next_rng: StdRng,
+}
+
+struct ChunkTaskState {
+    spec: PlannedChunkTask,
+    attempt: usize,
+    best_wav: Option<Vec<f32>>,
+    best_eval: Option<BabbleAssessment>,
+    best_sim_wav: Option<Vec<f32>>,
+    best_sim: Option<f32>,
+}
+
+struct BatchUtteranceState {
+    gap_secs: Vec<f64>,
+    chunk_indices: Vec<usize>,
+    finalized: bool,
+}
+
+enum BatchPhase {
+    LaunchNext,
+    Stepping(crate::batched_turbo::ActiveBatchJob, Vec<(usize, usize)>),
+    Done,
+}
+
+/// Resumable handle enabling `server.rs` to interleave live streaming ticks with bounded
+/// decode quanta of coalesced non-streaming batch requests.
+pub struct BatchQuantumHandle {
+    utterances: Vec<BatchUtteranceState>,
+    tasks: Vec<ChunkTaskState>,
+    pending_slices: VecDeque<Vec<(usize, usize)>>,
+    phase: BatchPhase,
+    ready: VecDeque<(usize, Result<Vec<f32>, String>)>,
+    sample_rate: u32,
+}
+
+impl BatchQuantumHandle {
+    pub fn is_done(&self) -> bool {
+        matches!(self.phase, BatchPhase::Done)
+    }
+}
+
+fn pack_chunk_slices(items: &[(usize, usize)], max_batch_size: usize) -> VecDeque<Vec<(usize, usize)>> {
+    let max_b = max_batch_size.max(1);
+    let mut slices = VecDeque::new();
+    let mut cur: Vec<(usize, usize)> = Vec::new();
+    let mut cur_sum = 0usize;
+    for &(task_idx, n_cands) in items {
+        let count = n_cands.max(1);
+        if count <= max_b {
+            if cur_sum + count > max_b && !cur.is_empty() {
+                slices.push_back(std::mem::take(&mut cur));
+                cur_sum = 0;
+            }
+            cur.push((task_idx, count));
+            cur_sum += count;
+        } else {
+            if !cur.is_empty() {
+                slices.push_back(std::mem::take(&mut cur));
+                cur_sum = 0;
+            }
+            let mut rem = count;
+            while rem > 0 {
+                let take = rem.min(max_b);
+                slices.push_back(vec![(task_idx, take)]);
+                rem -= take;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        slices.push_back(cur);
+    }
+    slices
+}
+
+fn post_dsp_chunk(
+    raw_w: Vec<f32>,
+    sr: u32,
+    moved_emb: bool,
+    varispeed: f32,
+    chunk_speed: f32,
+    acoustic: crate::prosody::AcousticProfile,
+) -> Vec<f32> {
+    let mut w = if moved_emb {
+        LeadGate::trim(raw_w, sr)
+    } else {
+        raw_w
+    };
+    micro_fade_in(&mut w, sr);
+    let var_w = crate::prosody::varispeed_sinc(&w, varispeed);
+    let mut stretched = crate::wsola::time_stretch_wsola(&var_w, sr, chunk_speed);
+    crate::prosody::apply_acoustic_profile(&mut stretched, sr, acoustic);
+    stretched
+}
+
+fn finalize_completed_utterances(handle: &mut BatchQuantumHandle) {
+    let mut active_tasks = vec![false; handle.tasks.len()];
+    for slice in &handle.pending_slices {
+        for &(ti, _) in slice {
+            active_tasks[ti] = true;
+        }
+    }
+    if let BatchPhase::Stepping(_, ref slice) = handle.phase {
+        for &(ti, _) in slice {
+            active_tasks[ti] = true;
+        }
+    }
+    let sr = handle.sample_rate;
+    for (ui, utt) in handle.utterances.iter_mut().enumerate() {
+        if utt.finalized {
+            continue;
+        }
+        if utt.chunk_indices.iter().any(|&ti| active_tasks[ti]) {
+            continue;
+        }
+        let mut raw_items: Vec<(Vec<f32>, bool, f32, f32, crate::prosody::AcousticProfile)> =
+            Vec::with_capacity(utt.chunk_indices.len());
+        for &ti in &utt.chunk_indices {
+            let st = &mut handle.tasks[ti];
+            let raw_w = st
+                .best_sim_wav
+                .take()
+                .or_else(|| st.best_wav.take())
+                .unwrap_or_default();
+            raw_items.push((
+                raw_w,
+                st.spec.moved_emb,
+                st.spec.varispeed,
+                st.spec.chunk_speed,
+                st.spec.acoustic,
+            ));
+        }
+        let wavs: Vec<Vec<f32>> = if raw_items.len() <= 1 {
+            raw_items
+                .into_iter()
+                .map(|it| post_dsp_chunk(it.0, sr, it.1, it.2, it.3, it.4))
+                .collect()
+        } else {
+            let mut processed: Vec<Vec<f32>> = vec![Vec::new(); raw_items.len()];
+            std::thread::scope(|s| {
+                for (slot, item) in processed.iter_mut().zip(raw_items.into_iter()) {
+                    s.spawn(move || {
+                        *slot = post_dsp_chunk(item.0, sr, item.1, item.2, item.3, item.4);
+                    });
+                }
+            });
+            processed
+        };
+        let joined = join_audio_chunks_with_secs(&wavs, sr, &utt.gap_secs);
+        utt.finalized = true;
+        handle.ready.push_back((ui, Ok(joined)));
+    }
+}
+
+impl VieNeuEngine {
+    fn plan_batch_utterance_tasks(
+        &mut self,
+        req: &BatchUtteranceReq,
+        has_speaker_encoder: bool,
+        max_ctx: usize,
+        fallback_rng: &mut StdRng,
+    ) -> Result<(Vec<f64>, Vec<PlannedChunkTask>), String> {
+        self.note_unsteered_knobs(&req.params);
+        let voice_base_style = self.resolve_turbo_voice_style(&req.speaker_emb);
+        let planned = crate::prosody::plan_prosody_chunks(
+            &self.g2p,
+            &req.text,
+            req.params.max_chars,
+            voice_base_style,
+            req.params.prosody_mode,
+            req.params.style_override,
+            req.params.emotion_override,
+            self.steer_strength(&req.params),
+        );
+        if planned.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let resolved_em_ref = if let Some(ref er) = req.params.emotion_ref {
+            Some(self.resolve_emotion_reference(
+                er,
+                req.params.denoise,
+                req.params.emotion_ref_allow_paths,
+            )?)
+        } else {
+            None
+        };
+        let ref_codes: Option<&[Vec<i64>]> = resolved_em_ref
+            .as_ref()
+            .and_then(|r| r.codes.as_deref())
+            .or(req.ref_codes.as_deref());
+        let voice_emb =
+            self.emotion_voice_emb(&req.speaker_emb, resolved_em_ref.as_ref(), &req.params);
+        let base_speed = req.params.nano_speed.clamp(0.5, 2.0);
+        let pause_scale = if crate::wsola::is_unity_speed(base_speed) {
+            1.0f64
+        } else {
+            1.0 / (base_speed as f64)
+        };
+        let gap_secs: Vec<f64> = planned
+            .iter()
+            .map(|pc| pc.post_gap_secs * pause_scale)
+            .collect();
+        let mut utt_rng = match req.seed {
+            Some(s) => StdRng::seed_from_u64(s),
+            None => StdRng::seed_from_u64(fallback_rng.r#gen::<u64>()),
+        };
+        let want_cands = req.params.clone_candidates.clamp(
+            crate::synth_opts::range::CLONE_CANDIDATES.0,
+            crate::synth_opts::range::CLONE_CANDIDATES.1,
+        );
+        let mut tasks = Vec::with_capacity(planned.len());
+        for pc in &planned {
+            let phonemes = phonemize_text_with_emotions(&self.g2p, &pc.text);
+            let temperature = (req.params.temperature + pc.temp_delta).clamp(0.0, 1.5);
+            let chunk_speed = (base_speed * pc.tempo_mul).clamp(0.5, 2.0);
+            let chunk_emb = crate::emotion_steer::steer_speaker_emb(
+                &voice_emb,
+                pc.emotion,
+                req.params.emotion_strength,
+            );
+            let moved_emb = matches!(voice_emb, std::borrow::Cow::Owned(_))
+                || matches!(chunk_emb, std::borrow::Cow::Owned(_));
+            // Validate speaker embedding eagerly (exact parity with sequential path).
+            let _ = self.speaker_anchor(&chunk_emb)?;
+            let anchor_f32 = self
+                .cfg
+                .use_speaker_embedding
+                .then(|| chunk_emb.to_vec());
+            let cap = if req.params.frame_cap {
+                req.params.max_new_frames.min(max_expected_frames(&phonemes))
+            } else {
+                req.params.max_new_frames
+            };
+            let min_frames = if req.params.frame_cap {
+                min_expected_frames(&phonemes).min(cap)
+            } else {
+                0
+            };
+            let eff_ref = if req.params.use_ref_codes {
+                ref_codes
+            } else {
+                None
+            };
+            let rows = self.build_rows(&phonemes, eff_ref);
+            if rows.is_empty() {
+                return Err("Prompt rỗng khi lập kế hoạch batch.".to_string());
+            }
+            if rows.len().saturating_add(2) >= max_ctx {
+                return Err(format!(
+                    "Prompt vượt giới hạn ngữ cảnh ({} >= {max_ctx}).",
+                    rows.len().saturating_add(2)
+                ));
+            }
+            let rerank_target = resolve_rerank_target(
+                moved_emb.then_some(chunk_emb.as_ref()),
+                req.raw_ref_emb.as_deref(),
+                &chunk_emb,
+            )
+            .to_vec();
+            let eff_candidates =
+                if req.is_cloning && want_cands > 1 && cap <= 240 && has_speaker_encoder {
+                    want_cands
+                } else {
+                    1
+                };
+            let next_rng = StdRng::seed_from_u64(utt_rng.r#gen::<u64>());
+            tasks.push(PlannedChunkTask {
+                rows,
+                anchor_f32,
+                style_weights: pc.style_weights,
+                phonemes,
+                moved_emb,
+                rerank_target,
+                temperature,
+                top_k: req.params.top_k,
+                top_p: req.params.top_p,
+                rep_penalty: req.params.repetition_penalty,
+                rep_window: req.params.repetition_window,
+                frame_cap: req.params.frame_cap,
+                min_frames,
+                cap,
+                babble_retries: req.params.babble_retries,
+                eff_candidates,
+                varispeed: pc.varispeed,
+                chunk_speed,
+                acoustic: pc.acoustic,
+                next_rng,
+            });
+        }
+        Ok((gap_secs, tasks))
+    }
+
+    /// Starts a resumable batched generation job across one or more utterances on Candle
+    /// `v3-Turbo` (with up-to-4x prefill deduplication and greedy whole-chunk packing).
+    pub fn start_batch_utterances(
+        &mut self,
+        reqs: Vec<BatchUtteranceReq>,
+        fallback_rng: &mut StdRng,
+    ) -> Result<BatchQuantumHandle, String> {
+        if !self.is_batched_turbo_enabled() {
+            return Err("start_batch_utterances chỉ hỗ trợ Candle v3-Turbo batched mode.".to_string());
+        }
+        self.ensure_batched_runner()?;
+        let max_ctx = match (&self.core, self.batched_runner.as_ref()) {
+            (EngineCore::CandleTurbo { model, .. }, Some(runner)) => {
+                runner.batch_state.k_max.min(model.cfg().max_pos)
+            }
+            _ => return Err("BatchedTurboRunner chưa sẵn sàng.".to_string()),
+        };
+        let want_secs = reqs.iter().any(|r| {
+            r.is_cloning
+                && r.params.clone_candidates.clamp(
+                    crate::synth_opts::range::CLONE_CANDIDATES.0,
+                    crate::synth_opts::range::CLONE_CANDIDATES.1,
+                ) > 1
+        });
+        let has_speaker_encoder = want_secs && self.ensure_speaker_encoder().is_ok();
+
+        let mut utterances = Vec::with_capacity(reqs.len());
+        let mut tasks = Vec::new();
+        let mut pack_items = Vec::new();
+        let mut ready = VecDeque::new();
+
+        for (ui, req) in reqs.iter().enumerate() {
+            match self.plan_batch_utterance_tasks(
+                req,
+                has_speaker_encoder,
+                max_ctx,
+                fallback_rng,
+            ) {
+                Ok((gap_secs, utt_tasks)) => {
+                    if utt_tasks.is_empty() {
+                        utterances.push(BatchUtteranceState {
+                            gap_secs,
+                            chunk_indices: Vec::new(),
+                            finalized: true,
+                        });
+                        ready.push_back((ui, Ok(Vec::new())));
+                        continue;
+                    }
+                    let mut chunk_indices = Vec::with_capacity(utt_tasks.len());
+                    for spec in utt_tasks {
+                        let ti = tasks.len();
+                        let n_cands = spec.eff_candidates;
+                        tasks.push(ChunkTaskState {
+                            spec,
+                            attempt: 0,
+                            best_wav: None,
+                            best_eval: None,
+                            best_sim_wav: None,
+                            best_sim: None,
+                        });
+                        chunk_indices.push(ti);
+                        pack_items.push((ti, n_cands));
+                    }
+                    utterances.push(BatchUtteranceState {
+                        gap_secs,
+                        chunk_indices,
+                        finalized: false,
+                    });
+                }
+                Err(err) => {
+                    utterances.push(BatchUtteranceState {
+                        gap_secs: Vec::new(),
+                        chunk_indices: Vec::new(),
+                        finalized: true,
+                    });
+                    ready.push_back((ui, Err(err)));
+                }
+            }
+        }
+
+        let pending_slices = pack_chunk_slices(&pack_items, self.max_batch_size);
+        let phase = if pending_slices.is_empty() {
+            BatchPhase::Done
+        } else {
+            BatchPhase::LaunchNext
+        };
+        Ok(BatchQuantumHandle {
+            utterances,
+            tasks,
+            pending_slices,
+            phase,
+            ready,
+            sample_rate: self.sample_rate,
+        })
+    }
+
+    /// Advances `handle` by up to `max_frames` batched decode frames, returning `Ok(true)` once
+    /// every utterance (including selective babble retries, SECS reranking, and parallel 48 kHz
+    /// post-DSP) has completed.
+    pub fn step_batch_utterances(
+        &mut self,
+        handle: &mut BatchQuantumHandle,
+        max_frames: usize,
+    ) -> Result<bool, String> {
+        if matches!(handle.phase, BatchPhase::Done) {
+            return Ok(true);
+        }
+        self.ensure_batched_runner()?;
+
+        if matches!(handle.phase, BatchPhase::LaunchNext) {
+            let Some(slice) = handle.pending_slices.pop_front() else {
+                handle.phase = BatchPhase::Done;
+                finalize_completed_utterances(handle);
+                return Ok(true);
+            };
+            let mut items = Vec::with_capacity(slice.len());
+            for &(ti, n_cands) in &slice {
+                let st = &mut handle.tasks[ti];
+                let seed_rngs = (0..n_cands)
+                    .map(|_| StdRng::seed_from_u64(st.spec.next_rng.r#gen::<u64>()))
+                    .collect();
+                items.push(crate::batched_turbo::BatchedPromptItem {
+                    rows: st.spec.rows.clone(),
+                    anchor_f32: st.spec.anchor_f32.clone(),
+                    style_weights: st.spec.style_weights,
+                    sampling: crate::batched_turbo::BatchedRowSampling {
+                        temperature: st.spec.temperature,
+                        top_k: st.spec.top_k,
+                        top_p: st.spec.top_p,
+                        repetition_penalty: st.spec.rep_penalty,
+                        repetition_window: st.spec.rep_window,
+                        min_frames: st.spec.min_frames,
+                        max_frames: st.spec.cap,
+                    },
+                    seed_rngs,
+                });
+            }
+            let audio_pad = self.cfg.audio_pad;
+            let job = match (&self.core, self.batched_runner.as_mut()) {
+                (EngineCore::CandleTurbo { model, .. }, Some(runner)) => {
+                    runner.start_batch_job(model, &items, audio_pad)?
+                }
+                _ => return Err("BatchedTurboRunner chưa sẵn sàng.".to_string()),
+            };
+            handle.phase = BatchPhase::Stepping(job, slice);
+        }
+
+        let (finished, decoded_opt) = match (&self.core, self.batched_runner.as_mut(), &mut handle.phase) {
+            (EngineCore::CandleTurbo { model, codec }, Some(runner), BatchPhase::Stepping(job, _)) => {
+                let done = if max_frames > 0 {
+                    runner.step_batch_job(model, job, max_frames)?
+                } else {
+                    job.finished
+                };
+                if done {
+                    let (codes_btq, valid_lens) = runner.finish_batch_job_gpu_codes(job)?;
+                    let wavs = codec.decode_codes_batch_gpu(&codes_btq, &valid_lens)?;
+                    (true, Some((wavs, valid_lens)))
+                } else {
+                    (false, None)
+                }
+            }
+            _ => return Err("Trạng thái BatchQuantumHandle không hợp lệ.".to_string()),
+        };
+
+        if !finished {
+            return Ok(false);
+        }
+
+        let slice = match std::mem::replace(&mut handle.phase, BatchPhase::LaunchNext) {
+            BatchPhase::Stepping(_, s) => s,
+            _ => Vec::new(),
+        };
+        if let Some((wavs, valid_lens)) = decoded_opt {
+            let mut wav_iter = wavs.into_iter();
+            let mut row_idx = 0usize;
+            for (ti, n_cands) in slice {
+                for _ in 0..n_cands {
+                    let wav = wav_iter.next().unwrap_or_default();
+                    let n_frames = valid_lens.get(row_idx).copied().unwrap_or(0);
+                    row_idx += 1;
+                    if n_frames == 0 || wav.is_empty() {
+                        continue;
+                    }
+                    let (eval, need_secs, target_emb) = {
+                        let st = &handle.tasks[ti];
+                        let mut eval = babble_suspect(
+                            &wav,
+                            VOICE_SAMPLE_RATE,
+                            &st.spec.phonemes,
+                            st.spec.cap,
+                            st.spec.min_frames,
+                            n_frames,
+                        );
+                        if st.spec.moved_emb
+                            && st.spec.frame_cap
+                            && n_frames >= st.spec.cap.saturating_sub(1)
+                        {
+                            eval.suspect = true;
+                        }
+                        let need_secs = st.spec.eff_candidates > 1 && !eval.suspect;
+                        let target_emb = need_secs.then(|| st.spec.rerank_target.clone());
+                        (eval, need_secs, target_emb)
+                    };
+                    let sim_opt = if need_secs {
+                        target_emb.and_then(|t| {
+                            self.measure_similarity_to_emb(&wav, VOICE_SAMPLE_RATE, &t).ok()
+                        })
+                    } else {
+                        None
+                    };
+                    let st = &mut handle.tasks[ti];
+                    let take_best = match st.best_eval {
+                        None => true,
+                        Some(prev) => babble_prefer(eval, prev),
+                    };
+                    if need_secs {
+                        if let Some(sim) = sim_opt {
+                            if st.best_sim.is_none_or(|cur| sim > cur) {
+                                st.best_sim = Some(sim);
+                                st.best_sim_wav = Some(wav.clone());
+                            }
+                        }
+                    }
+                    if take_best {
+                        st.best_eval = Some(eval);
+                        st.best_wav = Some(wav);
+                    }
+                }
+            }
+        }
+
+        if handle.pending_slices.is_empty() {
+            let mut retry_items = Vec::new();
+            for (ti, st) in handle.tasks.iter_mut().enumerate() {
+                if st.spec.frame_cap
+                    && st.attempt < st.spec.babble_retries
+                    && st.best_eval.is_none_or(|e| e.suspect)
+                {
+                    st.attempt += 1;
+                    retry_items.push((ti, 1usize));
+                }
+            }
+            if !retry_items.is_empty() {
+                handle.pending_slices = pack_chunk_slices(&retry_items, self.max_batch_size);
+            }
+        }
+
+        handle.phase = if handle.pending_slices.is_empty() {
+            BatchPhase::Done
+        } else {
+            BatchPhase::LaunchNext
+        };
+        finalize_completed_utterances(handle);
+        Ok(matches!(handle.phase, BatchPhase::Done))
+    }
+
+    pub fn take_ready_utterances(
+        &mut self,
+        handle: &mut BatchQuantumHandle,
+    ) -> Vec<(usize, Result<Vec<f32>, String>)> {
+        handle.ready.drain(..).collect()
+    }
+
+    /// Synthesizes multiple utterances using dynamic GPU batching when enabled on Candle
+    /// `v3-Turbo`, or sequentially via `infer_text_with_voice_and_ref` otherwise.
+    pub fn infer_batch_utterances(
+        &mut self,
+        reqs: &[BatchUtteranceReq],
+        fallback_rng: &mut StdRng,
+    ) -> Result<Vec<Result<Vec<f32>, String>>, String> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.is_batched_turbo_enabled() {
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                let mut local_rng;
+                let rng_ref = match req.seed {
+                    Some(s) => {
+                        local_rng = StdRng::seed_from_u64(s);
+                        &mut local_rng
+                    }
+                    None => &mut *fallback_rng,
+                };
+                out.push(self.infer_text_with_voice_and_ref(
+                    &req.text,
+                    &req.speaker_emb,
+                    req.ref_codes.as_deref(),
+                    None,
+                    req.raw_ref_emb.as_deref(),
+                    &req.params,
+                    req.is_cloning,
+                    rng_ref,
+                ));
+            }
+            return Ok(out);
+        }
+
+        let mut handle = self.start_batch_utterances(reqs.to_vec(), fallback_rng)?;
+        let mut results: Vec<Option<Result<Vec<f32>, String>>> =
+            (0..reqs.len()).map(|_| None).collect();
+        for (ui, res) in self.take_ready_utterances(&mut handle) {
+            if ui < results.len() {
+                results[ui] = Some(res);
+            }
+        }
+        while !handle.is_done() {
+            let _ = self.step_batch_utterances(&mut handle, 16)?;
+            for (ui, res) in self.take_ready_utterances(&mut handle) {
+                if ui < results.len() {
+                    results[ui] = Some(res);
+                }
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Ok(Vec::new())))
+            .collect())
+    }
+}
+
 /// Picks the 192-d target speaker embedding for SECS reranking of the current chunk:
 /// 1. `moved_target`: chunk embedding moved by emotion steering or `--emotion-ref` blend;
 /// 2. `voice_raw_ref_emb`: uncleaned raw reference embedding of the active cloned voice;
@@ -6322,6 +7418,12 @@ pub struct WorkerOptions {
     pub threads: usize,
     /// Synthesis knobs applied before each request's own `options`.
     pub defaults: crate::synth_opts::SynthOverrides,
+    /// Optional dynamic batch size override for Candle `v3-Turbo` (`None` = backend default).
+    pub max_batch_size: Option<usize>,
+    /// Optional concurrent stream slot override for Candle `v3-Turbo` (`None` = backend default).
+    pub max_streams: Option<usize>,
+    /// Enables CUDA Graph capture/replay on Candle CUDA (`true` by default).
+    pub use_cuda_graphs: bool,
 }
 
 /// Speaker embedding, reference codes, Nano style and raw reference embedding of a voice.
@@ -6434,13 +7536,18 @@ fn execute_worker_request(
 
     if engine_slot.is_none() {
         emit_json_line(out, &json!({ "event": "loading", "id": req_id }));
-        let eng = VieNeuEngine::load_variant_with_backend(
+        let mut eng = VieNeuEngine::load_variant_with_backend(
             root,
             &wopts.variant,
             wopts.backend,
             threads,
             wopts.want_cuda,
         )?;
+        if wopts.max_batch_size.is_some() || wopts.max_streams.is_some() || !wopts.use_cuda_graphs {
+            let mb = wopts.max_batch_size.unwrap_or_else(|| eng.max_batch_size());
+            let ms = wopts.max_streams.unwrap_or_else(|| eng.max_streams());
+            eng.set_batch_config(mb, ms, wopts.use_cuda_graphs);
+        }
         *engine_slot = Some(eng);
     }
     let engine = engine_slot.as_mut().unwrap();
@@ -6512,6 +7619,88 @@ fn execute_worker_request(
     }
 
     let min_samples = (sr as usize) / 10;
+    if !streaming && scenes.len() > 1 && engine.is_batched_turbo_enabled() {
+        let mut batch_reqs = Vec::with_capacity(scenes.len());
+        let mut wav_paths = Vec::with_capacity(scenes.len());
+        for (index, scene) in scenes.iter().enumerate() {
+            let text = scene
+                .get("narration")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if text.is_empty()
+                || text.chars().count() > 600
+                || text.contains("<|")
+                || text.contains("|>")
+            {
+                return Err("Invalid narration".to_string());
+            }
+            let (voice_in, scene_cloning) = if let Some(ref cv) = cloned_voice {
+                (cv.clone(), true)
+            } else {
+                scene_voices[index].clone()
+            };
+            let scene_params = resolve_worker_scene_params(&params, scene)?;
+            wav_paths.push(directory.join(format!("scene-{}.wav", index + output_offset)));
+            batch_reqs.push(BatchUtteranceReq {
+                text: text.to_string(),
+                speaker_emb: voice_in.speaker_emb,
+                ref_codes: voice_in.ref_codes,
+                raw_ref_emb: voice_in.raw_ref_emb,
+                params: scene_params,
+                is_cloning: scene_cloning,
+                seed: None,
+            });
+        }
+        let started = Instant::now();
+        let results = engine.infer_batch_utterances(&batch_reqs, &mut rng)?;
+        let total_ms = started.elapsed().as_millis() as u64;
+        for (index, res) in results.into_iter().enumerate() {
+            let mut audio = res?;
+            if audio.len() < min_samples
+                || audio.len() > (sr as usize) * 240
+                || audio.iter().any(|x| !x.is_finite())
+            {
+                return Err("Invalid generated waveform".to_string());
+            }
+            let rms = (audio.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                / (audio.len() as f64))
+                .sqrt();
+            if rms < 0.0001 {
+                return Err("Generated waveform is silent".to_string());
+            }
+            let peak = audio.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            if peak > 0.891 {
+                let scale = 0.891 / peak;
+                for x in &mut audio {
+                    *x *= scale;
+                }
+            }
+            write_wav_pcm16_mono(&wav_paths[index], &audio, sr)?;
+            let seconds = (audio.len() as f64) / (sr as f64);
+            emit_json_line(
+                out,
+                &json!({
+                    "event": "timing",
+                    "id": req_id,
+                    "index": index,
+                    "synthesisMs": total_ms,
+                    "seconds": seconds,
+                }),
+            );
+            emit_json_line(
+                out,
+                &json!({
+                    "event": "scene",
+                    "id": req_id,
+                    "index": index,
+                    "seconds": seconds,
+                }),
+            );
+        }
+        return Ok(());
+    }
+
     for (index, scene) in scenes.iter().enumerate() {
         let text = scene
             .get("narration")
@@ -6715,6 +7904,9 @@ pub fn run_worker_stdio_with_options(
             idle_timeout_secs,
             threads: 0,
             defaults: Default::default(),
+            max_batch_size: None,
+            max_streams: None,
+            use_cuda_graphs: true,
         },
     )
 }
