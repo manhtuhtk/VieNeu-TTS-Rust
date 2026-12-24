@@ -436,18 +436,27 @@ fn spawn_engine_worker(
     tx
 }
 
+struct ResolvedServerVoice {
+    speaker_emb: Vec<f32>,
+    ref_codes: Option<Vec<Vec<i64>>>,
+    nano_style: Option<Vec<Vec<f32>>>,
+    raw_ref_emb: Option<Vec<f32>>,
+    is_cloning: bool,
+}
+
 fn resolve_emb_and_codes(
     engine: &VieNeuEngine,
     voice: &str,
     custom_profile: Option<&VoiceProfile>,
-) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>, bool), String> {
+) -> Result<ResolvedServerVoice, String> {
     if let Some(p) = custom_profile {
-        return Ok((
-            p.speaker_emb.clone(),
-            p.codes.clone(),
-            p.nano_style.clone(),
-            true,
-        ));
+        return Ok(ResolvedServerVoice {
+            speaker_emb: p.speaker_emb.clone(),
+            ref_codes: p.codes.clone(),
+            nano_style: p.nano_style.clone(),
+            raw_ref_emb: p.raw_ref_emb.clone(),
+            is_cloning: true,
+        });
     }
     let mapped = map_openai_alias(voice.trim());
     let query = if mapped.is_empty() {
@@ -458,12 +467,13 @@ fn resolve_emb_and_codes(
     let preset = engine.resolve_preset_voice(query).ok_or_else(|| {
         format!("Không tìm thấy giọng `{voice}`. Gọi GET /v1/voices để xem danh sách.")
     })?;
-    Ok((
-        preset.speaker_emb.clone(),
-        preset.codes.clone(),
-        preset.nano_style.clone(),
-        false,
-    ))
+    Ok(ResolvedServerVoice {
+        speaker_emb: preset.speaker_emb.clone(),
+        ref_codes: preset.codes.clone(),
+        nano_style: preset.nano_style.clone(),
+        raw_ref_emb: None,
+        is_cloning: false,
+    })
 }
 
 fn normalize_peak(samples: &mut [f32]) {
@@ -491,18 +501,18 @@ fn handle_batch(
     params: &SynthParams,
     seed: Option<u64>,
 ) -> Result<SpeechOutput, String> {
-    let (spk_emb, ref_codes, nano_style, is_cloning) =
-        resolve_emb_and_codes(engine, voice, custom_profile)?;
+    let resolved = resolve_emb_and_codes(engine, voice, custom_profile)?;
     let sr = engine.sample_rate();
     let mut rng = make_rng(seed);
     let started = Instant::now();
-    let mut wav = engine.infer_text_with_voice(
+    let mut wav = engine.infer_text_with_voice_and_ref(
         text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
+        &resolved.speaker_emb,
+        resolved.ref_codes.as_deref(),
+        resolved.nano_style.as_deref(),
+        resolved.raw_ref_emb.as_deref(),
         params,
-        is_cloning,
+        resolved.is_cloning,
         &mut rng,
     )?;
     let synth_ms = started.elapsed().as_millis() as u64;
@@ -584,14 +594,13 @@ fn handle_stream(
     wav_header: bool,
     chunk_tx: &mpsc::Sender<Result<Bytes, String>>,
 ) {
-    let (spk_emb, ref_codes, nano_style, _) =
-        match resolve_emb_and_codes(engine, voice, custom_profile) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = chunk_tx.blocking_send(Err(e));
-                return;
-            }
-        };
+    let resolved = match resolve_emb_and_codes(engine, voice, custom_profile) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = chunk_tx.blocking_send(Err(e));
+            return;
+        }
+    };
     let sr = engine.sample_rate();
     if wav_header {
         let hdr = streaming_wav_header(sr);
@@ -602,9 +611,9 @@ fn handle_stream(
     let mut rng = make_rng(seed);
     let res = engine.infer_stream_text_with_voice(
         text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
+        &resolved.speaker_emb,
+        resolved.ref_codes.as_deref(),
+        resolved.nano_style.as_deref(),
         params,
         &mut rng,
         |chunk| {
@@ -636,17 +645,14 @@ fn handle_oneshot_clone(
         params.use_ref_codes,
     )?;
     let sr = engine.sample_rate();
-    let raw_ref_emb = engine
-        .last_raw_reference_emb()
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| profile.speaker_emb.clone());
     let mut rng = make_rng(seed);
     let started = Instant::now();
-    let mut wav = engine.infer_text_with_voice(
+    let mut wav = engine.infer_text_with_voice_and_ref(
         text,
         &profile.speaker_emb,
         profile.codes.as_deref(),
         profile.nano_style.as_deref(),
+        profile.raw_ref_emb.as_deref(),
         params,
         true,
         &mut rng,
@@ -654,7 +660,7 @@ fn handle_oneshot_clone(
     let synth_ms = started.elapsed().as_millis() as u64;
     normalize_peak(&mut wav);
     let secs_score = engine
-        .measure_similarity_to_emb(&wav, sr, &raw_ref_emb)
+        .measure_similarity_to_emb(&wav, sr, profile.rerank_emb())
         .ok();
     let seconds = wav.len() as f64 / sr as f64;
     let rtf = if seconds > 0.0 {
@@ -1105,6 +1111,12 @@ fn notice_headers(meta: &ServerMeta, req: &SynthOverrides, stream_buffered: bool
             HeaderValue::from_static(
                 "emotion_strength/emotion_ref_weight only apply to v3-Turbo; ignored (nano keeps post-processing emotions)",
             ),
+        ));
+    }
+    if req.clone_candidates.is_some() && meta.is_nano {
+        out.push((
+            HeaderName::from_static("x-vieneu-warning"),
+            HeaderValue::from_static("clone_candidates only applies to v3-Turbo; ignored"),
         ));
     }
     if stream_buffered {
@@ -1968,14 +1980,39 @@ mod tests {
 
         // /v1/audio/clone JSON accepts prosody/emotion/emotion_ref as well
         let clone_req: OneShotCloneJson = serde_json::from_str(
-            r#"{"input":"Chào","audio_base64":"AAAA","prosody":"expressive","emotion":"vui","emotionRef":"adam_bua"}"#,
+            r#"{"input":"Chào","audio_base64":"AAAA","prosody":"expressive","emotion":"vui","emotionRef":"adam_bua","cloneCandidates":1}"#,
         )
         .unwrap();
         let (cp, _) = resolve_params(&state.meta, &clone_req.opts);
         assert_eq!(cp.prosody_mode, vieneu_tts::ProsodyMode::Expressive);
         assert_eq!(cp.emotion_override, vieneu_tts::SpanEmotion::Happy);
         assert_eq!(cp.emotion_ref.as_deref(), Some("adam_bua"));
+        assert_eq!(cp.clone_candidates, 1);
         assert!(!cp.emotion_ref_allow_paths);
+
+        // Server default clone_candidates + SpeechRequest override & clamping + Nano notice header
+        let meta = Arc::get_mut(&mut state.meta).unwrap();
+        meta.defaults.clone_candidates = Some(2);
+        let req_keep_cc: SpeechRequest =
+            serde_json::from_str(r#"{"input":"x","voice":"alloy"}"#).unwrap();
+        let (p_cc_def, _) = resolve_params(&state.meta, &req_keep_cc.opts);
+        assert_eq!(p_cc_def.clone_candidates, 2);
+
+        let req_clamp_lo: SpeechRequest =
+            serde_json::from_str(r#"{"input":"x","voice":"alloy","clone_candidates":0}"#).unwrap();
+        assert_eq!(resolve_params(&state.meta, &req_clamp_lo.opts).0.clone_candidates, 1);
+
+        let req_clamp_hi: SpeechRequest =
+            serde_json::from_str(r#"{"input":"x","voice":"alloy","cloneCandidates":9}"#).unwrap();
+        assert_eq!(resolve_params(&state.meta, &req_clamp_hi.opts).0.clone_candidates, 4);
+        assert!(notice_headers(&state.meta, &req_clamp_hi.opts, false).is_empty());
+
+        let meta = Arc::get_mut(&mut state.meta).unwrap();
+        meta.is_nano = true;
+        let nano_notes = notice_headers(&state.meta, &req_clamp_hi.opts, false);
+        assert_eq!(nano_notes.len(), 1);
+        assert_eq!(nano_notes[0].0, HeaderName::from_static("x-vieneu-warning"));
+        assert!(nano_notes[0].1.to_str().unwrap().contains("clone_candidates"));
     }
 
     #[test]

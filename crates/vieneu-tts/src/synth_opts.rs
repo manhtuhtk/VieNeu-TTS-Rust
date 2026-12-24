@@ -82,6 +82,10 @@ pub struct SynthOverrides {
     pub max_chars: Option<usize>,
     #[serde(alias = "babbleRetries")]
     pub babble_retries: Option<usize>,
+    /// Number of candidates scored by SECS speaker-similarity reranking for cloned voices
+    /// on v3-Turbo (1–4, default 4; 1 disables reranking for lower latency).
+    #[serde(alias = "cloneCandidates")]
+    pub clone_candidates: Option<usize>,
     pub denoise: Option<bool>,
     #[serde(alias = "useRefCodes")]
     pub use_ref_codes: Option<bool>,
@@ -164,6 +168,7 @@ pub mod range {
     pub const MAX_NEW_FRAMES: (usize, usize) = (50, 1200);
     pub const MAX_CHARS: (usize, usize) = (60, 400);
     pub const BABBLE_RETRIES: (usize, usize) = (0, 3);
+    pub const CLONE_CANDIDATES: (usize, usize) = (1, 4);
     pub const SPEED: (f32, f32) = (0.5, 2.0);
     pub const STEPS: (usize, usize) = (1, 64);
     pub const CFG: (f32, f32) = (0.0, 10.0);
@@ -229,6 +234,9 @@ impl SynthOverrides {
         if let Some(v) = self.babble_retries {
             p.babble_retries = clamp_u(v, range::BABBLE_RETRIES);
         }
+        if let Some(v) = self.clone_candidates {
+            p.clone_candidates = clamp_u(v, range::CLONE_CANDIDATES);
+        }
         if let Some(v) = self.denoise {
             p.denoise = v;
         }
@@ -277,8 +285,8 @@ impl SynthOverrides {
         }
         take!(
             temperature, top_k, top_p, repetition_penalty, repetition_window, max_new_frames,
-            max_chars, babble_retries, denoise, use_ref_codes, seed, speed, steps, cfg, sway,
-            prosody, style, emotion, emotion_strength, emotion_ref_weight
+            max_chars, babble_retries, clone_candidates, denoise, use_ref_codes, seed, speed,
+            steps, cfg, sway, prosody, style, emotion, emotion_strength, emotion_ref_weight
         );
         if let Some(ref v) = other.emotion_ref {
             self.emotion_ref = Some(v.clone());
@@ -311,6 +319,7 @@ impl SynthOverrides {
             "max_new_frames" | "maxNewFrames" => int!(max_new_frames),
             "max_chars" | "maxChars" => int!(max_chars),
             "babble_retries" | "babbleRetries" => int!(babble_retries),
+            "clone_candidates" | "cloneCandidates" => int!(clone_candidates),
             "speed" => float!(speed),
             "steps" => int!(steps),
             "cfg" => float!(cfg),
@@ -471,5 +480,42 @@ mod tests {
     fn openai_alias_mapping() {
         assert_eq!(map_openai_voice_alias("Alloy"), "Hải Đăng");
         assert_eq!(map_openai_voice_alias("hai_dang"), "hai_dang");
+    }
+
+    #[test]
+    fn clone_candidates_parsing_clamping_and_merge() {
+        let base = SynthParams::default();
+        assert_eq!(base.clone_candidates, 4);
+
+        let snake: SynthOverrides = serde_json::from_str(r#"{"clone_candidates": 2}"#).unwrap();
+        let camel: SynthOverrides = serde_json::from_str(r#"{"cloneCandidates": 2}"#).unwrap();
+        assert_eq!(snake, camel);
+        assert_eq!(snake.apply(&base).clone_candidates, 2);
+
+        let mut o = SynthOverrides::default();
+        assert!(o.set_from_str("--clone-candidates", "1").unwrap());
+        assert_eq!(o.apply(&base).clone_candidates, 1);
+
+        assert!(o.set_from_str("clone_candidates", "0").unwrap());
+        assert_eq!(o.apply(&base).clone_candidates, 1);
+
+        assert!(o.set_from_str("cloneCandidates", "9").unwrap());
+        assert_eq!(o.apply(&base).clone_candidates, 4);
+
+        assert!(o.set_from_str("--clone-candidates", "four").is_err());
+        assert!(o.set_from_str("--clone-candidates", "-1").is_err());
+        assert!(serde_json::from_str::<SynthOverrides>(r#"{"clone_candidates": "four"}"#).is_err());
+
+        let mut outer = SynthOverrides {
+            clone_candidates: Some(1),
+            ..Default::default()
+        };
+        outer.merge(&SynthOverrides::default());
+        assert_eq!(outer.apply(&base).clone_candidates, 1);
+        outer.merge(&SynthOverrides {
+            clone_candidates: Some(3),
+            ..Default::default()
+        });
+        assert_eq!(outer.apply(&base).clone_candidates, 3);
     }
 }

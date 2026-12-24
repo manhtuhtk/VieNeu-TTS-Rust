@@ -83,6 +83,7 @@ const MAX_STDIN_LINE: usize = 256_000;
 const DEFAULT_REP_WINDOW: usize = 64;
 const BABBLE_MAX_SYLLABLES: usize = 3;
 const BABBLE_MAX_RETRIES: usize = 2;
+pub const DEFAULT_CLONE_CANDIDATES: usize = 4;
 const BURST_THRESH_DB: f32 = -18.0;
 const BURST_MIN_GAP_MS: usize = 60;
 const BURST_MIN_MS: usize = 30;
@@ -2851,6 +2852,10 @@ pub struct VoiceProfile {
     pub nano_style: Option<Vec<Vec<f32>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo_style: Option<String>,
+    /// Uncleaned reference speaker embedding used for SECS reranking & similarity scoring.
+    /// Optional so legacy `.json` profiles saved before this field continue to load cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_ref_emb: Option<Vec<f32>>,
 }
 
 impl VoiceProfile {
@@ -2877,6 +2882,15 @@ impl VoiceProfile {
         std::fs::write(path, body)
             .map_err(|e| format!("Không ghi được hồ sơ giọng {}: {e}", path.display()))
     }
+
+    /// Reference embedding to score SECS against: the uncleaned raw reference
+    /// embedding when saved on the profile, otherwise `speaker_emb`.
+    pub fn rerank_emb(&self) -> &[f32] {
+        self.raw_ref_emb
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .unwrap_or(&self.speaker_emb)
+    }
 }
 
 /// What `--emotion-ref` resolves to: the reference's prompt codes (v3-Turbo) or style
@@ -2902,6 +2916,9 @@ pub struct SynthParams {
     pub use_ref_codes: bool,
     pub denoise: bool,
     pub babble_retries: usize,
+    /// Number of candidates scored by SECS speaker-similarity reranking when `is_cloning`
+    /// is true on v3-Turbo (1–4, default 4; 1 disables reranking).
+    pub clone_candidates: usize,
     pub frame_cap: bool,
     // v3-Nano flow-matching ODE knobs
     pub nano_steps: usize,
@@ -2934,6 +2951,7 @@ impl Default for SynthParams {
             use_ref_codes: true,
             denoise: true,
             babble_retries: BABBLE_MAX_RETRIES,
+            clone_candidates: DEFAULT_CLONE_CANDIDATES,
             frame_cap: true,
             nano_steps: 16,
             nano_cfg: 3.0,
@@ -3921,7 +3939,7 @@ impl VieNeuEngine {
                 EngineCore::OnnxNano { nano } => nano.extract_reference_style(&wav_24k)?,
                 _ => unreachable!(),
             };
-            self.last_raw_ref_emb = Some(raw_ref_emb);
+            self.last_raw_ref_emb = Some(raw_ref_emb.clone());
             return Ok(VoiceProfile {
                 format: 1,
                 name: name.to_string(),
@@ -3931,11 +3949,12 @@ impl VieNeuEngine {
                 codes: None,
                 nano_style: Some(style),
                 turbo_style: None,
+                raw_ref_emb: Some(raw_ref_emb),
             });
         }
 
-        let (speaker_emb, codes) =
-            self.prepare_reference(ref_audio_path, Some(name), denoise, use_ref_codes)?;
+        let (speaker_emb, codes, raw_ref_emb) =
+            self.prepare_reference_with_raw(ref_audio_path, Some(name), denoise, use_ref_codes)?;
         Ok(VoiceProfile {
             format: 1,
             name: name.to_string(),
@@ -3945,6 +3964,7 @@ impl VieNeuEngine {
             codes,
             nano_style: None,
             turbo_style: None,
+            raw_ref_emb: Some(raw_ref_emb),
         })
     }
 
@@ -4806,6 +4826,18 @@ impl VieNeuEngine {
         denoise: bool,
         use_ref_codes: bool,
     ) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>), String> {
+        let (emb, codes, _) =
+            self.prepare_reference_with_raw(ref_audio_path, scope, denoise, use_ref_codes)?;
+        Ok((emb, codes))
+    }
+
+    fn prepare_reference_with_raw(
+        &mut self,
+        ref_audio_path: &Path,
+        scope: Option<&str>,
+        denoise: bool,
+        use_ref_codes: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<Vec<i64>>>, Vec<f32>), String> {
         let bytes = std::fs::read(ref_audio_path)
             .map_err(|e| format!("Không đọc được tệp giọng mẫu: {e}"))?;
         let mut hasher = Sha256::new();
@@ -4820,7 +4852,7 @@ impl VieNeuEngine {
             use_ref_codes
         );
         if let Some((emb, codes, raw_emb)) = self.ref_cache.get(&cache_key) {
-            let out = (emb.clone(), codes.clone());
+            let out = (emb.clone(), codes.clone(), raw_emb.clone());
             self.last_raw_ref_emb = Some(raw_emb.clone());
             return Ok(out);
         }
@@ -4888,7 +4920,7 @@ impl VieNeuEngine {
             None
         };
 
-        let result = (speaker_emb.clone(), ref_codes.clone());
+        let result = (speaker_emb.clone(), ref_codes.clone(), raw_ref_emb.clone());
         self.last_raw_ref_emb = Some(raw_ref_emb.clone());
         self.ref_cache
             .insert(cache_key.clone(), (speaker_emb, ref_codes, raw_ref_emb));
@@ -5215,6 +5247,7 @@ impl VieNeuEngine {
             speaker_emb,
             ref_codes,
             None,
+            None,
             params,
             is_cloning,
             rng,
@@ -5226,6 +5259,7 @@ impl VieNeuEngine {
         phonemes: &str,
         speaker_emb: &[f32],
         ref_codes: Option<&[Vec<i64>]>,
+        raw_ref_emb: Option<&[f32]>,
         style_weights: Option<[f32; 3]>,
         params: &SynthParams,
         is_cloning: bool,
@@ -5301,51 +5335,53 @@ impl VieNeuEngine {
                 }
             }
         }
-        // Best-of-4 SECS speaker-similarity reranking at natural temperature scored directly
-        // against the original reference speaker embedding (`raw_ref_emb`).
-        if is_cloning && cap <= 240 && !best_eval.suspect {
-            // Scored against the clone's reference, except when this chunk is voiced with a
-            // moved embedding: the neutral reference would then favour the least emotional take.
-            let target_emb: Vec<f32> = self
-                .rerank_target
-                .clone()
-                .or_else(|| self.last_raw_ref_emb.clone())
-                .unwrap_or_else(|| speaker_emb.to_vec());
-            let mut best_sim = self
+        // Best-of-N SECS speaker-similarity reranking at natural temperature scored directly
+        // against the active voice's reference speaker embedding (or the moved emotion target).
+        // Skip entirely when `clone_candidates <= 1` or when `speaker_encoder.onnx` / ORT is
+        // unavailable so we never synthesize and decode extra takes only to discard them.
+        let extra_candidates = params
+            .clone_candidates
+            .clamp(
+                crate::synth_opts::range::CLONE_CANDIDATES.0,
+                crate::synth_opts::range::CLONE_CANDIDATES.1,
+            )
+            .saturating_sub(1);
+        if is_cloning && extra_candidates > 0 && cap <= 240 && !best_eval.suspect {
+            let target_emb: Vec<f32> = resolve_rerank_target(
+                self.rerank_target.as_deref(),
+                raw_ref_emb,
+                speaker_emb,
+            )
+            .to_vec();
+            let initial_sim = self
                 .ensure_speaker_encoder()
                 .ok()
                 .and_then(|enc| enc.embed(&best_wav, VOICE_SAMPLE_RATE).ok())
-                .map(|e| cosine_similarity(&target_emb, &e))
-                .unwrap_or(-1.0);
-            for _ in 0..3 {
-                if let Ok(f_alt) = self.generate_chunk_frames(
-                    &prompt_embeds,
-                    t_prompt,
-                    anchor.as_deref(),
-                    min_frames,
-                    cap,
-                    params,
-                    rng,
-                ) {
-                    if f_alt.is_empty() {
-                        continue;
-                    }
-                    if let Ok(w_alt) = self.decode_codes_full(&f_alt) {
-                        let alt_eval = babble_suspect(
-                            &w_alt,
-                            VOICE_SAMPLE_RATE,
-                            phonemes,
-                            cap,
-                            min_frames,
-                            f_alt.len(),
-                        );
-                        if !alt_eval.suspect {
-                            if let Ok(enc) = self.ensure_speaker_encoder() {
-                                if let Ok(e_alt) = enc.embed(&w_alt, VOICE_SAMPLE_RATE) {
-                                    let s_alt = cosine_similarity(&target_emb, &e_alt);
-                                    if s_alt > best_sim {
-                                        best_sim = s_alt;
-                                        best_wav = w_alt;
+                .map(|e| cosine_similarity(&target_emb, &e));
+            if let Some(mut best_sim) = initial_sim {
+                for _ in 0..extra_candidates {
+                    if let Ok(f_alt) = self.generate_chunk_frames(
+                        &prompt_embeds,
+                        t_prompt,
+                        anchor.as_deref(),
+                        min_frames,
+                        cap,
+                        params,
+                        rng,
+                    ) {
+                        if f_alt.is_empty() {
+                            continue;
+                        }
+                        if let Ok(w_alt) = self.decode_codes_full(&f_alt) {
+                            let alt_eval = assess(&w_alt, f_alt.len());
+                            if !alt_eval.suspect {
+                                if let Ok(enc) = self.ensure_speaker_encoder() {
+                                    if let Ok(e_alt) = enc.embed(&w_alt, VOICE_SAMPLE_RATE) {
+                                        let s_alt = cosine_similarity(&target_emb, &e_alt);
+                                        if s_alt > best_sim {
+                                            best_sim = s_alt;
+                                            best_wav = w_alt;
+                                        }
                                     }
                                 }
                             }
@@ -5510,6 +5546,32 @@ impl VieNeuEngine {
         is_cloning: bool,
         rng: &mut StdRng,
     ) -> Result<Vec<f32>, String> {
+        self.infer_text_with_voice_and_ref(
+            text,
+            speaker_emb,
+            ref_codes,
+            nano_style,
+            None,
+            params,
+            is_cloning,
+            rng,
+        )
+    }
+
+    /// Synthesizes full text with an explicit raw reference speaker embedding (`raw_ref_emb`)
+    /// for SECS speaker-similarity reranking of cloned voices, avoiding any cross-voice
+    /// reliance on mutable engine-wide enrollment state.
+    pub fn infer_text_with_voice_and_ref(
+        &mut self,
+        text: &str,
+        speaker_emb: &[f32],
+        ref_codes: Option<&[Vec<i64>]>,
+        nano_style: Option<&[Vec<f32>]>,
+        raw_ref_emb: Option<&[f32]>,
+        params: &SynthParams,
+        is_cloning: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<f32>, String> {
         self.note_unsteered_knobs(params);
         self.rerank_target = None;
         let voice_base_style = self.resolve_turbo_voice_style(speaker_emb);
@@ -5602,6 +5664,7 @@ impl VieNeuEngine {
                 &ph,
                 &chunk_emb,
                 ref_codes,
+                raw_ref_emb,
                 Some(pc.style_weights),
                 &chunk_params,
                 is_cloning,
@@ -5834,11 +5897,14 @@ impl VieNeuEngine {
                     &ph,
                     &chunk_emb,
                     ref_codes,
+                    None,
                     Some(pc.style_weights),
                     &chunk_params,
                     false,
                     rng,
-                )?;
+                );
+                self.rerank_target = None;
+                let wav = wav?;
                 emit_sub(Some(wav))?;
                 emit_sub(None)?;
                 continue;
@@ -5959,6 +6025,7 @@ impl VieNeuEngine {
                     }
                 }
                 emit_sub(None)?;
+                self.rerank_target = None;
                 continue;
             }
 
@@ -6091,9 +6158,28 @@ impl VieNeuEngine {
                 }
             }
             emit_sub(None)?;
+            self.rerank_target = None;
         }
+        self.rerank_target = None;
         Ok(())
     }
+}
+
+/// Picks the 192-d target speaker embedding for SECS reranking of the current chunk:
+/// 1. `moved_target`: chunk embedding moved by emotion steering or `--emotion-ref` blend;
+/// 2. `voice_raw_ref_emb`: uncleaned raw reference embedding of the active cloned voice;
+/// 3. `speaker_emb`: the active voice's own speaker embedding.
+///
+/// Never reads engine-wide `last_raw_ref_emb`, preventing cross-voice pollution across requests.
+fn resolve_rerank_target<'a>(
+    moved_target: Option<&'a [f32]>,
+    voice_raw_ref_emb: Option<&'a [f32]>,
+    speaker_emb: &'a [f32],
+) -> &'a [f32] {
+    moved_target
+        .filter(|e| !e.is_empty())
+        .or_else(|| voice_raw_ref_emb.filter(|e| !e.is_empty()))
+        .unwrap_or(speaker_emb)
 }
 
 fn mix_codec_stereo_to_mono(shape: &[i64], audio: &[f32], valid_len: usize) -> Vec<f32> {
@@ -6238,18 +6324,38 @@ pub struct WorkerOptions {
     pub defaults: crate::synth_opts::SynthOverrides,
 }
 
-/// Speaker embedding, reference codes and Nano style of a voice.
-type VoiceInputs = (Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>);
+/// Speaker embedding, reference codes, Nano style and raw reference embedding of a voice.
+#[derive(Clone)]
+struct WorkerVoiceInputs {
+    speaker_emb: Vec<f32>,
+    ref_codes: Option<Vec<Vec<i64>>>,
+    nano_style: Option<Vec<Vec<f32>>>,
+    raw_ref_emb: Option<Vec<f32>>,
+}
 
 /// Resolve a voice name for the worker the way the CLI and HTTP API do: OpenAI alias,
 /// then built-in preset, then saved cloned voice `<home>/voices/<id>.json`.
-fn resolve_worker_voice(engine: &VieNeuEngine, home: &Path, name: &str) -> Result<VoiceInputs, String> {
+fn resolve_worker_voice(
+    engine: &VieNeuEngine,
+    home: &Path,
+    name: &str,
+) -> Result<WorkerVoiceInputs, String> {
     let mapped = crate::synth_opts::map_openai_voice_alias(name.trim());
     if let Some(preset) = engine.resolve_preset_voice(Some(mapped)) {
-        return Ok((preset.speaker_emb.clone(), preset.codes.clone(), preset.nano_style.clone()));
+        return Ok(WorkerVoiceInputs {
+            speaker_emb: preset.speaker_emb.clone(),
+            ref_codes: preset.codes.clone(),
+            nano_style: preset.nano_style.clone(),
+            raw_ref_emb: None,
+        });
     }
     if let Some(profile) = crate::synth_opts::load_saved_voice(home, mapped) {
-        return Ok((profile.speaker_emb, profile.codes, profile.nano_style));
+        return Ok(WorkerVoiceInputs {
+            speaker_emb: profile.speaker_emb,
+            ref_codes: profile.codes,
+            nano_style: profile.nano_style,
+            raw_ref_emb: profile.raw_ref_emb,
+        });
     }
     Err(format!("Unknown voice: {name}"))
 }
@@ -6351,24 +6457,33 @@ fn execute_worker_request(
         }),
     );
 
-    let cloned_voice: Option<(Vec<f32>, Option<Vec<Vec<i64>>>, Option<Vec<Vec<f32>>>)> =
-        if let Some(profile) = voice_profile_opt {
-            Some((profile.speaker_emb, profile.codes, profile.nano_style))
-        } else if let Some(ref_canon) = ref_audio_opt {
-            let scope = request
-                .get("referenceScope")
-                .and_then(Value::as_str)
-                .unwrap_or("clone");
-            let prof = engine.enroll_voice_profile(
-                &ref_canon,
-                scope,
-                params.denoise,
-                params.use_ref_codes,
-            )?;
-            Some((prof.speaker_emb, prof.codes, prof.nano_style))
-        } else {
-            None
-        };
+    let cloned_voice: Option<WorkerVoiceInputs> = if let Some(profile) = voice_profile_opt {
+        Some(WorkerVoiceInputs {
+            speaker_emb: profile.speaker_emb,
+            ref_codes: profile.codes,
+            nano_style: profile.nano_style,
+            raw_ref_emb: profile.raw_ref_emb,
+        })
+    } else if let Some(ref_canon) = ref_audio_opt {
+        let scope = request
+            .get("referenceScope")
+            .and_then(Value::as_str)
+            .unwrap_or("clone");
+        let prof = engine.enroll_voice_profile(
+            &ref_canon,
+            scope,
+            params.denoise,
+            params.use_ref_codes,
+        )?;
+        Some(WorkerVoiceInputs {
+            speaker_emb: prof.speaker_emb,
+            ref_codes: prof.codes,
+            nano_style: prof.nano_style,
+            raw_ref_emb: prof.raw_ref_emb,
+        })
+    } else {
+        None
+    };
     let is_cloning = cloned_voice.is_some();
 
     let default_voice_name: String = request
@@ -6379,9 +6494,9 @@ fn execute_worker_request(
         .to_string();
     // Resolve every scene's voice up front so a bad name fails before any audio is made.
     // A saved cloned voice counts as cloning, like in the CLI and HTTP API.
-    let mut scene_voices: Vec<(VoiceInputs, bool)> = Vec::with_capacity(scenes.len());
+    let mut scene_voices: Vec<(WorkerVoiceInputs, bool)> = Vec::with_capacity(scenes.len());
     if !is_cloning {
-        let mut cache: HashMap<String, (VoiceInputs, bool)> = HashMap::new();
+        let mut cache: HashMap<String, (WorkerVoiceInputs, bool)> = HashMap::new();
         for scene in scenes {
             let v = scene
                 .get("voice")
@@ -6410,12 +6525,11 @@ fn execute_worker_request(
         {
             return Err("Invalid narration".to_string());
         }
-        let ((spk_emb, ref_codes, nano_style), scene_cloning) =
-            if let Some((ref emb, ref codes, ref style)) = cloned_voice {
-                ((emb.clone(), codes.clone(), style.clone()), true)
-            } else {
-                scene_voices[index].clone()
-            };
+        let (voice_in, scene_cloning) = if let Some(ref cv) = cloned_voice {
+            (cv.clone(), true)
+        } else {
+            scene_voices[index].clone()
+        };
 
         let scene_params = resolve_worker_scene_params(&params, scene)?;
         let wav_path = directory.join(format!("scene-{}.wav", index + output_offset));
@@ -6428,9 +6542,9 @@ fn execute_worker_request(
 
             engine.infer_stream_text_with_voice(
                 text,
-                &spk_emb,
-                ref_codes.as_deref(),
-                nano_style.as_deref(),
+                &voice_in.speaker_emb,
+                voice_in.ref_codes.as_deref(),
+                voice_in.nano_style.as_deref(),
                 &scene_params,
                 &mut rng,
                 |chunk| {
@@ -6501,11 +6615,12 @@ fn execute_worker_request(
                 }),
             );
         } else {
-            let mut audio = engine.infer_text_with_voice(
+            let mut audio = engine.infer_text_with_voice_and_ref(
                 text,
-                &spk_emb,
-                ref_codes.as_deref(),
-                nano_style.as_deref(),
+                &voice_in.speaker_emb,
+                voice_in.ref_codes.as_deref(),
+                voice_in.nano_style.as_deref(),
+                voice_in.raw_ref_emb.as_deref(),
                 &scene_params,
                 scene_cloning,
                 &mut rng,
@@ -9107,6 +9222,39 @@ mod tests {
                 .unwrap();
         assert_eq!(base_p.prosody_mode, crate::prosody::ProsodyMode::Auto);
         assert_eq!(base_p.emotion_override, crate::prosody::SpanEmotion::Neutral);
+        assert_eq!(base_p.clone_candidates, 4);
+
+        let (cc_p, _, _) = validate_and_parse_options(
+            &json!({ "cloneCandidates": 1 }),
+            &crate::synth_opts::SynthOverrides::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(cc_p.clone_candidates, 1);
+
+        let (cc_lo, _, _) = validate_and_parse_options(
+            &json!({ "clone_candidates": 0 }),
+            &crate::synth_opts::SynthOverrides::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(cc_lo.clone_candidates, 1);
+
+        let (cc_hi, _, _) = validate_and_parse_options(
+            &json!({ "cloneCandidates": 9 }),
+            &crate::synth_opts::SynthOverrides::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(cc_hi.clone_candidates, 4);
+        assert!(
+            validate_and_parse_options(
+                &json!({ "cloneCandidates": "nhiều" }),
+                &crate::synth_opts::SynthOverrides::default(),
+                0,
+            )
+            .is_err()
+        );
 
         let sc = json!({
             "narration": "Đã quá hai giờ sáng…",
@@ -9134,8 +9282,83 @@ mod tests {
             resolve_worker_scene_params(&base_p, &json!({ "emotionStrength": "mạnh" })).is_err()
         );
 
-        let sc_off = json!({ "narration": "Đọc phẳng.", "prosody": false });
+        let sc_off = json!({
+            "narration": "Đọc phẳng.",
+            "prosody": false,
+            "options": { "cloneCandidates": 2 }
+        });
         let sp_off = resolve_worker_scene_params(&base_p, &sc_off).unwrap();
         assert_eq!(sp_off.prosody_mode, crate::prosody::ProsodyMode::Off);
+        assert_eq!(sp_off.clone_candidates, 2);
+    }
+
+    #[test]
+    fn test_voice_profile_raw_ref_emb_roundtrip_and_legacy_compat() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vieneu-vp-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. New VoiceProfile with raw_ref_emb round-trips cleanly and rerank_emb() prefers raw_ref_emb.
+        let p_new = VoiceProfile {
+            format: 1,
+            name: "Voice A".to_string(),
+            model: VOICE_MODEL.to_string(),
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            speaker_emb: vec![0.1, 0.2, 0.3],
+            codes: Some(vec![vec![1, 2, 3]]),
+            nano_style: None,
+            turbo_style: None,
+            raw_ref_emb: Some(vec![0.9, 0.8, 0.7]),
+        };
+        let new_path = tmp_dir.join("new.json");
+        p_new.save_to_file(&new_path).unwrap();
+        let loaded_new = VoiceProfile::load_from_file(&new_path).unwrap();
+        assert_eq!(loaded_new.raw_ref_emb, Some(vec![0.9, 0.8, 0.7]));
+        assert_eq!(loaded_new.rerank_emb(), &[0.9, 0.8, 0.7]);
+
+        // 2. Legacy v0.2.6 JSON without `raw_ref_emb` loads cleanly (`None`) and falls back to `speaker_emb`.
+        let legacy_json = r#"{
+            "format": 1,
+            "name": "Legacy Voice",
+            "model": "pnnbao-ump/VieNeu-TTS-v3-Turbo",
+            "created_at": "2026-12-20T00:00:00Z",
+            "speaker_emb": [0.4, 0.5, 0.6],
+            "codes": [[10, 20, 30]]
+        }"#;
+        let leg_path = tmp_dir.join("legacy.json");
+        std::fs::write(&leg_path, legacy_json).unwrap();
+        let loaded_leg = VoiceProfile::load_from_file(&leg_path).unwrap();
+        assert_eq!(loaded_leg.raw_ref_emb, None);
+        assert_eq!(loaded_leg.rerank_emb(), &[0.4, 0.5, 0.6]);
+        // Saving a legacy profile must omit `"raw_ref_emb"` so existing JSON format stays minimal.
+        let saved_leg_path = tmp_dir.join("legacy_resaved.json");
+        loaded_leg.save_to_file(&saved_leg_path).unwrap();
+        let resaved_str = std::fs::read_to_string(&saved_leg_path).unwrap();
+        assert!(!resaved_str.contains("raw_ref_emb"));
+
+        // 3. Empty `raw_ref_emb: []` safely falls back to `speaker_emb`.
+        let mut p_empty_raw = loaded_leg;
+        p_empty_raw.raw_ref_emb = Some(Vec::new());
+        assert_eq!(p_empty_raw.rerank_emb(), &[0.4, 0.5, 0.6]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_resolve_rerank_target_priority_and_empty_fallbacks() {
+        let moved = [0.9f32, 0.1, 0.0];
+        let raw_ref = [0.5f32, 0.5, 0.0];
+        let spk = [0.0f32, 0.2, 0.8];
+        let empty: [f32; 0] = [];
+
+        // Moved emotion/blend target wins when present
+        assert_eq!(resolve_rerank_target(Some(&moved), Some(&raw_ref), &spk), &moved);
+        // Active voice's own raw_ref_emb wins when no emotion move occurred
+        assert_eq!(resolve_rerank_target(None, Some(&raw_ref), &spk), &raw_ref);
+        // Legacy VoiceProfile without raw_ref_emb falls back to its own speaker_emb
+        assert_eq!(resolve_rerank_target(None, None, &spk), &spk);
+        // Empty slices never shadow valid fallbacks
+        assert_eq!(resolve_rerank_target(Some(&empty), Some(&raw_ref), &spk), &raw_ref);
+        assert_eq!(resolve_rerank_target(Some(&empty), Some(&empty), &spk), &spk);
     }
 }

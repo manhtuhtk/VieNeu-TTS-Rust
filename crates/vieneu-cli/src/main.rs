@@ -64,6 +64,7 @@ THAM SỐ TỔNG HỢP (speak, stream, clone; với serve/worker là giá trị 
   --max-new-frames <50–1200>  Trần số frame mỗi đoạn (mặc định 300)
   --max-chars <60–400>        Độ dài tối đa mỗi đoạn văn bản (mặc định 180)
   --babble-retries <0–3>      Số lần thử lại khi phát hiện lảm nhảm (mặc định 2)
+  --clone-candidates <1–4>    Số ứng viên chấm SECS cho giọng clone trên v3-Turbo (mặc định 4; đặt 1 để tắt rerank)
   --no-denoise                Tắt khử nhiễu giọng mẫu khi nhân bản
   --no-ref-codes              Không dùng mã tham chiếu của giọng
   --speed <0.5–2>             Tốc độ đọc giữ nguyên cao độ giọng (mặc định 1.0; hỗ trợ mọi model)
@@ -286,9 +287,10 @@ fn try_parse_common(
             Ok(true)
         }
         flag @ ("--seed" | "--temp" | "--temperature" | "--top-k" | "--top-p" | "--rep-penalty"
-        | "--rep-window" | "--max-new-frames" | "--max-chars" | "--babble-retries" | "--steps"
-        | "--cfg" | "--sway" | "--speed" | "--prosody" | "--style" | "--emotion"
-        | "--emotion-strength" | "--emotion-ref" | "--emotion-ref-weight") => {
+        | "--rep-window" | "--max-new-frames" | "--max-chars" | "--babble-retries"
+        | "--clone-candidates" | "--steps" | "--cfg" | "--sway" | "--speed" | "--prosody"
+        | "--style" | "--emotion" | "--emotion-strength" | "--emotion-ref"
+        | "--emotion-ref-weight") => {
             let flag = flag.to_string();
             let raw = next_val(args, i, &flag)?;
             common.overrides.set_from_str(&flag, raw)?;
@@ -393,30 +395,31 @@ fn make_rng(seed: Option<u64>) -> StdRng {
     }
 }
 
+struct ResolvedVoice {
+    speaker_emb: Vec<f32>,
+    ref_codes: Option<Vec<Vec<i64>>>,
+    nano_style: Option<Vec<Vec<f32>>>,
+    raw_ref_emb: Option<Vec<f32>>,
+    is_cloning: bool,
+    label: String,
+}
+
 fn resolve_voice_inputs(
     home: &Path,
     engine: &VieNeuEngine,
     voice_name: Option<&str>,
     voice_file: Option<&Path>,
-) -> Result<
-    (
-        Vec<f32>,
-        Option<Vec<Vec<i64>>>,
-        Option<Vec<Vec<f32>>>,
-        bool,
-        String,
-    ),
-    String,
-> {
+) -> Result<ResolvedVoice, String> {
     if let Some(vf) = voice_file {
         let profile = VoiceProfile::load_from_file(vf)?;
-        return Ok((
-            profile.speaker_emb,
-            profile.codes,
-            profile.nano_style,
-            true,
-            format!("profile:{}", profile.name),
-        ));
+        return Ok(ResolvedVoice {
+            speaker_emb: profile.speaker_emb,
+            ref_codes: profile.codes,
+            nano_style: profile.nano_style,
+            raw_ref_emb: profile.raw_ref_emb,
+            is_cloning: true,
+            label: format!("profile:{}", profile.name),
+        });
     }
     // OpenAI voice names (`alloy`, `nova`, ...) map to built-in voices, like the HTTP API.
     let voice_name = voice_name.map(|v| vieneu_tts::map_openai_voice_alias(v.trim()));
@@ -425,23 +428,25 @@ fn resolve_voice_inputs(
         let cand_path = Path::new(raw_voice);
         if raw_voice.ends_with(".json") && cand_path.is_file() {
             let profile = VoiceProfile::load_from_file(cand_path)?;
-            return Ok((
-                profile.speaker_emb,
-                profile.codes,
-                profile.nano_style,
-                true,
-                format!("profile:{}", profile.name),
-            ));
+            return Ok(ResolvedVoice {
+                speaker_emb: profile.speaker_emb,
+                ref_codes: profile.codes,
+                nano_style: profile.nano_style,
+                raw_ref_emb: profile.raw_ref_emb,
+                is_cloning: true,
+                label: format!("profile:{}", profile.name),
+            });
         }
         // 2. Saved custom cloned voice inside `<home>/voices/<id>.json`
         if let Some(profile) = server::load_custom_voice_if_exists(home, raw_voice) {
-            return Ok((
-                profile.speaker_emb,
-                profile.codes,
-                profile.nano_style,
-                true,
-                format!("custom:{raw_voice} ({})", profile.name),
-            ));
+            return Ok(ResolvedVoice {
+                speaker_emb: profile.speaker_emb,
+                ref_codes: profile.codes,
+                nano_style: profile.nano_style,
+                raw_ref_emb: profile.raw_ref_emb,
+                is_cloning: true,
+                label: format!("custom:{raw_voice} ({})", profile.name),
+            });
         }
     }
     // 3. Built-in preset voices (33 v3-Turbo or 11 v3-Nano)
@@ -457,13 +462,14 @@ fn resolve_voice_inputs(
     let preset = engine
         .resolve_preset_voice(Some(&canonical))
         .ok_or_else(|| format!("Không nạp được giọng `{canonical}`."))?;
-    Ok((
-        preset.speaker_emb.clone(),
-        preset.codes.clone(),
-        preset.nano_style.clone(),
-        false,
-        canonical,
-    ))
+    Ok(ResolvedVoice {
+        speaker_emb: preset.speaker_emb.clone(),
+        ref_codes: preset.codes.clone(),
+        nano_style: preset.nano_style.clone(),
+        raw_ref_emb: None,
+        is_cloning: false,
+        label: canonical,
+    })
 }
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
@@ -860,18 +866,19 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_millis();
     let sr = engine.sample_rate();
 
-    let (spk_emb, ref_codes, nano_style, is_cloning, voice_label) =
+    let voice =
         resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
     let t_synth = Instant::now();
-    let mut wav = engine.infer_text_with_voice(
+    let mut wav = engine.infer_text_with_voice_and_ref(
         &text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
+        &voice.speaker_emb,
+        voice.ref_codes.as_deref(),
+        voice.nano_style.as_deref(),
+        voice.raw_ref_emb.as_deref(),
         &common.params,
-        is_cloning,
+        voice.is_cloning,
         &mut rng,
     )?;
     let synth_ms = t_synth.elapsed().as_millis();
@@ -893,8 +900,8 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
         0.0
     };
     let display_voice = match common.params.emotion_ref.as_deref() {
-        Some(er) => format!("{voice_label} [emotion-ref={er}]"),
-        None => voice_label,
+        Some(er) => format!("{} [emotion-ref={er}]", voice.label),
+        None => voice.label,
     };
     println!(
         "Hoàn tất -> {} | {:.2}s audio @ {} Hz | load={} ms | synth={} ms | RTF={:.3} | {} | {} | voice={}",
@@ -960,7 +967,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_millis();
     let sr = engine.sample_rate();
 
-    let (spk_emb, ref_codes, nano_style, _is_cloning, voice_label) =
+    let voice =
         resolve_voice_inputs(&home, &engine, voice_opt.as_deref(), voice_file_opt.as_deref())?;
 
     let mut rng = make_rng(common.seed);
@@ -972,9 +979,9 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
 
     engine.infer_stream_text_with_voice(
         &text,
-        &spk_emb,
-        ref_codes.as_deref(),
-        nano_style.as_deref(),
+        &voice.speaker_emb,
+        voice.ref_codes.as_deref(),
+        voice.nano_style.as_deref(),
         &common.params,
         &mut rng,
         |chunk| {
@@ -1019,8 +1026,8 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
         0.0
     };
     let display_voice = match common.params.emotion_ref.as_deref() {
-        Some(er) => format!("{voice_label} [emotion-ref={er}]"),
-        None => voice_label,
+        Some(er) => format!("{} [emotion-ref={er}]", voice.label),
+        None => voice.label,
     };
     let summary = format!(
         "Stream xong | {:.2}s audio ({} chunks) | load={} ms | first_audio={} ms | total={} ms | RTF={:.3} | {} | {} | voice={}",
@@ -1126,10 +1133,6 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         common.params.use_ref_codes,
     )?;
     let enroll_ms = t_enroll.elapsed().as_millis();
-    let raw_ref_emb = engine
-        .last_raw_reference_emb()
-        .map(|s| s.to_vec())
-        .unwrap_or_else(|| profile.speaker_emb.clone());
 
     if let Some(ref vid) = validated_id {
         let lib_path = server::voices_dir(&home).join(format!("{vid}.json"));
@@ -1160,11 +1163,12 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         let out_path = out_opt.unwrap_or_else(|| PathBuf::from("cloned.wav"));
         let mut rng = make_rng(common.seed);
         let t_synth = Instant::now();
-        let mut wav = engine.infer_text_with_voice(
+        let mut wav = engine.infer_text_with_voice_and_ref(
             &text,
             &profile.speaker_emb,
             profile.codes.as_deref(),
             profile.nano_style.as_deref(),
+            profile.raw_ref_emb.as_deref(),
             &common.params,
             true,
             &mut rng,
@@ -1181,7 +1185,7 @@ fn cmd_clone(args: &[String]) -> Result<(), String> {
         write_wav_pcm16_mono(&out_path, &wav, sr)?;
 
         let secs = engine
-            .measure_similarity_to_emb(&wav, sr, &raw_ref_emb)
+            .measure_similarity_to_emb(&wav, sr, profile.rerank_emb())
             .unwrap_or(0.0);
         let dur_s = wav.len() as f64 / sr as f64;
         let rtf = if dur_s > 0.0 {
@@ -1631,6 +1635,25 @@ mod cli_tests {
         ] {
             let mut i = 0;
             assert!(try_parse_common(&bad, &mut i, &mut opts).is_err());
+        }
+    }
+
+    #[test]
+    fn test_clone_candidates_cli_flag_default_clamping_and_invalid() {
+        let mut opts = CommonOpts::default();
+        assert_eq!(opts.params.clone_candidates, 4);
+
+        for (raw, expected) in [("1", 1), ("2", 2), ("3", 3), ("4", 4), ("0", 1), ("10", 4)] {
+            let args: Vec<String> = vec!["--clone-candidates".into(), raw.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).unwrap());
+            assert_eq!(opts.params.clone_candidates, expected);
+        }
+
+        for bad in ["-1", "abc"] {
+            let args: Vec<String> = vec!["--clone-candidates".into(), bad.into()];
+            let mut i = 0;
+            assert!(try_parse_common(&args, &mut i, &mut opts).is_err());
         }
     }
 }

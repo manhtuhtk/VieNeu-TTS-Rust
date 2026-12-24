@@ -36,7 +36,8 @@ pub use synth_opts::{
 };
 pub use engine::{
     AdaptiveDenoiseAction, BackendPreference, CODEC_CANDLE_REPO, CODEC_REPO, CODEC_REVISION,
-    CODEC_SAMPLES_PER_FRAME, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE,
+    CODEC_SAMPLES_PER_FRAME, DEFAULT_CLONE_CANDIDATES, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions,
+    ENCODER_PAD_CODE,
     GapKind, ModelVariant, NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
     ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION, OrtDownloadFlavor, PresetVoice,
     PresetVoiceInfo, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION, VOICE_MODEL,
