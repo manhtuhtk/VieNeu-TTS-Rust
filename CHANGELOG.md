@@ -4,6 +4,10 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [0.2.8-beta.2] - 2026-12-25
+
+- Sửa lỗi biên dịch `E0004` (match không vét cạn trong `cuda_graph_runner.rs`) phát hiện trên build Docker `cuda12` của `v0.2.8-beta.1`.
+
 ## [0.2.8-beta.1] - 2026-12-24
 
 ### Bản Beta: Động cơ GPU thông lượng cao (Pure-Rust Candle `v3-Turbo` — NVIDIA CUDA & Apple Metal)

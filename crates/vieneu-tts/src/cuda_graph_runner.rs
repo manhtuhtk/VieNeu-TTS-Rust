@@ -123,24 +123,21 @@ impl CudaGraphCache {
                 sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
             );
 
-            match (step_res, cap_res) {
+            let detail = match (step_res, cap_res) {
                 (Ok(()), Ok(Some(graph))) => {
                     let _ = graph.upload();
                     self.graphs.insert(key, ExclusiveCudaGraph(graph));
+                    return;
                 }
-                (step_r, cap_r) => {
-                    self.failed_once = true;
-                    let detail = match (step_r, cap_r) {
-                        (Err(e), _) => format!("step error: {e}"),
-                        (_, Err(e)) => format!("end_capture error: {e}"),
-                        (_, Ok(None)) => "empty captured graph".to_string(),
-                    };
-                    eprintln!(
-                        "[vieneu] Cảnh báo: không capture được CUDA Graph ({detail}), tự động chuyển sang Device-Resident Batched Eager."
-                    );
-                    let _ = stream.synchronize();
-                }
-            }
+                (Err(e), _) => format!("step error: {e}"),
+                (_, Err(e)) => format!("end_capture error: {e}"),
+                (_, Ok(None)) => "empty captured graph".to_string(),
+            };
+            self.failed_once = true;
+            eprintln!(
+                "[vieneu] Cảnh báo: không capture được CUDA Graph ({detail}), tự động chuyển sang Device-Resident Batched Eager."
+            );
+            let _ = stream.synchronize();
         }
         #[cfg(not(feature = "cuda"))]
         {
