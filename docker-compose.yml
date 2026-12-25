@@ -26,6 +26,9 @@ services:
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
       # Tự giải phóng model khỏi RAM sau 20 giây nhàn rỗi; đặt 0 để giữ nóng liên tục
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
+      # Tuỳ chọn batch/stream cho Candle v3-Turbo (để trống = mặc định 1 trên CPU, 32/16 trên GPU)
+      VIENEU_MAX_BATCH_SIZE: ${VIENEU_MAX_BATCH_SIZE:-}
+      VIENEU_MAX_STREAMS: ${VIENEU_MAX_STREAMS:-}
       # Tuỳ chọn khoá Bearer API Key cho HTTP API (để trống = mở tự do)
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}
       # Tuỳ chọn HuggingFace token (chỉ cần khi dùng VIENEU_MODEL=enhanced)
@@ -37,7 +40,7 @@ services:
       - ./voices:/app/voices
 
   # ---------------------------------------------------------------------------
-  # 2. Tuỳ chọn GPU NVIDIA (Candle CUDA BF16 + ORT CUDA 12 + cuDNN 9):
+  # 2. Tuỳ chọn GPU NVIDIA (Candle CUDA BF16/Q8 + CUDA Graphs + Static/Continuous Batching + ORT CUDA 12):
   #      docker compose --profile gpu up -d vieneu-gpu
   # ---------------------------------------------------------------------------
   vieneu-gpu:
@@ -62,6 +65,10 @@ services:
       VIENEU_BACKEND: ${VIENEU_BACKEND:-auto}
       VIENEU_MODEL: ${VIENEU_MODEL:-base}
       VIENEU_IDLE_TIMEOUT: ${VIENEU_IDLE_TIMEOUT:-20}
+      # Thông lượng GPU Candle v3-Turbo (để trống = mặc định batch 32, streams 16; đặt VIENEU_CUDA_GRAPHS=0 để tắt CUDA Graphs)
+      VIENEU_MAX_BATCH_SIZE: ${VIENEU_MAX_BATCH_SIZE:-}
+      VIENEU_MAX_STREAMS: ${VIENEU_MAX_STREAMS:-}
+      VIENEU_CUDA_GRAPHS: ${VIENEU_CUDA_GRAPHS:-1}
       VIENEU_API_KEY: ${VIENEU_API_KEY:-}
       HF_TOKEN: ${HF_TOKEN:-}
       HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}

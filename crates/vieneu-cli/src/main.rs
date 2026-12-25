@@ -52,8 +52,8 @@ TUỲ CHỌN CHUNG:
                               Docker :cuda12, tự build `--features cuda`, hoặc sau `download --ort cuda --backend onnx`)
   --threads <N>               Số luồng CPU cho Candle & ONNX intra-op (0 = tự động theo CPU thực cấp, tối đa 16 luồng)
   --idle-timeout <giây>       Tự giải phóng model khỏi RAM/VRAM khi nhàn rỗi (mặc định: 20; đặt 0 để giữ luôn)
-  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (GPU mặc định: 32; hoặc VIENEU_MAX_BATCH_SIZE)
-  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (GPU mặc định: 16; hoặc VIENEU_MAX_STREAMS)
+  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (GPU mặc định: 32, CPU: 1; hoặc VIENEU_MAX_BATCH_SIZE)
+  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (GPU mặc định: 16, CPU: 1; hoặc VIENEU_MAX_STREAMS)
   --no-cuda-graphs            Tắt CUDA Graph capture/replay trên GPU CUDA (hoặc VIENEU_CUDA_GRAPHS=0)
   -b, -m                      Viết tắt của --backend, --model
 
@@ -225,8 +225,8 @@ fn print_command_help(cmd: &str) -> bool {
   -H, --host <địa chỉ>        Mặc định 127.0.0.1 (0.0.0.0 để mở ra mạng)
   -p, --port <cổng>           Mặc định 8080
   --api-key <khoá>            Bắt buộc header Authorization: Bearer <khoá> (hoặc VIENEU_API_KEY)
-  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (hoặc VIENEU_MAX_BATCH_SIZE)
-  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (hoặc VIENEU_MAX_STREAMS)
+  --max-batch-size <1–64>     Kích thước batch động cho Candle v3-Turbo (GPU mặc định: 32, CPU: 1; hoặc VIENEU_MAX_BATCH_SIZE)
+  --max-streams <1–64>        Số luồng stream đồng thời trên Candle v3-Turbo (GPU mặc định: 16, CPU: 1; hoặc VIENEU_MAX_STREAMS)
   --no-cuda-graphs            Tắt CUDA Graph capture/replay trên GPU CUDA (hoặc VIENEU_CUDA_GRAPHS=0)
   Tham số tổng hợp (--temp, --seed, --no-denoise…) trở thành mặc định của server."#,
         "worker" => r#"vieneu worker [tuỳ chọn]  — Daemon JSON-lines qua stdin/stdout
@@ -617,6 +617,13 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     );
     println!("ORT CUDA ready  : {} (CPU threads: {})", cuda_ok, cpu_threads());
     if vieneu_tts::candle_has_compiled_gpu() {
+        let cuda_graphs_label = if !cfg!(feature = "cuda") {
+            "n/a"
+        } else if common.use_cuda_graphs {
+            "on"
+        } else {
+            "off"
+        };
         println!(
             "GPU batching    : batch={} | streams={} | CUDA Graphs={} (VIENEU_MAX_BATCH_SIZE / VIENEU_MAX_STREAMS / VIENEU_CUDA_GRAPHS)",
             common
@@ -625,7 +632,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             common
                 .max_streams
                 .unwrap_or(vieneu_tts::DEFAULT_GPU_MAX_STREAMS),
-            if common.use_cuda_graphs { "on" } else { "off" },
+            cuda_graphs_label,
         );
     }
     println!(

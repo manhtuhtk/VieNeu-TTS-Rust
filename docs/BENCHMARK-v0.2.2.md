@@ -4,6 +4,9 @@
 >
 > 🎧 **Nghe so sánh trực tiếp A/B trên trình duyệt (GitHub Pages):** [**Studio A/B v0.2.2 — Văn bản ngắn**](https://vuisme.github.io/VieNeu-TTS-Rust/#short) · [**Đoạn văn dài**](https://vuisme.github.io/VieNeu-TTS-Rust/#long) · Quay lại [README](../README.md).
 
+> [!TIP]
+> **Cập nhật từ `v0.2.8`:** Động cơ `Candle CUDA` & `Apple Metal` đã được nâng cấp với **Device-Resident Zero-Sync Decode + Static/Ring KV Cache + CUDA Graphs**, **Static Batching (`--max-batch-size 32`)** và **Continuous Batching Streaming (`--max-streams 16`)**, khắc phục nút thắt tuần tự `batch = 1` và đồng bộ CPU↔GPU của `v0.2.2` trong báo cáo lịch sử bên dưới. Xem chi tiết và công cụ tự đo `scripts/bench_gpu_throughput.py` tại [README § 2](../README.md#động-cơ-gpu-thông-lượng-cao-pure-rust-candle-v3-turbo).
+
 ---
 
 ## 1. Cấu hình máy đo & Phương pháp kiểm thử
