@@ -44,11 +44,16 @@ pub fn select_candle_device(want_gpu: bool) -> (Device, DType, &'static str) {
     if want_gpu {
         #[cfg(feature = "cuda")]
         {
-            if let Ok(dev) = Device::new_cuda(0) {
-                let bf16_ok = Tensor::zeros((2, 2), DType::BF16, &dev)
-                    .and_then(|t| t.matmul(&t))
-                    .is_ok();
-                let dtype = if bf16_ok { DType::BF16 } else { DType::F16 };
+            if let Ok(dev) = Device::new_cuda_with_stream(0).or_else(|_| Device::new_cuda(0)) {
+                if let Ok(cdev) = dev.as_cuda_device() {
+                    // Single dedicated CudaStream owns all weights & ops on the engine worker
+                    // thread; disabling per-slice CUevent tracking prevents
+                    // CUDA_ERROR_STREAM_CAPTURE_ISOLATION (901).
+                    unsafe {
+                        cdev.disable_event_tracking();
+                    }
+                }
+                let dtype = DType::BF16;
                 return (dev, dtype, "CUDA");
             }
         }
@@ -80,6 +85,9 @@ pub struct CandleTurboConfig {
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub max_pos: usize,
+    pub intermediate_size: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
     pub n_vq: usize,
@@ -101,6 +109,19 @@ impl CandleTurboConfig {
         let num_attention_heads = get_u("num_attention_heads", 12);
         let num_key_value_heads = get_u("num_key_value_heads", 4);
         let head_dim = get_u("head_dim", hidden_size / num_attention_heads.max(1));
+        let raw_rotary = if let Some(rd) = c.get("rotary_dim").and_then(Value::as_u64) {
+            rd as usize
+        } else if let Some(f) = c.get("partial_rotary_factor").and_then(Value::as_f64) {
+            (head_dim as f64 * f).round() as usize
+        } else {
+            head_dim
+        };
+        let mut rotary_dim = raw_rotary.min(head_dim) & !1;
+        if rotary_dim == 0 && head_dim >= 2 {
+            rotary_dim = head_dim & !1;
+        }
+        let max_pos = get_u("max_position_embeddings", get_u("max_pos", 2048)).clamp(32, 2048);
+        let intermediate_size = get_u("intermediate_size", hidden_size * 3);
         let local_num_attention_heads = get_u("local_num_attention_heads", 8);
         let local_head_dim = hidden_size / local_num_attention_heads.max(1);
 
@@ -110,6 +131,9 @@ impl CandleTurboConfig {
             num_attention_heads,
             num_key_value_heads,
             head_dim,
+            rotary_dim,
+            max_pos,
+            intermediate_size,
             rms_norm_eps: get_f("rms_norm_eps", 1e-6),
             rope_theta: get_f("rope_theta", 10_000.0),
             n_vq: get_u("n_vq", 16),
@@ -614,6 +638,155 @@ impl Qwen3Layer {
         let mlp_out = self.down_proj.forward(&(gate * up)?)?;
         x + mlp_out
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefill_batched(
+        &self,
+        model: &CandleV3Turbo,
+        x: &Tensor,
+        pos_u32: &Tensor,
+        attn_bias_5d: &Tensor,
+    ) -> candle_core::Result<(Tensor, (Tensor, Tensor))> {
+        let (b, t_max, _) = x.dims3()?;
+        let h_q = self.num_heads;
+        let h_kv = self.num_kv_heads;
+        let d = self.head_dim;
+        let g = h_q / h_kv;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let h = candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.input_layernorm.weight,
+            self.input_layernorm.eps as f32,
+        )?;
+        let q = self
+            .q_proj
+            .forward(&h)?
+            .reshape((b, t_max, h_q, d))?
+            .contiguous()?;
+        let q = candle_nn::ops::rms_norm(&q, &self.q_norm.weight, self.q_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let k = self
+            .k_proj
+            .forward(&h)?
+            .reshape((b, t_max, h_kv, d))?
+            .contiguous()?;
+        let k = candle_nn::ops::rms_norm(&k, &self.k_norm.weight, self.k_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let v = self
+            .v_proj
+            .forward(&h)?
+            .reshape((b, t_max, h_kv, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let q = model.apply_batched_rope(&q, pos_u32)?;
+        let k = model.apply_batched_rope(&k, pos_u32)?;
+
+        // 5D GQA Query-Folding: zero repeat_kv copies, zero k.t().contiguous(), stays in model dtype.
+        let q_fold = q.reshape((b, h_kv, g * t_max, d))?;
+        let scores_5d = (q_fold * scale)?
+            .matmul(&k.t()?)?
+            .reshape((b, h_kv, g, t_max, t_max))?
+            .broadcast_add(attn_bias_5d)?;
+        let probs = softmax_last_dim(&scores_5d.reshape((b, h_kv, g * t_max, t_max))?)?;
+        let attn = probs
+            .matmul(&v)?
+            .reshape((b, h_q, t_max, d))?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((b, t_max, h_q * d))?;
+        let x = (x + self.o_proj.forward(&attn)?)?;
+
+        let mlp_in = candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps as f32,
+        )?;
+        let gate = silu(&self.gate_proj.forward(&mlp_in)?)?;
+        let up = self.up_proj.forward(&mlp_in)?;
+        let mlp_out = self.down_proj.forward(&(gate * up)?)?;
+        let out = (x + mlp_out)?;
+        Ok((out, (k, v)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_step_scatter(
+        &self,
+        model: &CandleV3Turbo,
+        x_step: &Tensor,
+        rope_pos_u32: &Tensor,
+        kv_scatter_idx: &Tensor,
+        attn_bias_4d: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        let (b, _, _) = x_step.dims3()?;
+        let h_q = self.num_heads;
+        let h_kv = self.num_kv_heads;
+        let d = self.head_dim;
+        let g = h_q / h_kv;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let h = candle_nn::ops::rms_norm(
+            &x_step.contiguous()?,
+            &self.input_layernorm.weight,
+            self.input_layernorm.eps as f32,
+        )?;
+        let q = self
+            .q_proj
+            .forward(&h)?
+            .reshape((b, 1, h_q, d))?
+            .contiguous()?;
+        let q = candle_nn::ops::rms_norm(&q, &self.q_norm.weight, self.q_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let k = self
+            .k_proj
+            .forward(&h)?
+            .reshape((b, 1, h_kv, d))?
+            .contiguous()?;
+        let k = candle_nn::ops::rms_norm(&k, &self.k_norm.weight, self.k_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let v = self
+            .v_proj
+            .forward(&h)?
+            .reshape((b, 1, h_kv, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let q = model.apply_batched_rope(&q, rope_pos_u32)?;
+        let k = model.apply_batched_rope(&k, rope_pos_u32)?;
+
+        k_cache.scatter_set(kv_scatter_idx, &k, 2)?;
+        v_cache.scatter_set(kv_scatter_idx, &v, 2)?;
+
+        // 4D GQA Query-Folding (Q == 1): zero-copy over persistent KV cache.
+        let q_fold = q.reshape((b, h_kv, g, d))?;
+        let scores = (q_fold * scale)?
+            .matmul(&k_cache.t()?)?
+            .broadcast_add(attn_bias_4d)?;
+        let probs = softmax_last_dim(&scores)?;
+        let attn = probs.matmul(v_cache)?.reshape((b, 1, h_q * d))?;
+        let x = (x_step + self.o_proj.forward(&attn)?)?;
+
+        let mlp_in = candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps as f32,
+        )?;
+        let gate = silu(&self.gate_proj.forward(&mlp_in)?)?;
+        let up = self.up_proj.forward(&mlp_in)?;
+        let mlp_out = self.down_proj.forward(&(gate * up)?)?;
+        x + mlp_out
+    }
 }
 
 impl Qwen3Layer {
@@ -832,6 +1005,92 @@ impl AcousticLayer {
         let ff_out = self.ff_down.forward(&(gate * up)?)?;
         x + ff_out
     }
+
+    fn forward_step0_batched(
+        &self,
+        x: &Tensor,
+        ac_step0_mask: &Tensor,
+        ac_k: &Tensor,
+        ac_v: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        let (b, _, _) = x.dims3()?;
+        let h_ac = self.num_heads;
+        let d = self.head_dim;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let h_in = candle_nn::ops::rms_norm(&x.contiguous()?, &self.norm1.weight, self.norm1.eps as f32)?;
+        let qkv = self.qkv.forward(&h_in)?.reshape((b, 2, 3, h_ac, d))?;
+        let q_raw = qkv.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+        let k_raw = qkv.narrow(2, 1, 1)?.squeeze(2)?.contiguous()?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?.contiguous()?;
+
+        let q = candle_nn::ops::rms_norm(&q_raw, &self.q_norm.weight, self.q_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = candle_nn::ops::rms_norm(&k_raw, &self.k_norm.weight, self.k_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        ac_k.slice_set(&k, 2, 0)?;
+        ac_v.slice_set(&v, 2, 0)?;
+
+        let scores = (q * scale)?.matmul(&k.t()?)?.broadcast_add(ac_step0_mask)?;
+        let probs = softmax_last_dim(&scores)?;
+        let attn = probs
+            .matmul(&v)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((b, 2, h_ac * d))?;
+        let x = (x + self.o_proj.forward(&attn)?)?;
+
+        let ff_in = candle_nn::ops::rms_norm(&x.contiguous()?, &self.norm2.weight, self.norm2.eps as f32)?;
+        let gate = silu(&self.ff_gate.forward(&ff_in)?)?;
+        let up = self.ff_up.forward(&ff_in)?;
+        let ff_out = self.ff_down.forward(&(gate * up)?)?;
+        x + ff_out
+    }
+
+    fn forward_step_ch_batched(
+        &self,
+        x: &Tensor,
+        pos_idx: usize,
+        ac_k: &Tensor,
+        ac_v: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        let (b, _, _) = x.dims3()?;
+        let h_ac = self.num_heads;
+        let d = self.head_dim;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let h_in = candle_nn::ops::rms_norm(&x.contiguous()?, &self.norm1.weight, self.norm1.eps as f32)?;
+        let qkv = self.qkv.forward(&h_in)?.reshape((b, 1, 3, h_ac, d))?;
+        let q_raw = qkv.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+        let k_raw = qkv.narrow(2, 1, 1)?.squeeze(2)?.contiguous()?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?.contiguous()?;
+
+        let q = candle_nn::ops::rms_norm(&q_raw, &self.q_norm.weight, self.q_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = candle_nn::ops::rms_norm(&k_raw, &self.k_norm.weight, self.k_norm.eps as f32)?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        ac_k.slice_set(&k, 2, pos_idx)?;
+        ac_v.slice_set(&v, 2, pos_idx)?;
+
+        let k_sub = ac_k.narrow(2, 0, pos_idx + 1)?;
+        let v_sub = ac_v.narrow(2, 0, pos_idx + 1)?;
+        let scores = (q * scale)?.matmul(&k_sub.t()?)?;
+        let probs = softmax_last_dim(&scores)?;
+        let attn = probs.matmul(&v_sub)?.reshape((b, 1, h_ac * d))?;
+        let x = (x + self.o_proj.forward(&attn)?)?;
+
+        let ff_in = candle_nn::ops::rms_norm(&x.contiguous()?, &self.norm2.weight, self.norm2.eps as f32)?;
+        let gate = silu(&self.ff_gate.forward(&ff_in)?)?;
+        let up = self.ff_up.forward(&ff_in)?;
+        let ff_out = self.ff_down.forward(&(gate * up)?)?;
+        x + ff_out
+    }
 }
 
 impl AcousticLayer {
@@ -938,6 +1197,11 @@ pub struct CandleV3Turbo {
     /// CPU / FP32 / dense weights: decode steps run on the host FP32 kernels.
     host_fast: bool,
     slot_pos_emb_f32: Vec<f32>, // [17 * hidden], only filled when `host_fast`
+    // Precomputed device-resident tables for zero-HtoD batched decode & CUDA Graphs
+    rope_cos_dev: Tensor,       // [max_pos, rotary_dim / 2] in compute dtype
+    rope_sin_dev: Tensor,       // [max_pos, rotary_dim / 2] in compute dtype
+    slot_pos_rows: Vec<Tensor>, // each [1, 1, hidden] contiguous in compute dtype
+    ac_step0_mask: Tensor,      // [1, 1, 2, 2] in compute dtype
 }
 
 impl CandleV3Turbo {
@@ -1125,6 +1389,9 @@ impl CandleV3Turbo {
             format!("Candle / {dev_label} / {dtype_str}")
         };
 
+        let (rope_cos_dev, rope_sin_dev, slot_pos_rows, ac_step0_mask) =
+            Self::build_batched_precomputed(&cfg, &slot_pos_emb, &device, dtype)?;
+
         Ok(Self {
             device,
             dtype,
@@ -1148,6 +1415,422 @@ impl CandleV3Turbo {
             acoustic_norm,
             host_fast,
             slot_pos_emb_f32,
+            rope_cos_dev,
+            rope_sin_dev,
+            slot_pos_rows,
+            ac_step0_mask,
+        })
+    }
+
+    fn build_batched_precomputed(
+        cfg: &CandleTurboConfig,
+        slot_pos_emb: &Tensor,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor, Vec<Tensor>, Tensor), String> {
+        let half_rot = cfg.rotary_dim / 2;
+        let rot_denom = cfg.rotary_dim.max(2) as f64;
+        let rot_inv_freq: Vec<f64> = (0..half_rot)
+            .map(|d| 1.0 / cfg.rope_theta.powf((2 * d) as f64 / rot_denom))
+            .collect();
+        let mut cos_v = Vec::with_capacity(cfg.max_pos * half_rot);
+        let mut sin_v = Vec::with_capacity(cfg.max_pos * half_rot);
+        for p in 0..cfg.max_pos {
+            let pf = p as f64;
+            for &freq in &rot_inv_freq {
+                let ang = pf * freq;
+                cos_v.push(ang.cos() as f32);
+                sin_v.push(ang.sin() as f32);
+            }
+        }
+        let rope_cos_dev = Tensor::from_vec(cos_v, (cfg.max_pos, half_rot), device)
+            .and_then(|t| if dtype != DType::F32 { t.to_dtype(dtype) } else { Ok(t) })
+            .and_then(|t| t.contiguous())
+            .map_err(|e| format!("Candle rope_cos_dev lỗi: {e}"))?;
+        let rope_sin_dev = Tensor::from_vec(sin_v, (cfg.max_pos, half_rot), device)
+            .and_then(|t| if dtype != DType::F32 { t.to_dtype(dtype) } else { Ok(t) })
+            .and_then(|t| t.contiguous())
+            .map_err(|e| format!("Candle rope_sin_dev lỗi: {e}"))?;
+
+        let slot_pos_dev = slot_pos_emb
+            .contiguous()
+            .map_err(|e| format!("Candle slot_pos_dev contiguous lỗi: {e}"))?;
+        let slot_count = slot_pos_dev
+            .dim(0)
+            .map_err(|e| format!("Candle slot_pos_dev dim(0) lỗi: {e}"))?;
+        let mut slot_pos_rows = Vec::with_capacity(slot_count);
+        for i in 0..slot_count {
+            let row = slot_pos_dev
+                .narrow(0, i, 1)
+                .and_then(|t| t.unsqueeze(0))
+                .and_then(|t| t.contiguous())
+                .map_err(|e| format!("Candle slot_pos_rows[{i}] lỗi: {e}"))?;
+            slot_pos_rows.push(row);
+        }
+
+        let ac_step0_mask = Tensor::from_vec(
+            vec![0.0f32, f32::NEG_INFINITY, 0.0f32, 0.0f32],
+            (1, 1, 2, 2),
+            device,
+        )
+        .and_then(|t| if dtype != DType::F32 { t.to_dtype(dtype) } else { Ok(t) })
+        .and_then(|t| t.contiguous())
+        .map_err(|e| format!("Candle ac_step0_mask lỗi: {e}"))?;
+
+        Ok((
+            rope_cos_dev,
+            rope_sin_dev,
+            slot_pos_rows,
+            ac_step0_mask,
+        ))
+    }
+
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn is_host_fast(&self) -> bool {
+        self.host_fast
+    }
+
+    pub fn cfg(&self) -> &CandleTurboConfig {
+        &self.cfg
+    }
+
+    /// Pre-allocates Candle's per-device quantized CUDA workspaces (`fast_mmvq` / `fast_mmq`)
+    /// up to `max_batch_tokens` so pointers captured inside CUDA Graphs never reallocate.
+    pub fn prewarm_quantized_cuda(&self, max_batch_tokens: usize) -> Result<(), String> {
+        if !self.device.is_cuda() {
+            return Ok(());
+        }
+        fn consider<'a>(
+            max_lin: &mut Option<(&'a CandleLinear, usize)>,
+            lin: &'a CandleLinear,
+            fallback_dim: usize,
+        ) {
+            if lin.is_quantized() {
+                let in_dim = lin.in_features().unwrap_or(fallback_dim);
+                if max_lin.is_none_or(|(_, cur)| in_dim > cur) {
+                    *max_lin = Some((lin, in_dim));
+                }
+            }
+        }
+        let mut max_lin: Option<(&CandleLinear, usize)> = None;
+        let fb = self.cfg.intermediate_size;
+        for l in &self.semantic_layers {
+            consider(&mut max_lin, &l.q_proj, fb);
+            consider(&mut max_lin, &l.k_proj, fb);
+            consider(&mut max_lin, &l.v_proj, fb);
+            consider(&mut max_lin, &l.o_proj, fb);
+            consider(&mut max_lin, &l.gate_proj, fb);
+            consider(&mut max_lin, &l.up_proj, fb);
+            consider(&mut max_lin, &l.down_proj, fb);
+        }
+        for l in &self.acoustic_layers {
+            consider(&mut max_lin, &l.qkv, fb);
+            consider(&mut max_lin, &l.o_proj, fb);
+            consider(&mut max_lin, &l.ff_gate, fb);
+            consider(&mut max_lin, &l.ff_up, fb);
+            consider(&mut max_lin, &l.ff_down, fb);
+        }
+        if let Some((lin, in_dim)) = max_lin {
+            lin.warm_cuda_workspace(max_batch_tokens, in_dim, self.dtype, &self.device)
+                .map_err(|e| format!("Prewarm quantized CUDA workspace lỗi: {e}"))?;
+            self.device
+                .synchronize()
+                .map_err(|e| format!("CUDA synchronize sau prewarm lỗi: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Applies per-batch, per-token half-split RoPE (full or partial `rotary_dim <= head_dim`)
+    /// to `x: [B, H, S, head_dim]` using precomputed device tables and `pos_u32: [B, S]`.
+    pub fn apply_batched_rope(&self, x: &Tensor, pos_u32: &Tensor) -> candle_core::Result<Tensor> {
+        let (b, s) = pos_u32.dims2()?;
+        let half_dim = self.cfg.rotary_dim / 2;
+        if half_dim == 0 {
+            return Ok(x.clone());
+        }
+        let pos_flat = pos_u32.flatten_all()?;
+        let cos = self
+            .rope_cos_dev
+            .index_select(&pos_flat, 0)?
+            .reshape((b, s, half_dim))?
+            .contiguous()?;
+        let sin = self
+            .rope_sin_dev
+            .index_select(&pos_flat, 0)?
+            .reshape((b, s, half_dim))?
+            .contiguous()?;
+        if self.cfg.rotary_dim == self.cfg.head_dim {
+            candle_nn::rotary_emb::rope(x, &cos, &sin)
+        } else {
+            let cos4 = cos.unsqueeze(1)?;
+            let sin4 = sin.unsqueeze(1)?;
+            let x1 = x.narrow(3, 0, half_dim)?;
+            let x2 = x.narrow(3, half_dim, half_dim)?;
+            let x_pass = x.narrow(3, self.cfg.rotary_dim, self.cfg.head_dim - self.cfg.rotary_dim)?;
+            let o1 = (x1.broadcast_mul(&cos4)? - x2.broadcast_mul(&sin4)?)?;
+            let o2 = (x2.broadcast_mul(&cos4)? + x1.broadcast_mul(&sin4)?)?;
+            Tensor::cat(&[&o1, &o2, &x_pass], 3)
+        }
+    }
+
+    /// Runs left-padded batched semantic prefill on `embeds: [B, T_max, H]`, returning
+    /// `(h_last [B, 1, H], per_layer_kv)` where each KV tensor is `[B, H_kv, T_max, D]`.
+    pub fn semantic_prefill_batched(
+        &self,
+        embeds: &Tensor,
+        pos_u32: &Tensor,
+        attn_bias_5d: &Tensor,
+    ) -> Result<(Tensor, Vec<(Tensor, Tensor)>), String> {
+        let (_, t_max, _) = embeds
+            .dims3()
+            .map_err(|e| format!("semantic_prefill_batched embeds shape lỗi: {e}"))?;
+        let mut x = embeds.clone();
+        let mut kv_per_layer = Vec::with_capacity(self.semantic_layers.len());
+        for (i, layer) in self.semantic_layers.iter().enumerate() {
+            let (next_x, kv) = layer
+                .forward_prefill_batched(self, &x, pos_u32, attn_bias_5d)
+                .map_err(|e| format!("Candle batched semantic prefill layer {i} lỗi: {e}"))?;
+            x = next_x;
+            kv_per_layer.push(kv);
+        }
+        let h_last_in = x
+            .narrow(1, t_max - 1, 1)
+            .and_then(|t| t.contiguous())
+            .map_err(|e| format!("Candle batched semantic prefill narrow lỗi: {e}"))?;
+        let h_last = candle_nn::ops::rms_norm(
+            &h_last_in,
+            &self.semantic_norm.weight,
+            self.semantic_norm.eps as f32,
+        )
+        .and_then(|t| t.contiguous())
+        .map_err(|e| format!("Candle batched semantic final norm lỗi: {e}"))?;
+        Ok((h_last, kv_per_layer))
+    }
+
+    /// Runs one batched semantic decode step (`S == 1`), scattering new K/V into persistent
+    /// caches `[B, H_kv, K_max, D]` with zero cache reallocation (CUDA Graph safe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn semantic_step_scatter(
+        &self,
+        x_step: &Tensor,
+        rope_pos_u32: &Tensor,
+        kv_scatter_idx: &Tensor,
+        attn_bias_4d: &Tensor,
+        k_cache: &[Tensor],
+        v_cache: &[Tensor],
+    ) -> candle_core::Result<Tensor> {
+        let mut x = x_step.clone();
+        for (i, layer) in self.semantic_layers.iter().enumerate() {
+            x = layer.forward_step_scatter(
+                self,
+                &x,
+                rope_pos_u32,
+                kv_scatter_idx,
+                attn_bias_4d,
+                &k_cache[i],
+                &v_cache[i],
+            )?;
+        }
+        candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.semantic_norm.weight,
+            self.semantic_norm.eps as f32,
+        )?
+        .contiguous()
+    }
+
+    /// Runs batched acoustic step 0 (`[h_cond, sgs_emb]` at slots `[0, 1]`), returning
+    /// `(slot0 [B, H], hidden1 [B, H])` and populating acoustic KV slots `0..2`.
+    pub fn acoustic_step0_batched(
+        &self,
+        h_cond: &Tensor,
+        sgs_emb: &Tensor,
+        ac_k: &[Tensor],
+        ac_v: &[Tensor],
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let (b, _, h) = h_cond.dims3()?;
+        let tok0 = h_cond.broadcast_add(&self.slot_pos_rows[0])?;
+        let tok1 = sgs_emb
+            .broadcast_as((b, 1, h))?
+            .broadcast_add(&self.slot_pos_rows[1])?;
+        let mut x = Tensor::cat(&[&tok0, &tok1], 1)?;
+        for (i, layer) in self.acoustic_layers.iter().enumerate() {
+            x = layer.forward_step0_batched(&x, &self.ac_step0_mask, &ac_k[i], &ac_v[i])?;
+        }
+        let hid = candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.acoustic_norm.weight,
+            self.acoustic_norm.eps as f32,
+        )?;
+        let slot0 = hid.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?;
+        let hidden1 = hid.narrow(1, 1, 1)?.squeeze(1)?.contiguous()?;
+        Ok((slot0, hidden1))
+    }
+
+    /// Runs batched acoustic step for codebook `ch` (`1..n_vq`, slot position `ch + 1`),
+    /// returning `[B, H]` contiguous and updating acoustic KV slot `ch + 1`.
+    pub fn acoustic_step_ch_batched(
+        &self,
+        prev_audio_emb: &Tensor,
+        ch: usize,
+        ac_k: &[Tensor],
+        ac_v: &[Tensor],
+    ) -> candle_core::Result<Tensor> {
+        let pos_idx = ch + 1;
+        let mut x = prev_audio_emb.broadcast_add(&self.slot_pos_rows[pos_idx])?;
+        for (i, layer) in self.acoustic_layers.iter().enumerate() {
+            x = layer.forward_step_ch_batched(&x, pos_idx, &ac_k[i], &ac_v[i])?;
+        }
+        candle_nn::ops::rms_norm(
+            &x.contiguous()?,
+            &self.acoustic_norm.weight,
+            self.acoustic_norm.eps as f32,
+        )?
+        .squeeze(1)?
+        .contiguous()
+    }
+
+    /// Number of rows in `acoustic_decoder.slot_pos_emb.weight`.
+    pub fn slot_pos_count(&self) -> usize {
+        self.slot_pos_rows.len()
+    }
+
+    /// Builds a tiny deterministic dense FP32 `CandleV3Turbo` on `Device::Cpu` for unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_synthetic_for_test(cfg: CandleTurboConfig, seed: u64) -> Result<Self, String> {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let mut rng = StdRng::seed_from_u64(seed);
+        fn rand_vec(rng: &mut StdRng, n: usize, scale: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| (rng.r#gen::<f32>() * 2.0 - 1.0) * scale)
+                .collect()
+        }
+        fn rand_lin(
+            rng: &mut StdRng,
+            out_d: usize,
+            in_d: usize,
+            dev: &Device,
+        ) -> Result<CandleLinear, String> {
+            let scale = 0.25 / (in_d.max(1) as f32).sqrt();
+            let w = Tensor::from_vec(rand_vec(rng, out_d * in_d, scale), (out_d, in_d), dev)
+                .map_err(|e| e.to_string())?;
+            CandleLinear::from_dense(w, None)
+        }
+        fn rand_norm(
+            rng: &mut StdRng,
+            dim: usize,
+            eps: f64,
+            dev: &Device,
+        ) -> Result<RmsNorm, String> {
+            let vals: Vec<f32> = (0..dim).map(|_| 0.8 + rng.r#gen::<f32>() * 0.4).collect();
+            let w = Tensor::from_vec(vals, dim, dev).map_err(|e| e.to_string())?;
+            Ok(RmsNorm { weight: w, eps })
+        }
+
+        let h = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let text_vocab = cfg.text_vocab_size;
+        let audio_vocab = cfg.audio_vocab_size;
+        let text_emb_f32 = rand_vec(&mut rng, text_vocab * h, 0.35);
+        let audio_emb_f32 = rand_vec(&mut rng, cfg.n_vq * audio_vocab * h, 0.25);
+
+        let spk_dim = 8usize;
+        let xvec_w = Some(rand_vec(&mut rng, h * spk_dim, 0.25));
+        let xvec_b = Some(rand_vec(&mut rng, h, 0.05));
+        let xvec_ln_w = Some((0..h).map(|_| 0.9 + rng.r#gen::<f32>() * 0.2).collect());
+        let xvec_ln_b = Some(rand_vec(&mut rng, h, 0.05));
+
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let mut semantic_layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            semantic_layers.push(Qwen3Layer {
+                input_layernorm: rand_norm(&mut rng, h, eps, &dev)?,
+                q_proj: rand_lin(&mut rng, q_dim, h, &dev)?,
+                k_proj: rand_lin(&mut rng, kv_dim, h, &dev)?,
+                v_proj: rand_lin(&mut rng, kv_dim, h, &dev)?,
+                o_proj: rand_lin(&mut rng, h, q_dim, &dev)?,
+                q_norm: rand_norm(&mut rng, cfg.head_dim, eps, &dev)?,
+                k_norm: rand_norm(&mut rng, cfg.head_dim, eps, &dev)?,
+                post_attention_layernorm: rand_norm(&mut rng, h, eps, &dev)?,
+                gate_proj: rand_lin(&mut rng, inter, h, &dev)?,
+                up_proj: rand_lin(&mut rng, inter, h, &dev)?,
+                down_proj: rand_lin(&mut rng, h, inter, &dev)?,
+                num_heads: cfg.num_attention_heads,
+                num_kv_heads: cfg.num_key_value_heads,
+                head_dim: cfg.head_dim,
+            });
+        }
+        let semantic_norm = rand_norm(&mut rng, h, eps, &dev)?;
+
+        let slot_count = cfg.n_vq + 1;
+        let slot_pos_emb_f32 = rand_vec(&mut rng, slot_count * h, 0.15);
+        let slot_pos_emb = Tensor::from_vec(slot_pos_emb_f32.clone(), (slot_count, h), &dev)
+            .map_err(|e| e.to_string())?;
+        let ac_dim = cfg.local_num_attention_heads * cfg.local_head_dim;
+        let mut acoustic_layers = Vec::with_capacity(cfg.local_num_hidden_layers);
+        for _ in 0..cfg.local_num_hidden_layers {
+            acoustic_layers.push(AcousticLayer {
+                norm1: rand_norm(&mut rng, h, eps, &dev)?,
+                qkv: rand_lin(&mut rng, 3 * ac_dim, h, &dev)?,
+                q_norm: rand_norm(&mut rng, cfg.local_head_dim, eps, &dev)?,
+                k_norm: rand_norm(&mut rng, cfg.local_head_dim, eps, &dev)?,
+                o_proj: rand_lin(&mut rng, h, ac_dim, &dev)?,
+                norm2: rand_norm(&mut rng, h, eps, &dev)?,
+                ff_gate: rand_lin(&mut rng, inter, h, &dev)?,
+                ff_up: rand_lin(&mut rng, inter, h, &dev)?,
+                ff_down: rand_lin(&mut rng, h, inter, &dev)?,
+                num_heads: cfg.local_num_attention_heads,
+                head_dim: cfg.local_head_dim,
+            });
+        }
+        let acoustic_norm = rand_norm(&mut rng, h, eps, &dev)?;
+
+        let half_dim = cfg.head_dim / 2;
+        let inv_freq: Vec<f64> = (0..half_dim)
+            .map(|d| 1.0 / cfg.rope_theta.powf((2 * d) as f64 / (cfg.head_dim as f64)))
+            .collect();
+        let (rope_cos_dev, rope_sin_dev, slot_pos_rows, ac_step0_mask) =
+            Self::build_batched_precomputed(&cfg, &slot_pos_emb, &dev, dtype)?;
+
+        Ok(Self {
+            device: dev,
+            dtype,
+            cfg,
+            backend_label: "Synthetic CPU FP32".to_string(),
+            is_quantized: false,
+            text_emb_f32,
+            audio_emb_f32,
+            text_vocab,
+            audio_vocab,
+            xvec_w,
+            xvec_b,
+            xvec_ln_w,
+            xvec_ln_b,
+            spk_dim,
+            semantic_layers,
+            semantic_norm,
+            inv_freq,
+            slot_pos_emb,
+            acoustic_layers,
+            acoustic_norm,
+            host_fast: false,
+            slot_pos_emb_f32,
+            rope_cos_dev,
+            rope_sin_dev,
+            slot_pos_rows,
+            ac_step0_mask,
         })
     }
 

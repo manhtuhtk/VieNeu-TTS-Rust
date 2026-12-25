@@ -4,6 +4,17 @@ Mọi thay đổi đáng chú ý của dự án **VieNeu-TTS-Rust** đều đư�
 
 ---
 
+## [0.2.8] - 2026-12-25
+
+### Động cơ GPU thông lượng cao (Pure-Rust Candle `v3-Turbo` — NVIDIA CUDA & Apple Metal)
+- **Device-Resident Zero-Sync Decode & Static/Ring KV Cache (`batched_turbo.rs`, `candle_v3_turbo.rs`):** Giữ toàn bộ bảng embedding, tied LM heads, `GpuRepHistory` (`ch = 0`, `F32` counts), lấy mẫu RVQ phân tầng 3 mức và kiểm tra dừng (`slot0 @ text_head_t == eos_speech`, giữ nguyên frame EOS) ngay trên GPU, kết hợp GQA query-folding (5D prefill / 4D decode) và `scatter_set` / `slice_set` in-place thay cho 17 lần đồng bộ CPU↔GPU và 27 lần `Tensor::cat` mỗi frame. Hỗ trợ cả `--model base` (`.safetensors` BF16/F16) lẫn `--model q8` (`.gguf` Q8_0, bỏ cast `F32` thừa trên CUDA).
+- **CUDA Graph Capture (`cuda_graph_runner.rs`):** Tự động capture trọn 1 frame decode theo bucket `{1, 2, 4, 8, 16, 32, 64}` trên NVIDIA CUDA (`Device::new_cuda_with_stream` + `disable_event_tracking()` + `enable_cuda_graph_htod_cache()` + pre-warm scratch workspace `fast_mmvq`/`fast_mmq` cho GGUF `Q8_0`), tự fallback an toàn về Device-Resident Batched Eager nếu driver không hỗ trợ hoặc khi đặt `--no-cuda-graphs` / `VIENEU_CUDA_GRAPHS=0`.
+- **Static Batching (`--max-batch-size <1–64>`, `VIENEU_MAX_BATCH_SIZE`, mặc định `32` trên GPU / `1` trên CPU):** Left-padded batched prefill + cắt cửa sổ MOSS 48 kHz (`MOSS_BATCH_CHUNK_FRAMES = 16`, stage-shared on-GPU RoPE `rope_i` & mask trượt, stereo→mono trên GPU) + 4× prefill deduplication cho Voice Clone Best-of-N + selective babble retry + hậu kỳ DSP 48 kHz song song qua `std::thread::scope`. Tăng tốc đồng loạt `speak` văn bản dài, `clone`, `worker` đa `scenes[]` và HTTP batch coalescing.
+- **Continuous Batching Streaming (`--max-streams <1–64>`, `VIENEU_MAX_STREAMS`, mặc định `16` trên GPU / `1` trên CPU):** `TurboStreamScheduler` + `MossBatchedStreamPool` căn phải (partial-cache-commit cho các luồng lệch pha `leadin = 2` vs `K = 4`, zero idle-slot codec tax), kênh `try_send` non-blocking (`4 MiB / 2 MiB` HWM/LWM, hard-cap `16 MiB`, stall `60 s`), thu hồi khe ngắt kết nối tức thì, quantum interleaving với batch request, và bảo toàn `--idle-timeout` / `POST /v1/models/unload`. `GET /health` trả thêm `max_batch_size`, `max_streams`, `cuda_graphs`.
+- **Tái lập `--seed` & tương thích ngược:** `rand_ring [B, 64, 16]` nạp từ `StdRng` riêng theo từng hàng giữ output bất biến theo kích thước batch và số luồng. Đường CPU `host_fast` (FP32 / Q8_0 SIMD) và ONNX / `v3-Nano` giữ nguyên 100%.
+- **Script benchmark GPU (`scripts/bench_gpu_throughput.py`):** Thuần Python 3 stdlib, đo `short`, `long35`, `long180`, `clone` Best-of-4 và streaming đồng thời `--ccu 16` (`TTFA` P50/P95 & aggregate `×RT`).
+- **Tài liệu & cấu hình Docker:** Cập nhật `README.md`, `docs/UPGRADE.md`, `docs/BENCHMARK-v0.2.2.md` và `docker-compose.yml` (chuyển tiếp `VIENEU_MAX_BATCH_SIZE`, `VIENEU_MAX_STREAMS`, `VIENEU_CUDA_GRAPHS`); làm rõ gói nén CLI `linux-x86_64` / `windows-x86_64` là bản CPU phổ thông, `macos-arm64` đã tích hợp sẵn Metal (`--features metal,accelerate`), còn Docker `:cuda12` tích hợp sẵn Candle CUDA `v3-Turbo`; `vieneu info` hiển thị `CUDA Graphs=n/a` trên bản build không có `cuda`.
+
 ## [0.2.7] - 2026-12-24
 
 ### Sửa lỗi & Tuỳ chọn rerank SECS cho giọng nhân bản (`#5`)

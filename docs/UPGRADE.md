@@ -3,9 +3,9 @@
 Quay lại [README](../README.md).
 
 > [!NOTE]
-> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.7`, bạn **không cần tải lại model**.
+> **An toàn dữ liệu tuyệt đối khi nâng cấp:** Mọi trọng số model bạn đã tải trong thư mục **`models/`** (`base`, `q8`, `nano`, `enhanced`, custom `--hf-repo`) và toàn bộ hồ sơ giọng nhân bản trong **`voices/`** đều được **giữ nguyên 100%** — khi cập nhật lên `v0.2.8`, bạn **không cần tải lại model**.
 >
-> **Lưu ý từ `v0.2.3` (CPU-first mặc định):** CLI `vieneu` mặc định chạy trên **CPU** ở mọi nền tảng. Nếu bạn đang dùng macOS Apple Silicon (Metal) hoặc bản tự build `--features cuda` và muốn tiếp tục chạy trên GPU, hãy thêm cờ `--gpu` (hoặc đặt biến môi trường `VIENEU_DEVICE=gpu`). Riêng Docker image `:cuda12` đã đặt sẵn `VIENEU_DEVICE=gpu`.
+> **Lưu ý từ `v0.2.3` (CPU-first mặc định):** CLI `vieneu` mặc định chạy trên **CPU** ở mọi nền tảng. Gói `vieneu-macos-arm64.tar.gz` đã biên dịch sẵn `--features metal,accelerate` — thêm `--gpu` (hoặc `VIENEU_DEVICE=gpu`) để bật Apple Metal GPU. Gói nén `linux-x86_64` / `windows-x86_64` là bản CPU phổ thông; để chạy **Candle CUDA `v3-Turbo`** (batching + CUDA Graphs) hãy dùng Docker `:cuda12` (đã đặt sẵn `VIENEU_DEVICE=gpu`) hoặc tự build `--features cuda`.
 
 ## Trường hợp 1 — Đang chạy bằng Docker Compose (CPU hoặc GPU NVIDIA trên VPS / Server)
 ```bash
@@ -24,7 +24,7 @@ docker image prune -f
 curl -s http://127.0.0.1:8080/health
 docker compose exec vieneu vieneu voices
 ```
-> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.7` / `:0.2.7-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
+> *Lưu ý nếu trước đó bạn ghim cứng tag cũ (ví dụ `:0.2.0` / `:0.2.0-cuda12`) hoặc dùng tệp `docker-compose.yml` từ thời `v0.1.x`:* hãy tải lại tệp `docker-compose.yml` mới nhất (`curl -fLO https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/docker-compose.yml`) — hoặc đổi tag thành `:0.2.8` / `:0.2.8-cuda12` / `:latest` — rồi chạy lại `docker compose pull && docker compose up -d`. Toàn bộ dữ liệu gắn volume `./models` và `./voices` vẫn giữ nguyên.
 
 ## Trường hợp 2 — Đang chạy lẻ bằng `docker run` (không dùng Docker Compose)
 ```bash
@@ -109,7 +109,7 @@ Remove-Item "_upd", "vieneu-upd.zip" -Recurse -Force
 ## Trường hợp 6 — Tự biên dịch từ mã nguồn (`git clone` / Cargo)
 ```bash
 git pull origin main
-# (Hoặc khoá đúng bản phát hành ổn định: git fetch --tags && git checkout v0.2.2)
+# (Hoặc khoá đúng bản phát hành ổn định: git fetch --tags && git checkout v0.2.8)
 
 # Biên dịch lại theo nền tảng:
 cargo build --release --bin vieneu                                  # CPU mặc định (Win / Linux / macOS)
@@ -139,5 +139,36 @@ cargo build --release --bin vieneu                                  # CPU mặc 
   Invoke-WebRequest -Uri "https://raw.githubusercontent.com/vuisme/VieNeu-TTS-Rust/main/assets/voices_v3_turbo.json" -OutFile "models\voices_v3_turbo.json"
   if (Test-Path "assets") { Copy-Item "models\voices_v3_turbo.json" "assets\voices_v3_turbo.json" -Force }
   ```
+
+## Động cơ GPU thông lượng cao & tương thích ngược
+
+Nâng cấp hoàn toàn **tương thích ngược 100%**: giữ nguyên `models/`, `voices/`, hợp đồng HTTP API, đường CPU `host_fast` (`FP32` / `Q8_0` SIMD) và toàn bộ nhánh ONNX / `v3-Nano`. Người dùng CLI/Docker không cần đổi lệnh cũ.
+
+**Dành cho lập trình viên nhúng thư viện `vieneu-tts`:** nếu mã nguồn của bạn khởi tạo trực tiếp struct `WorkerOptions`, hãy bổ sung 3 trường mới (có thể dùng giá trị mặc định bên dưới để giữ nguyên hành vi theo backend):
+- `max_batch_size: Option<usize>` — mặc định `None` (`32` trên GPU, `1` trên CPU)
+- `max_streams: Option<usize>` — mặc định `None` (`16` trên GPU, `1` trên CPU)
+- `use_cuda_graphs: bool` — mặc định `true` (chỉ tác động trên Candle CUDA; tự lùi về *Device-Resident Eager* nếu không hỗ trợ)
+
+**Tuỳ chọn mới trên động cơ Pure-Rust Candle `v3-Turbo` (CUDA `BF16` / GGUF `Q8_0` & Apple Metal `F16`):**
+
+| Cờ CLI | Biến môi trường | Mặc định | Ghi chú |
+| :--- | :--- | :---: | :--- |
+| `--max-batch-size <1–64>` | `VIENEU_MAX_BATCH_SIZE` | `32` (GPU) / `1` (CPU) | Static batching (left-padded prefill, codec `MOSS` cửa sổ `16` frame, DSP 48 kHz song song CPU) |
+| `--max-streams <1–64>` | `VIENEU_MAX_STREAMS` | `16` (GPU) / `1` (CPU) | Continuous batching streaming qua `TurboStreamScheduler` (`leadin = 2`, `K = 4`, `MossBatchedStreamPool`) |
+| `--no-cuda-graphs` | `VIENEU_CUDA_GRAPHS=0` | Bật trên CUDA | Tắt chụp/phát lại CUDA Graph theo bucket `{1, 2, 4, 8, 16, 32, 64}` |
+
+**Kiểm tra & tự đo thông lượng trên NVIDIA GPU / Apple Metal:**
+
+```bash
+# Docker :cuda12 (Linux / WSL2 — đã đặt sẵn VIENEU_DEVICE=gpu, batch=32, streams=16, CUDA Graphs):
+docker run --rm --gpus all -p 8080:8080 -v ./models:/app/models -v ./voices:/app/voices \
+  ghcr.io/vuisme/vieneu-tts-rust:cuda12
+# Hoặc binary CLI (gói macos-arm64 tải sẵn, hoặc Linux/Windows tự build --features cuda):
+# ./vieneu serve --gpu --max-batch-size 32 --max-streams 16
+
+python3 scripts/bench_gpu_throughput.py --url http://127.0.0.1:8080 --ccu 16
+```
+
+Xem chi tiết kiến trúc ở [README § 2](../README.md#động-cơ-gpu-thông-lượng-cao-pure-rust-candle-v3-turbo).
 
 ---

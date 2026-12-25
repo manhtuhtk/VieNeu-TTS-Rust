@@ -10,8 +10,10 @@
 //!   zero-shot voice cloning (`speaker_encoder.onnx` + `denoiser.onnx`).
 
 pub mod audiocpp_gguf;
+pub mod batched_turbo;
 pub mod candle_moss;
 pub mod candle_v3_turbo;
+pub mod cuda_graph_runner;
 pub mod demucs;
 pub mod emotion_steer;
 pub mod engine;
@@ -21,6 +23,7 @@ pub mod ort_runtime;
 pub mod prof;
 pub mod prosody;
 pub mod synth_opts;
+pub mod turbo_stream_scheduler;
 pub mod wsola;
 
 pub use candle_v3_turbo::{candle_compiled_accelerators, candle_has_compiled_gpu};
@@ -29,16 +32,23 @@ pub use prosody::{
     AcousticProfile, AcousticShaper, ProsodyChunk, ProsodyMode, SpanEmotion, StyleChoice,
     apply_acoustic_profile, neural_emotion_token, plan_prosody_chunks,
 };
+pub use turbo_stream_scheduler::{
+    STREAM_CODEC_HOP_FRAMES, STREAM_HARD_CAP_BYTES, STREAM_HWM_BYTES, STREAM_LEADIN_FRAMES,
+    STREAM_LWM_BYTES, STREAM_MAX_ADMIT_PER_TICK, STREAM_STALL_TIMEOUT_MS, StreamChunkSink,
+    StreamChunkSpec, StreamJobRequest, StreamSendStatus, TurboStreamScheduler,
+    samples_to_pcm16_bytes, streaming_wav_header,
+};
 pub use wsola::{WsolaStream, is_unity_speed, time_stretch_wsola};
 pub use synth_opts::{
     OPENAI_VOICE_ALIASES, SynthOverrides, load_saved_voice, map_openai_voice_alias, sanitize_voice_id,
     voices_dir,
 };
 pub use engine::{
-    AdaptiveDenoiseAction, BackendPreference, CODEC_CANDLE_REPO, CODEC_REPO, CODEC_REVISION,
-    CODEC_SAMPLES_PER_FRAME, DEFAULT_CLONE_CANDIDATES, DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions,
-    ENCODER_PAD_CODE,
-    GapKind, ModelVariant, NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
+    AdaptiveDenoiseAction, BackendPreference, BatchQuantumHandle, BatchUtteranceReq,
+    CODEC_CANDLE_REPO, CODEC_REPO, CODEC_REVISION, CODEC_SAMPLES_PER_FRAME,
+    DEFAULT_CLONE_CANDIDATES, DEFAULT_GPU_MAX_BATCH_SIZE, DEFAULT_GPU_MAX_STREAMS,
+    DEFAULT_IDLE_TIMEOUT_SECS, DownloadOptions, ENCODER_PAD_CODE, GapKind, ModelVariant,
+    NativeVieNeuEngine, ORT_LINUX_COMPAT_VERSION, ORT_MACOS_COMPAT_VERSION,
     ORT_MACOS_X86_64_VERSION, ORT_RELEASE_VERSION, OrtDownloadFlavor, PresetVoice,
     PresetVoiceInfo, SeaG2pPipeline, SynthParams, VOICE_ENHANCED_REVISION, VOICE_MODEL,
     VOICE_MODEL_ENHANCED, VOICE_REVISION, VOICE_SAMPLE_RATE, VieNeuEngine, VieNeuTokenizer,
